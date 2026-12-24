@@ -1000,6 +1000,8 @@ are rejected.
 - Parameter types are required. Parameters may be omitted only if unused? No — each parameter
   needs a name and a type.
 - Extern functions have no body and are resolved by the C linker.
+- Mark an extern block `pub extern "C" { ... }` to make its declarations importable from other
+  modules; a plain `extern "C"` block stays private to its module.
 - `unsafe { ... }` is the conventional boundary marker; it is accepted without changing
   checking.
 

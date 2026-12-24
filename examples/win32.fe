@@ -1,45 +1,60 @@
-type Hwnd = *mut c_void;
-type Hinstance = *mut c_void;
-type Hicon = *mut c_void;
-type Hcursor = *mut c_void;
-type Hbrush = *mut c_void;
+// Shared Win32 and GDI bindings for the Windows examples.
+// Link every library used by the declarations below.
 
-struct Point {
-    x: i32,
-    y: i32,
+pub type Hwnd = *mut c_void;
+pub type Hinstance = *mut c_void;
+pub type Hicon = *mut c_void;
+pub type Hcursor = *mut c_void;
+pub type Hbrush = *mut c_void;
+pub type Hdc = *mut c_void;
+pub type Hgdiobj = *mut c_void;
+
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
 }
 
-struct Msg {
-    hwnd: Hwnd,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-    time: u32,
-    pt: Point,
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
-struct WndClassExW {
-    cb_size: u32,
-    style: u32,
-    lpfn_wnd_proc: fn(*mut c_void, u32, usize, isize) -> isize,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: Hinstance,
-    h_icon: Hicon,
-    h_cursor: Hcursor,
-    h_br_background: Hbrush,
-    lpsz_menu_name: *mut c_void,
-    lpsz_class_name: &u16,
-    h_icon_sm: Hicon,
+pub struct Msg {
+    pub hwnd: Hwnd,
+    pub message: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+    pub time: u32,
+    pub pt: Point,
+}
+
+pub struct WndClassExW {
+    pub cb_size: u32,
+    pub style: u32,
+    pub lpfn_wnd_proc: fn(Hwnd, u32, usize, isize) -> isize,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: Hinstance,
+    pub h_icon: Hicon,
+    pub h_cursor: Hcursor,
+    pub h_br_background: Hbrush,
+    pub lpsz_menu_name: *mut c_void,
+    pub lpsz_class_name: &u16,
+    pub h_icon_sm: Hicon,
 }
 
 #[link("kernel32")]
 #[link("user32")]
 #[link("gdi32")]
-extern "C" {
+pub extern "C" {
+    // kernel32
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn Sleep(milliseconds: u32);
+
+    // user32
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> Hcursor;
-    fn GetStockObject(index: c_int) -> Hbrush;
     fn RegisterClassExW(window_class: &WndClassExW) -> u16;
     fn UnregisterClassW(class_name: &u16, instance: Hinstance) -> c_int;
     fn CreateWindowExW(
@@ -60,93 +75,47 @@ extern "C" {
     fn UpdateWindow(hwnd: Hwnd) -> c_int;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: c_int);
+    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> c_int;
     fn GetMessageW(msg: &mut Msg, hwnd: Hwnd, min: u32, max: u32) -> c_int;
+    fn PeekMessageW(
+        msg: &mut Msg,
+        hwnd: Hwnd,
+        min: u32,
+        max: u32,
+        remove: u32,
+    ) -> c_int;
     fn TranslateMessage(msg: &Msg) -> c_int;
     fn DispatchMessageW(msg: &Msg) -> isize;
+    fn GetClientRect(hwnd: Hwnd, rect: &mut Rect) -> c_int;
+    fn GetAsyncKeyState(key: c_int) -> c_short;
+
+    // gdi32
+    fn GetStockObject(index: c_int) -> Hbrush;
+    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn DeleteObject(object: Hgdiobj) -> c_int;
+    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> c_int;
+    fn FillRect(hdc: Hdc, rect: &Rect, brush: Hbrush) -> c_int;
 }
 
-const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
-const SW_SHOW: c_int = 5;
-const IDC_ARROW: usize = 32512;
-const WHITE_BRUSH: c_int = 0;
-const WM_DESTROY: u32 = 0x0002;
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+pub const SW_SHOW: c_int = 5;
+pub const IDC_ARROW: usize = 32512;
 
-extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
-    if msg == WM_DESTROY {
-        unsafe { PostQuitMessage(0); }
-        return 0;
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
+pub const WHITE_BRUSH: c_int = 0;
+pub const BLACK_BRUSH: c_int = 4;
 
-fn main() {
-    // UTF-16 class name "IronWin32" and window title "Iron Win32 Demo".
-    let class_name: [u16; 10] = [73, 114, 111, 110, 87, 105, 110, 51, 50, 0];
-    let window_title: [u16; 16] = [
-        73, 114, 111, 110, 32, 87, 105, 110, 51, 50, 32, 68, 101, 109, 111, 0,
-    ];
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_QUIT: u32 = 0x0012;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const PM_REMOVE: u32 = 0x0001;
 
-    let instance = unsafe { GetModuleHandleW(0 as *const u16) };
-    let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };
-    let brush = unsafe { GetStockObject(WHITE_BRUSH) };
-    let class_name_ptr = &class_name[0];
-    let title_ptr = &window_title[0];
+pub const VK_ESCAPE: c_int = 0x1B;
+pub const VK_UP: c_int = 0x26;
+pub const VK_DOWN: c_int = 0x28;
+pub const VK_S: c_int = 0x53;
+pub const VK_W: c_int = 0x57;
 
-    let window_class = WndClassExW {
-        cb_size: 80,
-        style: 0,
-        lpfn_wnd_proc: wnd_proc,
-        cb_cls_extra: 0,
-        cb_wnd_extra: 0,
-        h_instance: instance,
-        h_icon: 0 as *mut c_void,
-        h_cursor: cursor,
-        h_br_background: brush,
-        lpsz_menu_name: 0 as *mut c_void,
-        lpsz_class_name: class_name_ptr,
-        h_icon_sm: 0 as *mut c_void,
-    };
-    unsafe {
-        RegisterClassExW(&window_class);
-    }
-    // Always unregister the window class when `main` exits.
-    defer unsafe {
-        UnregisterClassW(class_name_ptr, instance);
-    }
-
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class_name_ptr,
-            title_ptr,
-            WS_OVERLAPPEDWINDOW,
-            100,
-            100,
-            640,
-            480,
-            0 as *mut c_void,
-            0 as *mut c_void,
-            instance,
-            0 as *mut c_void,
-        )
-    };
-    unsafe {
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-    }
-
-    let mut msg = Msg {
-        hwnd: 0 as *mut c_void,
-        message: 0,
-        wparam: 0,
-        lparam: 0,
-        time: 0,
-        pt: Point { x: 0, y: 0 },
-    };
-    while unsafe { GetMessageW(&mut msg, 0 as *mut c_void, 0, 0) } > 0 {
-        unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}
+pub const COLOR_BLACK: u32 = 0x00000000;
+pub const COLOR_WHITE: u32 = 0x00FFFFFF;

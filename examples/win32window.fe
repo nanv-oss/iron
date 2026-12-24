@@ -1,0 +1,82 @@
+mod win32;
+use win32::*;
+
+extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0); }
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn main() {
+    // UTF-16 class name "IronWin32" and window title "Iron Win32 Demo".
+    let class_name: [u16; 10] = [73, 114, 111, 110, 87, 105, 110, 51, 50, 0];
+    let window_title: [u16; 16] = [
+        73, 114, 111, 110, 32, 87, 105, 110, 51, 50, 32, 68, 101, 109, 111, 0,
+    ];
+
+    let instance = unsafe { GetModuleHandleW(0 as *const u16) };
+    let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };
+    let brush = unsafe { GetStockObject(WHITE_BRUSH) };
+    let class_name_ptr = &class_name[0];
+    let title_ptr = &window_title[0];
+
+    let window_class = WndClassExW {
+        cb_size: 80,
+        style: 0,
+        lpfn_wnd_proc: wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: instance,
+        h_icon: 0 as *mut c_void,
+        h_cursor: cursor,
+        h_br_background: brush,
+        lpsz_menu_name: 0 as *mut c_void,
+        lpsz_class_name: class_name_ptr,
+        h_icon_sm: 0 as *mut c_void,
+    };
+    unsafe {
+        RegisterClassExW(&window_class);
+    }
+    // Always unregister the window class when `main` exits.
+    defer unsafe {
+        UnregisterClassW(class_name_ptr, instance);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name_ptr,
+            title_ptr,
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            640,
+            480,
+            0 as *mut c_void,
+            0 as *mut c_void,
+            instance,
+            0 as *mut c_void,
+        )
+    };
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+
+    let mut msg = Msg {
+        hwnd: 0 as *mut c_void,
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: Point { x: 0, y: 0 },
+    };
+    while unsafe { GetMessageW(&mut msg, 0 as *mut c_void, 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

@@ -341,6 +341,24 @@ fn modules_run() {
 }
 
 #[test]
+fn public_extern_declarations_import_from_modules() {
+    expect_run(
+        "public_extern",
+        &[
+            (
+                "root.fe",
+                "mod cmath;\nuse cmath::abs;\nfn main() {\n    println!(\"{}\", unsafe { abs(-7) });\n}\n",
+            ),
+            (
+                "cmath.fe",
+                "pub extern \"C\" {\n    fn abs(value: c_int) -> c_int;\n}\n",
+            ),
+        ],
+        "7",
+    );
+}
+
+#[test]
 fn debug_formatting() {
     expect_run(
         "debug",

@@ -1,0 +1,263 @@
+mod win32;
+use win32::*;
+
+const PADDLE_WIDTH: i32 = 12;
+const PADDLE_HEIGHT: i32 = 84;
+const PADDLE_MARGIN: i32 = 28;
+const PADDLE_SPEED: i32 = 7;
+const BALL_SIZE: i32 = 12;
+const BALL_SPEED_X: i32 = 5;
+const BALL_SPEED_Y: i32 = 4;
+
+extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0); }
+        return 0;
+    }
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn key_down(key: i32) -> bool {
+    unsafe { GetAsyncKeyState(key) < 0 }
+}
+
+fn clamp_paddle(y: i32, max_y: i32) -> i32 {
+    if max_y < 0 {
+        0
+    } else if y < 0 {
+        0
+    } else if y > max_y {
+        max_y
+    } else {
+        y
+    }
+}
+
+fn main() {
+    // UTF-16 class name "IronPong" and window title "Iron Pong".
+    let class_name: [u16; 9] = [73, 114, 111, 110, 80, 111, 110, 103, 0];
+    let window_title: [u16; 10] = [73, 114, 111, 110, 32, 80, 111, 110, 103, 0];
+
+    let instance = unsafe { GetModuleHandleW(0 as *const u16) };
+    let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };
+    let stock_brush = unsafe { GetStockObject(BLACK_BRUSH) };
+    let class_name_ptr = &class_name[0];
+    let title_ptr = &window_title[0];
+
+    let window_class = WndClassExW {
+        cb_size: 80,
+        style: 0,
+        lpfn_wnd_proc: wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: instance,
+        h_icon: 0 as *mut c_void,
+        h_cursor: cursor,
+        h_br_background: stock_brush,
+        lpsz_menu_name: 0 as *mut c_void,
+        lpsz_class_name: class_name_ptr,
+        h_icon_sm: 0 as *mut c_void,
+    };
+    unsafe {
+        RegisterClassExW(&window_class);
+    }
+    defer unsafe {
+        UnregisterClassW(class_name_ptr, instance);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name_ptr,
+            title_ptr,
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            900,
+            600,
+            0 as *mut c_void,
+            0 as *mut c_void,
+            instance,
+            0 as *mut c_void,
+        )
+    };
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+
+    let black_brush = unsafe { CreateSolidBrush(COLOR_BLACK) };
+    defer unsafe {
+        DeleteObject(black_brush);
+    }
+    let white_brush = unsafe { CreateSolidBrush(COLOR_WHITE) };
+    defer unsafe {
+        DeleteObject(white_brush);
+    }
+
+    let mut msg = Msg {
+        hwnd: 0 as *mut c_void,
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: Point { x: 0, y: 0 },
+    };
+    let mut client = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        GetClientRect(hwnd, &mut client);
+    }
+    let mut width = client.right - client.left;
+    let mut height = client.bottom - client.top;
+
+    let mut left_y = height / 2 - PADDLE_HEIGHT / 2;
+    let mut right_y = left_y;
+    let mut ball_x = width / 2 - BALL_SIZE / 2;
+    let mut ball_y = height / 2 - BALL_SIZE / 2;
+    let mut ball_vx = BALL_SPEED_X;
+    let mut ball_vy = BALL_SPEED_Y;
+    let mut running = true;
+
+    while running {
+        while unsafe { PeekMessageW(&mut msg, 0 as *mut c_void, 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_QUIT {
+                running = false;
+            } else {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        if !running {
+            break;
+        }
+        if key_down(VK_ESCAPE) {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+
+        unsafe {
+            GetClientRect(hwnd, &mut client);
+        }
+        width = client.right - client.left;
+        height = client.bottom - client.top;
+
+        if width > 0 && height > 0 {
+            // W/S controls the left paddle, Up/Down controls the right paddle.
+            if key_down(VK_W) {
+                left_y -= PADDLE_SPEED;
+            }
+            if key_down(VK_S) {
+                left_y += PADDLE_SPEED;
+            }
+            if key_down(VK_UP) {
+                right_y -= PADDLE_SPEED;
+            }
+            if key_down(VK_DOWN) {
+                right_y += PADDLE_SPEED;
+            }
+            left_y = clamp_paddle(left_y, height - PADDLE_HEIGHT);
+            right_y = clamp_paddle(right_y, height - PADDLE_HEIGHT);
+
+            ball_x += ball_vx;
+            ball_y += ball_vy;
+
+            if ball_y < 0 {
+                ball_y = 0;
+                ball_vy = -ball_vy;
+            }
+            if ball_y + BALL_SIZE > height {
+                ball_y = height - BALL_SIZE;
+                ball_vy = -ball_vy;
+            }
+
+            let left_paddle_right = PADDLE_MARGIN + PADDLE_WIDTH;
+            if ball_vx < 0
+                && ball_x <= left_paddle_right
+                && ball_x + BALL_SIZE >= PADDLE_MARGIN
+                && ball_y + BALL_SIZE >= left_y
+                && ball_y <= left_y + PADDLE_HEIGHT
+            {
+                ball_vx = -ball_vx;
+                ball_x = left_paddle_right;
+            }
+
+            let right_paddle_left = width - PADDLE_MARGIN - PADDLE_WIDTH;
+            if ball_vx > 0
+                && ball_x + BALL_SIZE >= right_paddle_left
+                && ball_x <= width - PADDLE_MARGIN
+                && ball_y + BALL_SIZE >= right_y
+                && ball_y <= right_y + PADDLE_HEIGHT
+            {
+                ball_vx = -ball_vx;
+                ball_x = right_paddle_left - BALL_SIZE;
+            }
+
+            if ball_x < 0 {
+                ball_x = 0;
+                ball_vx = -ball_vx;
+            }
+            if ball_x + BALL_SIZE > width {
+                ball_x = width - BALL_SIZE;
+                ball_vx = -ball_vx;
+            }
+
+            let hdc = unsafe { GetDC(hwnd) };
+            unsafe {
+                FillRect(hdc, &client, black_brush);
+
+                let mut line_y = 0;
+                while line_y < height {
+                    let dash = Rect {
+                        left: width / 2 - 2,
+                        top: line_y,
+                        right: width / 2 + 2,
+                        bottom: line_y + 14,
+                    };
+                    FillRect(hdc, &dash, white_brush);
+                    line_y += 26;
+                }
+
+                let left_paddle = Rect {
+                    left: PADDLE_MARGIN,
+                    top: left_y,
+                    right: left_paddle_right,
+                    bottom: left_y + PADDLE_HEIGHT,
+                };
+                FillRect(hdc, &left_paddle, white_brush);
+
+                let right_paddle = Rect {
+                    left: right_paddle_left,
+                    top: right_y,
+                    right: right_paddle_left + PADDLE_WIDTH,
+                    bottom: right_y + PADDLE_HEIGHT,
+                };
+                FillRect(hdc, &right_paddle, white_brush);
+
+                let ball = Rect {
+                    left: ball_x,
+                    top: ball_y,
+                    right: ball_x + BALL_SIZE,
+                    bottom: ball_y + BALL_SIZE,
+                };
+                FillRect(hdc, &ball, white_brush);
+
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+
+        unsafe {
+            Sleep(16);
+        }
+    }
+}

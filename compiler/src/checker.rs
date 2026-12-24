@@ -704,7 +704,9 @@ impl Checker {
                             exported: false,
                             is_test: false,
                             volatile: false,
-                            vis: Visibility::Private,
+                            // `pub extern "C" { ... }` exposes its declarations to
+                            // other modules; a plain `extern` block stays private.
+                            vis: item.vis,
                         };
                         self.fn_bases.insert(path.clone(), base);
                         self.fn_order.push(path.clone());
