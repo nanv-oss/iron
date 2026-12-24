@@ -79,6 +79,7 @@ struct FnBase {
     is_extern: bool,
     no_mangle: bool,
     is_test: bool,
+    volatile: bool,
     vis: Visibility,
 }
 
@@ -93,6 +94,7 @@ struct StructBase {
     field_spans: Vec<Span>,
     name_span: Span,
     tuple: bool,
+    volatile: bool,
     vis: Visibility,
 }
 
@@ -105,6 +107,7 @@ struct EnumBase {
     variants: Vec<(String, FieldList)>,
     variant_spans: Vec<Span>,
     name_span: Span,
+    volatile: bool,
     vis: Visibility,
 }
 
@@ -170,6 +173,7 @@ struct StructDef {
     fields: Vec<(String, Ty)>,
     field_spans: Vec<Span>,
     tuple: bool,
+    volatile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +191,7 @@ struct EnumDef {
     base: String,
     ty: Ty,
     variants: Vec<VariantDef>,
+    volatile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +250,7 @@ struct Instance {
     decl: FnDecl,
     is_test: bool,
     no_mangle: bool,
+    volatile: bool,
     path: String,
 }
 
@@ -303,6 +309,7 @@ pub struct Checker {
     scopes: HashMap<String, ModuleScope>,
     module_vis: HashMap<String, Visibility>,
     module_files: HashMap<String, String>,
+    module_units: HashMap<String, String>,
     /// Module key -> (parent module path, name span of its `mod` declaration).
     module_decls: HashMap<String, (Vec<String>, Span)>,
     fn_bases: HashMap<String, FnBase>,
@@ -344,6 +351,7 @@ impl Checker {
             scopes: HashMap::new(),
             module_vis: HashMap::new(),
             module_files: HashMap::new(),
+            module_units: HashMap::new(),
             module_decls: HashMap::new(),
             fn_bases: HashMap::new(),
             struct_bases: HashMap::new(),
@@ -387,15 +395,24 @@ impl Checker {
         let key = mod_key(&module.path);
         self.module_vis.insert(key.clone(), module.vis);
         if let Some(file) = &module.file {
-            self.module_files
-                .insert(key.clone(), file.display().to_string());
-        } else if !key.is_empty() && module.path.first().map(|s| s.as_str()) != Some("std") {
+            let unit = file.display().to_string();
+            self.module_files.insert(key.clone(), unit.clone());
+            self.module_units.insert(key.clone(), unit);
+        } else if module.path.first().map(|s| s.as_str()) == Some("std")
+            && module.path.len() == 2
+        {
+            // Embedded standard library module; synthesize a stable unit name.
+            let unit = format!("(std)/{}.fe", module.path[1]);
+            self.module_units.insert(key.clone(), unit);
+        } else if !key.is_empty() {
             // Inline modules have no file of their own; their spans refer to the
             // enclosing file, so inherit the parent module's file for tooling.
-            // The embedded `std` tree is synthetic and has no source file.
             let parent_key = mod_key(&module.path[..module.path.len() - 1]);
             if let Some(parent_file) = self.module_files.get(&parent_key).cloned() {
                 self.module_files.insert(key.clone(), parent_file);
+            }
+            if let Some(parent_unit) = self.module_units.get(&parent_key).cloned() {
+                self.module_units.insert(key.clone(), parent_unit);
             }
         }
         let mut scope = ModuleScope::default();
@@ -526,6 +543,7 @@ impl Checker {
                     ));
                 }
                 let is_test = has_attr(&item.attrs, "test");
+                let volatile = has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep");
                 let base = FnBase {
                     path: path.clone(),
                     name: decl.name.name.clone(),
@@ -535,6 +553,7 @@ impl Checker {
                     is_extern: decl.body.is_none(),
                     no_mangle,
                     is_test,
+                    volatile,
                     vis: item.vis,
                 };
                 self.fn_bases.insert(path.clone(), base);
@@ -557,6 +576,7 @@ impl Checker {
                         field_spans,
                         name_span: decl.name.span,
                         tuple,
+                        volatile: has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep"),
                         vis: item.vis,
                     },
                 );
@@ -580,6 +600,7 @@ impl Checker {
                             .collect(),
                         variant_spans: decl.variants.iter().map(|v| v.name.span).collect(),
                         name_span: decl.name.span,
+                        volatile: has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep"),
                         vis: item.vis,
                     },
                 );
@@ -672,6 +693,7 @@ impl Checker {
                             is_extern: true,
                             no_mangle: true,
                             is_test: false,
+                            volatile: false,
                             vis: Visibility::Private,
                         };
                         self.fn_bases.insert(path.clone(), base);
@@ -715,6 +737,7 @@ impl Checker {
                         field_spans,
                         name_span: decl.name.span,
                         tuple: false,
+                        volatile: has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep"),
                         vis: item.vis,
                     },
                 );
@@ -1154,6 +1177,7 @@ impl Checker {
                 fields: Vec::new(),
                 field_spans: base.field_spans.clone(),
                 tuple: base.tuple,
+                volatile: base.volatile,
             },
         );
         let subst: HashMap<String, Ty> = base.generics.iter().cloned().zip(args.iter().cloned()).collect();
@@ -1197,6 +1221,7 @@ impl Checker {
                 base: base_path.to_string(),
                 ty: Ty::adt(base_path, args.clone()),
                 variants: Vec::new(),
+                volatile: base.volatile,
             },
         );
         let subst: HashMap<String, Ty> = base.generics.iter().cloned().zip(args.iter().cloned()).collect();
@@ -2074,6 +2099,7 @@ impl Checker {
 
     fn check_all(&mut self) -> Result<tir::Program> {
         self.collect_drop_impls()?;
+        self.instantiate_volatile_types()?;
         let order = self.fn_order.clone();
         for path in order {
             let base = self.fn_bases.get(&path).cloned().unwrap();
@@ -2103,6 +2129,44 @@ impl Checker {
         self.program.custom_drops = self.drop_methods.clone();
         self.finish_program();
         Ok(std::mem::take(&mut self.program))
+    }
+
+    /// Instantiate non-generic types marked `#[volatile]` so they survive
+    /// dead-code elimination even when nothing references them.
+    fn instantiate_volatile_types(&mut self) -> Result<()> {
+        let structs: Vec<(String, bool)> = self
+            .struct_bases
+            .iter()
+            .map(|(path, base)| (path.clone(), base.generics.is_empty()))
+            .filter(|(path, _)| {
+                self.struct_bases
+                    .get(path)
+                    .map(|b| b.volatile)
+                    .unwrap_or(false)
+            })
+            .collect();
+        for (path, concrete) in structs {
+            if concrete {
+                self.instantiate_struct(&path, Vec::new())?;
+            }
+        }
+        let enums: Vec<(String, bool)> = self
+            .enum_bases
+            .iter()
+            .map(|(path, base)| (path.clone(), base.generics.is_empty()))
+            .filter(|(path, _)| {
+                self.enum_bases
+                    .get(path)
+                    .map(|b| b.volatile)
+                    .unwrap_or(false)
+            })
+            .collect();
+        for (path, concrete) in enums {
+            if concrete {
+                self.instantiate_enum(&path, Vec::new())?;
+            }
+        }
+        Ok(())
     }
 
     fn process_queue(&mut self) -> Result<()> {
@@ -2190,6 +2254,7 @@ impl Checker {
             decl: base.decl.clone(),
             is_test: base.is_test,
             no_mangle: base.no_mangle,
+            volatile: base.volatile,
             path: base.path.clone(),
         };
         self.queue_instance(instance);
@@ -2239,6 +2304,7 @@ impl Checker {
             decl: m.method.clone(),
             is_test: false,
             no_mangle: false,
+            volatile: false,
             path: m.self_ty.to_string(),
         };
         self.queue_instance(instance);
@@ -2328,6 +2394,8 @@ impl Checker {
             body: block,
             is_test: inst.is_test,
             no_mangle: inst.no_mangle,
+            volatile: inst.volatile,
+            unit: self.unit_for_module(&inst.module),
         };
         self.program.fns.push(tf);
         Ok(())
@@ -3007,6 +3075,23 @@ impl Checker {
     // Semantic info for editor tooling
     // -----------------------------------------------------------------
 
+    fn unit_for_module(&self, module: &[String]) -> String {
+        self.module_units
+            .get(&mod_key(module))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn unit_for_path(&self, path: &str) -> String {
+        match path.rsplit_once("::") {
+            Some((module, _)) => {
+                let parts: Vec<String> = module.split("::").map(|s| s.to_string()).collect();
+                self.unit_for_module(&parts)
+            }
+            None => self.unit_for_module(&[]),
+        }
+    }
+
     fn current_semantic_module(&self) -> Vec<String> {
         self.cur
             .semantic_module
@@ -3407,12 +3492,14 @@ impl Checker {
         for (i, stmt) in block.stmts.iter().enumerate() {
             match stmt {
                 Stmt::Let {
+                    attrs,
                     pat,
                     ty,
                     init,
                     span,
                 } => {
-                    self.lower_let(pat, ty.as_ref(), init.as_ref(), *span)?;
+                    let volatile = has_attr(attrs, "volatile") || has_attr(attrs, "keep");
+                    self.lower_let(pat, ty.as_ref(), init.as_ref(), *span, volatile)?;
                     self.flush_pending_moves();
                 }
                 Stmt::Expr { expr, semi } => {
@@ -3546,6 +3633,7 @@ impl Checker {
         ty: Option<&TypeExpr>,
         init: Option<&Expr>,
         span: Span,
+        volatile: bool,
     ) -> Result<()> {
         let uninitialized = init.is_none();
         let expected = match ty {
@@ -3580,6 +3668,15 @@ impl Checker {
         self.consume_value(&value)?;
         let value_for_loans = value.clone();
         self.bind_pattern(pat, value)?;
+        if volatile {
+            let mut names = Vec::new();
+            pattern_bound_names(pat, &mut names);
+            for name in names {
+                if let Some(local) = self.lookup_local(&name).cloned() {
+                    self.emit(TStmt::Keep(local.c_name));
+                }
+            }
+        }
         if let PatKind::Binding { name, .. } = &pat.kind {
             if let Some(local) = self.lookup_local(&name.name).cloned() {
                 self.attach_loans(&value_for_loans, &local.c_name);
@@ -5436,6 +5533,7 @@ impl Checker {
         };
         let stmts = self.pop_buf();
         let fn_name = self.cur.fn_c_name.clone();
+        let closure_unit = self.unit_for_module(&self.cur.module);
         self.cur = saved;
         let mut stmts = stmts;
         let mut body_block = TBlock { stmts: Vec::new(), tail: None };
@@ -5453,6 +5551,8 @@ impl Checker {
             body: body_block,
             is_test: false,
             no_mangle: false,
+            volatile: false,
+            unit: closure_unit,
         });
         Ok(TExpr::new(
             TExprKind::Var(fn_name),
@@ -5555,6 +5655,7 @@ impl Checker {
                     })
                     .collect(),
                 ret: sig.ret.substitute(subst),
+                unit: self.unit_for_module(&base.module),
             });
         }
         Ok(())
@@ -8463,6 +8564,8 @@ impl Checker {
                         ty: ty.clone(),
                     })
                     .collect(),
+                volatile: def.volatile,
+                unit: self.unit_for_path(&def.base),
             });
         }
         for def in self.enum_defs.values() {
@@ -8492,6 +8595,8 @@ impl Checker {
                             .collect(),
                     })
                     .collect(),
+                volatile: def.volatile,
+                unit: self.unit_for_path(&def.base),
             });
         }
         structs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -8942,7 +9047,7 @@ fn macro_subst_block(block: &Block, env: &HashMap<String, Expr>, call: Span) -> 
     let mut stmts = Vec::with_capacity(block.stmts.len());
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { pat, ty, init, .. } => {
+            Stmt::Let { attrs, pat, ty, init, .. } => {
                 let init = init
                     .as_ref()
                     .map(|e| macro_subst_expr(e, &local, call));
@@ -8954,6 +9059,7 @@ fn macro_subst_block(block: &Block, env: &HashMap<String, Expr>, call: Span) -> 
                     local.remove(&name);
                 }
                 stmts.push(Stmt::Let {
+                    attrs: attrs.clone(),
                     pat: new_pat,
                     ty,
                     init,
@@ -9847,6 +9953,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
             }
             TStmt::Block(b) => collect_block_types(b, out),
             TStmt::Continue => {}
+            TStmt::Keep(_) => {}
         }
     }
     if let Some(tail) = &block.tail {

@@ -8,7 +8,7 @@ through portable C to native machine code. Its compiler is **`ironc`**, written 
 Iron source files use the `.fe` extension. A project is compiled from a root file (`root.fe`),
 which declares its module tree.
 
-This repository contains an Iron compiler, a small C runtime (`ironrt`), a standard
+This repository contains the Iron compiler, a small C runtime (`ironrt`), a standard
 library written in Iron, a linter (`ironlint`), a VS Code extension, examples, benchmarks and
 an end-to-end test suite.
 
@@ -28,7 +28,7 @@ ironc hello.fe --run                    # compile C, invoke MSVC/cc, run
 ```
 
 Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`/`gcc` or
-`IRON_CC` elsewhere). No third-party Rust crates are used.
+`IRON_CC` elsewhere).
 
 ## Highlights
 

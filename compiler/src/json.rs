@@ -1,5 +1,4 @@
 //! Minimal JSON parser/serializer used by the analyzer server and the linter.
-//! No external crates are used.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {

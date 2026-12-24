@@ -54,7 +54,6 @@ required for ordinary values.
 - Rust (stable) and Cargo to build the compiler.
 - A native C compiler: MSVC on Windows (auto-detected via `vswhere`), or `cc` / `clang` / `gcc`
   (or set `IRON_CC`).
-- No third-party Rust crates or npm packages are used.
 
 ## Build
 

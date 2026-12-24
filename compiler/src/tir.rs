@@ -9,9 +9,10 @@
 use crate::ast::{BinOp, UnOp};
 use crate::token::Span;
 use crate::types::Ty;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Program {
     pub structs: Vec<TStruct>,
     pub enums: Vec<TEnum>,
@@ -30,13 +31,13 @@ pub struct Program {
     pub links: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynTraitDef {
     pub name: String,
     pub methods: Vec<DynMethodDef>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynMethodDef {
     pub name: String,
     /// Parameters after the receiver.
@@ -45,13 +46,19 @@ pub struct DynMethodDef {
     pub mutable_receiver: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TStruct {
     pub name: String,
     pub fields: Vec<TField>,
+    /// Kept even when unreferenced (`#[volatile]`).
+    #[serde(default)]
+    pub volatile: bool,
+    /// Source unit (file) this definition originated from.
+    #[serde(default)]
+    pub unit: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TField {
     /// C-safe field name (`f0`, `f1`, ...).
     pub name: String,
@@ -60,19 +67,25 @@ pub struct TField {
     pub ty: Ty,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TEnum {
     pub name: String,
     pub variants: Vec<TVariant>,
+    /// Kept even when unreferenced (`#[volatile]`).
+    #[serde(default)]
+    pub volatile: bool,
+    /// Source unit (file) this definition originated from.
+    #[serde(default)]
+    pub unit: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TVariant {
     pub name: String,
     pub fields: Vec<TField>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TFn {
     pub name: String,
     pub source_name: String,
@@ -81,29 +94,41 @@ pub struct TFn {
     pub body: TBlock,
     pub is_test: bool,
     pub no_mangle: bool,
+    /// Kept even when unreferenced (`#[volatile]`).
+    #[serde(default)]
+    pub volatile: bool,
+    /// Source unit (file) this function originated from.
+    #[serde(default)]
+    pub unit: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TParam {
     pub name: String,
     pub ty: Ty,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TExtern {
     pub name: String,
     pub params: Vec<TParam>,
     pub ret: Ty,
+    #[serde(default)]
+    pub unit: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TGlobal {
     pub name: String,
     pub ty: Ty,
     pub init: TExpr,
+    #[serde(default)]
+    pub volatile: bool,
+    #[serde(default)]
+    pub unit: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TBlock {
     pub stmts: Vec<TStmt>,
     pub tail: Option<Box<TExpr>>,
@@ -118,7 +143,7 @@ impl TBlock {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TStmt {
     Let {
         name: String,
@@ -181,16 +206,18 @@ pub enum TStmt {
         owned: bool,
     },
     Block(TBlock),
+    /// Keep the named local alive even if it is otherwise unused (`#[volatile]`).
+    Keep(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TArm {
     pub pat: TPat,
     pub guard: Option<TExpr>,
     pub body: TBlock,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TPat {
     Wild,
     Binding {
@@ -225,7 +252,7 @@ pub enum TPat {
     Or(Vec<TPat>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnyTag {
     Int,
     Float,
@@ -270,7 +297,7 @@ impl AnyTag {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TLit {
     Int(i128),
     Float(f64),
@@ -279,7 +306,7 @@ pub enum TLit {
     Bool(bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TExpr {
     pub kind: TExprKind,
     pub ty: Ty,
@@ -292,7 +319,7 @@ impl TExpr {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TExprKind {
     Int(i128),
     Float(f64),
@@ -507,7 +534,7 @@ pub enum TExprKind {
     Unit,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FormatPiece {
     Text(String),
     Arg { index: usize, debug: bool },

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use crate::token::Span;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct Ident {
@@ -268,14 +269,14 @@ pub enum Delim {
     Brace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnOp {
     Neg,
     Not,
     BitNot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinOp {
     Add,
     Sub,
@@ -392,6 +393,7 @@ impl Block {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Let {
+        attrs: Vec<Attr>,
         pat: Pat,
         ty: Option<TypeExpr>,
         init: Option<Expr>,

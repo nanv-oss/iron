@@ -9,6 +9,7 @@ pub mod codegen;
 pub mod diag;
 pub mod driver;
 pub mod intel;
+pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod linter;

@@ -1235,6 +1235,7 @@ impl<'a> Codegen<'a> {
                 self.indent(out, indent);
                 let _ = writeln!(out, "continue;");
             }
+            TStmt::Keep(_) => {}
             TStmt::Assign { target, op, value } => {
                 let t = self.emit_expr(target)?;
                 let v = self.emit_expr(value)?;
@@ -3315,6 +3316,7 @@ fn collect_block_tys(block: &TBlock, out: &mut Vec<Ty>) {
             }
             TStmt::Block(b) => collect_block_tys(b, out),
             TStmt::Continue => {}
+            TStmt::Keep(_) => {}
         }
     }
     if let Some(tail) = &block.tail {

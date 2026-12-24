@@ -12,6 +12,8 @@ pub struct Lexer {
 
 impl Lexer {
     pub fn new(src: &str) -> Self {
+        // Tolerate a UTF-8 byte-order mark emitted by some editors.
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         Self {
             chars: src.chars().collect(),
             pos: 0,
@@ -668,6 +670,13 @@ mod tests {
             .into_iter()
             .map(|t| t.kind)
             .collect()
+    }
+
+    #[test]
+    fn skips_utf8_bom() {
+        let k = kinds("\u{feff}fn main() {}");
+        assert_eq!(k[0], TokenKind::KwFn);
+        assert_eq!(k[1], TokenKind::Ident("main".into()));
     }
 
     #[test]

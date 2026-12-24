@@ -1145,7 +1145,19 @@ impl Parser {
         let mut stmts = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             if self.at(&TokenKind::KwLet) {
-                stmts.push(self.parse_let()?);
+                stmts.push(self.parse_let(Vec::new())?);
+            } else if self.at(&TokenKind::Hash) {
+                // Attributes before a `let` belong to the binding; otherwise
+                // they are part of a nested item declaration.
+                let save = self.pos;
+                let attrs = self.parse_attrs()?;
+                if self.at(&TokenKind::KwLet) {
+                    stmts.push(self.parse_let(attrs)?);
+                } else {
+                    self.pos = save;
+                    let item = self.parse_item()?;
+                    stmts.push(Stmt::Item(item));
+                }
             } else if self.item_starts() {
                 let item = self.parse_item()?;
                 stmts.push(Stmt::Item(item));
@@ -1195,7 +1207,7 @@ impl Parser {
             && matches!(self.peek_at(1), TokenKind::KwFn))
     }
 
-    fn parse_let(&mut self) -> Result<Stmt> {
+    fn parse_let(&mut self, attrs: Vec<Attr>) -> Result<Stmt> {
         let start = self.bump().span; // let
         let mutable = self.eat(&TokenKind::KwMut);
         let mut pat = self.parse_pat()?;
@@ -1219,6 +1231,7 @@ impl Parser {
         };
         let end = self.expect(&TokenKind::Semi)?.span;
         Ok(Stmt::Let {
+            attrs,
             pat,
             ty,
             init,
