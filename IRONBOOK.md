@@ -624,10 +624,8 @@ println!("{:?}", value);  // Bool(true)
 | Attribute | Meaning |
 | --- | --- |
 | `#[test]` | Marks a test function for `ironc test` |
-| `#[include("header.h")]` / `#[include(<header.h>)]` | Adds `#include` to the generated C |
 | `#[link("lib")]` | Links a native library (same as `-l`) |
-| `#[c_export]` | Exports a function with external C linkage and its source name |
-| `#[no_mangle]` | Same linkage effect; also usable with `extern "C" fn` |
+| `#[no_mangle]` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
 | `#[derive(...)]` | Parsed; derive generation is not implemented |
 | `#[repr(C)]`, `#[repr(packed)]` | Parsed; structs already use C layout, packing is not implemented |
 | `#[volatile]` / `#[keep]` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
@@ -926,20 +924,7 @@ temporaries) asserting zero live allocations. All examples pass the leak check. 
 
 Iron compiles to C, so calling C and being called from C is direct.
 
-## 4.1 Including C headers
-
-```rust
-#[include(<stdlib.h>)]
-#[include(<string.h>)]
-#[include("project/vendor.h")]
-```
-
-`#[include(...)]` on any item emits `#include` in the generated C; angle-bracket and quoted
-forms are supported and duplicates are emitted once. Headers make C declarations and types
-visible to the generated C. Structs declared in Iron use C layout (fields in declaration
-order) and can be passed by pointer to C code expecting a layout-compatible struct.
-
-## 4.2 Declaring and calling C functions
+## 4.1 Declaring and calling C functions
 
 ```rust
 extern "C" {
@@ -960,11 +945,14 @@ fn main() {
 }
 ```
 
+C headers cannot be included from Iron source; declare the C functions and types you need
+directly in `extern "C"` blocks. The generated C automatically includes its runtime and the
+standard C headers it requires. Structs declared in Iron use C layout (fields in declaration
+order) and can be passed by pointer to C code expecting a layout-compatible struct.
+
 C variadic declarations use `...` after at least one named parameter:
 
 ```rust
-#[include(<stdio.h>)]
-
 extern "C" {
     fn printf(format: *const c_char, ...) -> c_int;
 }
@@ -992,7 +980,7 @@ Unix), `c_longlong`/`c_ulonglong` → 64-bit, `c_float`/`c_double`, `c_size_t` �
 `c_ssize_t` → `ptrdiff_t`, `c_void` only behind pointers. `*const T` → `const T*`, `*mut T` →
 `T*`, `&T`/`&mut T` → `T*`.
 
-## 4.3 C string literals
+## 4.2 C string literals
 
 `c"..."` is a NUL-terminated static C string of type `*const c_char`:
 
@@ -1003,18 +991,16 @@ unsafe { puts(c"Hello from Iron"); }
 
 `"..."` remains a borrowed `&str` (`IronStr`) and is not NUL-terminated in general.
 
-## 4.4 Exporting Iron functions
+## 4.3 Exporting Iron functions
 
-Mark exported functions with `#[c_export]`, `#[no_mangle]`, or `extern "C" fn`:
+Mark exported functions with `extern "C" fn`:
 
 ```rust
-#[c_export]
-fn iron_add(a: c_int, b: c_int) -> c_int {
+extern "C" fn iron_add(a: c_int, b: c_int) -> c_int {
     a + b
 }
 
-#[no_mangle]
-fn iron_clamp(value: c_int, lo: c_int, hi: c_int) -> c_int {
+extern "C" fn iron_clamp(value: c_int, lo: c_int, hi: c_int) -> c_int {
     if value < lo { lo } else if value > hi { hi } else { value }
 }
 
@@ -1024,8 +1010,9 @@ extern "C" fn iron_square(n: c_longlong) -> c_longlong {
 ```
 
 Exported functions keep their source name, get external linkage (no `static`), and are
-callable from Iron normally. Generic functions cannot be exported. Use C-compatible parameter
-and return types.
+callable from Iron normally. `#[no_mangle]` only disables C name mangling; without
+`extern "C" fn` the function stays internal to the generated C file and is not exported.
+Generic functions cannot be exported. Use C-compatible parameter and return types.
 
 Build a relocatable object for C callers (no Iron `main` wrapper):
 
@@ -1076,8 +1063,8 @@ arithmetic need no runtime.
 
 Use `--library static` or `--library shared` to build a library without an Iron `main`
 wrapper. The runtime sources are compiled into the library so exported functions can use
-runtime helpers; `#[c_export]` / `#[no_mangle]` / `extern "C" fn` exports are kept by
-dead-code elimination and exported from shared libraries on Windows via `dllexport`.
+runtime helpers; `extern "C" fn` exports are kept by dead-code elimination and exported from
+shared libraries on Windows via `dllexport`.
 
 ```bash
 ironc mathlib.fe --library static     # Unix: libmathlib.a;  Windows: mathlib.lib
@@ -1595,7 +1582,7 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   numeric bases/suffixes, `c"..."` literals, lifetimes vs chars.
 - **Parser**: recursive descent with Pratt expressions; `if let`/`while let` desugar to
   `match`/`loop`; `extern "C" {}` blocks, `extern "C" fn` definitions, `class` blocks,
-  `macro name(params) { body }` items, `#[include(<...>)]` attributes.
+  `macro name(params) { body }` items, attributes.
 - **Module resolver**: root-file model, `name.fe` / `name/mod.fe` candidates in declaring
   dir + search paths, duplicate/circular detection, embedded `std` modules, in-memory
   overrides for the analyzer server. Module nodes keep their source text for editor tooling.
@@ -1629,7 +1616,7 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
     folded (only when the result is exactly representable in its type), empty unit
     expressions are removed, and unused pure local bindings are removed unless named by
     `#[volatile]` / `#[keep]` or owning values with possible destructors.
-- **C backend**: emits includes (`#[include]` headers), type definitions in dependency order
+- **C backend**: emits the required runtime/standard C headers, type definitions in dependency order
   (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
   hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
   glue `iron_glue_drop_<type>`, formatting/debug helpers, vtable thunks/tables, slice casts),
@@ -1678,8 +1665,8 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   owned-field struct update, generated drop glue, drops on
   scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
   runtime tracking with double-free detection, leak-check e2e tests and all examples clean.
-- C interop: `#[include]`, C type aliases, `c"..."`, extern declarations including variadic
-  `...` functions, `#[c_export]` / `#[no_mangle]` / `extern "C" fn`, `--emit-obj` verified
+- C interop: C type aliases, `c"..."`, extern declarations including variadic
+  `...` functions, `extern "C" fn` exports (`#[no_mangle]` disables mangling only), `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
   (hover/completion/signature/definition model + patched completion), VS Code extension with

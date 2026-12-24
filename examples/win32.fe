@@ -1,0 +1,147 @@
+type Hwnd = *mut c_void;
+type Hinstance = *mut c_void;
+type Hicon = *mut c_void;
+type Hcursor = *mut c_void;
+type Hbrush = *mut c_void;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: Hinstance,
+    h_icon: Hicon,
+    h_cursor: Hcursor,
+    h_br_background: Hbrush,
+    lpsz_menu_name: *mut c_void,
+    lpsz_class_name: &u16,
+    h_icon_sm: Hicon,
+}
+
+#[link("kernel32")]
+#[link("user32")]
+#[link("gdi32")]
+extern "C" {
+    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn LoadCursorW(instance: Hinstance, name: *const u16) -> Hcursor;
+    fn GetStockObject(index: c_int) -> Hbrush;
+    fn RegisterClassExW(window_class: &WndClassExW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: &u16,
+        window_name: &u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: *mut c_void,
+        instance: Hinstance,
+        param: *mut c_void,
+    ) -> Hwnd;
+    fn ShowWindow(hwnd: Hwnd, cmd: c_int) -> c_int;
+    fn UpdateWindow(hwnd: Hwnd) -> c_int;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn PostQuitMessage(code: c_int);
+    fn GetMessageW(msg: &mut Msg, hwnd: Hwnd, min: u32, max: u32) -> c_int;
+    fn TranslateMessage(msg: &Msg) -> c_int;
+    fn DispatchMessageW(msg: &Msg) -> isize;
+}
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+const SW_SHOW: c_int = 5;
+const IDC_ARROW: usize = 32512;
+const WHITE_BRUSH: c_int = 0;
+const WM_DESTROY: u32 = 0x0002;
+
+extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0); }
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn main() {
+    // UTF-16 class name "IronWin32" and window title "Iron Win32 Demo".
+    let class_name: [u16; 10] = [73, 114, 111, 110, 87, 105, 110, 51, 50, 0];
+    let window_title: [u16; 16] = [
+        73, 114, 111, 110, 32, 87, 105, 110, 51, 50, 32, 68, 101, 109, 111, 0,
+    ];
+
+    let instance = unsafe { GetModuleHandleW(0 as *const u16) };
+    let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };
+    let brush = unsafe { GetStockObject(WHITE_BRUSH) };
+    let class_name_ptr = &class_name[0];
+    let title_ptr = &window_title[0];
+
+    let window_class = WndClassExW {
+        cb_size: 80,
+        style: 0,
+        lpfn_wnd_proc: wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: instance,
+        h_icon: 0 as *mut c_void,
+        h_cursor: cursor,
+        h_br_background: brush,
+        lpsz_menu_name: 0 as *mut c_void,
+        lpsz_class_name: class_name_ptr,
+        h_icon_sm: 0 as *mut c_void,
+    };
+    unsafe {
+        RegisterClassExW(&window_class);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name_ptr,
+            title_ptr,
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            640,
+            480,
+            0 as *mut c_void,
+            0 as *mut c_void,
+            instance,
+            0 as *mut c_void,
+        )
+    };
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+
+    let mut msg = Msg {
+        hwnd: 0 as *mut c_void,
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: Point { x: 0, y: 0 },
+    };
+    while unsafe { GetMessageW(&mut msg, 0 as *mut c_void, 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

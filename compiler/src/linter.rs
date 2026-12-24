@@ -435,7 +435,8 @@ impl Linter {
                     match ext {
                         ExternItem::Fn(f) => {
                             self.declared_fns.push((f.name.name.clone(), f.name.span, true));
-                            self.check_snake_case(&f.name, "function");
+                            // Extern declarations mirror native C symbol names,
+                            // which need not follow Iron's snake_case style.
                             for param in &f.params {
                                 if let Some(ty) = &param.ty {
                                     self.ty(ty);
@@ -511,12 +512,7 @@ impl Linter {
         let is_test = attrs
             .iter()
             .any(|a| a.name.last().map(|s| s.name == "test").unwrap_or(false));
-        let is_exported = attrs.iter().any(|a| {
-            a.name
-                .last()
-                .map(|s| s.name == "c_export" || s.name == "no_mangle")
-                .unwrap_or(false)
-        }) || f.abi.is_some();
+        let is_exported = f.abi.is_some();
         if !self.in_impl && !is_test && !is_exported {
             self.declared_fns
                 .push((f.name.name.clone(), f.name.span, vis != Visibility::Private));

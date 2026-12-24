@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Synthetic unit that carries program-wide metadata (includes, links, trait
-/// tables, drop tables and derived type lists).
+/// Synthetic unit that carries program-wide metadata (links, trait tables,
+/// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v1";
+const CACHE_MAGIC: &str = "iron-ir-v2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {
@@ -61,7 +61,6 @@ pub fn split(program: Program) -> Vec<IrUnit> {
         vec_types,
         dyn_traits,
         custom_drops,
-        includes,
         links,
     } = program;
 
@@ -111,7 +110,6 @@ pub fn split(program: Program) -> Vec<IrUnit> {
     global.vec_types = vec_types;
     global.dyn_traits = dyn_traits;
     global.custom_drops = custom_drops;
-    global.includes = includes;
     global.links = links;
 
     units
@@ -144,11 +142,6 @@ pub fn merge(mut units: Vec<IrUnit>) -> Program {
             }
         }
         out.custom_drops.extend(p.custom_drops);
-        for inc in p.includes {
-            if !out.includes.contains(&inc) {
-                out.includes.push(inc);
-            }
-        }
         for link in p.links {
             if !out.links.contains(&link) {
                 out.links.push(link);
@@ -258,7 +251,7 @@ fn eliminate_dead_code(program: &mut Program, preserve_tests: bool) {
     let mut processed_traits: HashSet<String> = HashSet::new();
 
     for f in &program.fns {
-        if f.volatile || f.no_mangle || f.source_name == "main" || (preserve_tests && f.is_test) {
+        if f.volatile || f.exported || f.source_name == "main" || (preserve_tests && f.is_test) {
             live_fns.insert(f.name.clone());
         }
     }

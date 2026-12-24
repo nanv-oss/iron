@@ -1,18 +1,15 @@
 // Exported functions can be called from C after building with:
 //   ironc examples/c_export.fe --emit-obj -o iron_export.obj
 
-#[c_export]
-fn iron_add(a: c_int, b: c_int) -> c_int {
+extern "C" fn iron_add(a: c_int, b: c_int) -> c_int {
     a + b
 }
 
-#[no_mangle]
 extern "C" fn iron_multiply(a: c_longlong, b: c_longlong) -> c_longlong {
     a * b
 }
 
-#[c_export]
-fn iron_sum_to(n: c_int) -> c_longlong {
+extern "C" fn iron_sum_to(n: c_int) -> c_longlong {
     let mut total: c_longlong = 0;
     let mut i: c_int = 0;
     while i <= n {

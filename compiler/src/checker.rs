@@ -78,6 +78,7 @@ struct FnBase {
     name_span: Span,
     is_extern: bool,
     no_mangle: bool,
+    exported: bool,
     is_test: bool,
     volatile: bool,
     vis: Visibility,
@@ -255,6 +256,7 @@ struct Instance {
     decl: FnDecl,
     is_test: bool,
     no_mangle: bool,
+    exported: bool,
     volatile: bool,
     path: String,
 }
@@ -516,13 +518,6 @@ impl Checker {
         for attr in &item.attrs {
             let attr_name = attr.name.last().map(|s| s.name.as_str()).unwrap_or("");
             match attr_name {
-                "include" => {
-                    if let Some(AttrArg::Str(header)) = attr.args.first() {
-                        if !self.program.includes.contains(header) {
-                            self.program.includes.push(header.clone());
-                        }
-                    }
-                }
                 "link" => {
                     if let Some(AttrArg::Str(lib)) = attr.args.first() {
                         if !self.program.links.contains(lib) {
@@ -536,11 +531,10 @@ impl Checker {
         match &item.kind {
             ItemKind::Fn(decl) => {
                 let path = join_path(module, &decl.name.name);
-                // `#[c_export]`, `#[no_mangle]` and `extern "C" fn` all keep
-                // the source name and export the symbol with external linkage.
-                let no_mangle = has_attr(&item.attrs, "no_mangle")
-                    || has_attr(&item.attrs, "c_export")
-                    || decl.abi.is_some();
+                // `#[no_mangle]` only disables C name mangling; `extern "C" fn`
+                // exports the symbol with external linkage and the source name.
+                let exported = decl.abi.is_some();
+                let no_mangle = has_attr(&item.attrs, "no_mangle") || exported;
                 if no_mangle && !decl.generics.params.is_empty() {
                     return Err(Diagnostic::error(
                         "C-exported functions cannot be generic",
@@ -557,6 +551,7 @@ impl Checker {
                     name_span: decl.name.span,
                     is_extern: decl.body.is_none(),
                     no_mangle,
+                    exported,
                     is_test,
                     volatile,
                     vis: item.vis,
@@ -697,6 +692,7 @@ impl Checker {
                             name_span: decl.name.span,
                             is_extern: true,
                             no_mangle: true,
+                            exported: false,
                             is_test: false,
                             volatile: false,
                             vis: Visibility::Private,
@@ -2272,6 +2268,7 @@ impl Checker {
             decl: base.decl.clone(),
             is_test: base.is_test,
             no_mangle: base.no_mangle,
+            exported: base.exported,
             volatile: base.volatile,
             path: base.path.clone(),
         };
@@ -2322,6 +2319,7 @@ impl Checker {
             decl: m.method.clone(),
             is_test: false,
             no_mangle: false,
+            exported: false,
             volatile: false,
             path: m.self_ty.to_string(),
         };
@@ -2412,6 +2410,7 @@ impl Checker {
             body: block,
             is_test: inst.is_test,
             no_mangle: inst.no_mangle,
+            exported: inst.exported,
             volatile: inst.volatile,
             unit: self.unit_for_module(&inst.module),
         };
@@ -5598,6 +5597,7 @@ impl Checker {
             body: body_block,
             is_test: false,
             no_mangle: false,
+            exported: false,
             volatile: false,
             unit: closure_unit,
         });

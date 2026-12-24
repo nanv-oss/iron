@@ -44,9 +44,9 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   `impl Drop` destructors, explicit `drop(value)` for deterministic release, immediate cleanup
   of discarded owning values and borrowed temporaries. A `--leak-check` build mode tracks
   allocations and verifies zero leaks in the test suite.
-- **C interop**: `#[include(<header.h>)]` to include C headers, C type aliases (`c_int`, ...),
+- **C interop**: C type aliases (`c_int`, ...),
   `c"..."` C string literals, `extern "C"` declarations including variadic `...` functions,
-  `#[c_export]` / `#[no_mangle]` / `extern "C" fn` exports, `--emit-obj` to link Iron objects
+  `extern "C" fn` exports (`#[no_mangle]` only disables name mangling), `--emit-obj` to link Iron objects
   into C programs, `--library static|shared` to build static archives or shared libraries
   (with the runtime included; Windows shared builds also install the import library),
   `-l`/`-L` and `#[link("...")]` for native libraries.
@@ -59,7 +59,7 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   `#[volatile]` / `#[keep]` roots) and **redundant-code elimination** (statements after
   terminators, constant `if`/`while` branches, constant integer/boolean/char expression
   folding, unused pure locals while preserving `volatile` locals).
-- **Attributes**: `#[test]`, `#[include]`, `#[link]`, `#[c_export]`, `#[no_mangle]`, and
+- **Attributes**: `#[test]`, `#[link]`, `#[no_mangle]`, and
   `#[volatile]` / `#[keep]` to preserve otherwise unused functions, types, or local bindings.
 - **Performance**: monomorphization, C backend with release LTO (`/O2 /GL /LTCG` or
   `-O3 -flto`), inlined fast paths for `Vec` growth, generated hashing/equality per key
@@ -179,20 +179,16 @@ temporary references and custom `Drop` impls; all examples pass cleanly.
 ## C interop
 
 ```rust
-#[include(<stdlib.h>)]
-
 extern "C" {
     fn abs(value: c_int) -> c_int;
     fn puts(message: *const c_char) -> c_int;
     fn strlen(text: *const c_char) -> c_size_t;
 }
 
-#[c_export]
-fn iron_add(a: c_int, b: c_int) -> c_int {
+extern "C" fn iron_add(a: c_int, b: c_int) -> c_int {
     a + b
 }
 
-#[no_mangle]
 extern "C" fn iron_square(n: c_longlong) -> c_longlong {
     n * n
 }
@@ -204,12 +200,14 @@ fn main() {
 }
 ```
 
-- `#[include("x.h")]` or `#[include(<x.h>)]` emits the `#include` in generated C.
+- C headers cannot be included from Iron source; declare the C functions and types you need
+  with `extern "C"` blocks and the `c_*` aliases below. The generated C includes the runtime
+  and standard C headers it needs automatically.
 - Use `c_int`, `c_char`, `c_longlong`, `c_size_t`, `*const c_char`, `*mut c_void`, ... to declare
   C functions and callbacks.
 - `c"..."` is a NUL-terminated `*const c_char`; `"..."` is a borrowed `&str` (not NUL-terminated).
-- `#[c_export]`, `#[no_mangle]` and `extern "C" fn` export a function with its source name and
-  external linkage.
+- `extern "C" fn` exports a function with its source name and external linkage.
+  `#[no_mangle]` only disables C name mangling; it does not export the function.
 - Variadic C declarations: `extern "C" { fn printf(format: *const c_char, ...) -> c_int; }`.
   Extra arguments must be `Copy` scalars or pointers; pass `c"..."` for C strings.
 - Build a linkable object for C callers: `ironc examples/c_export.fe --emit-obj -o iron_export.obj`
@@ -222,7 +220,7 @@ fn main() {
   ironc mathlib.fe --library shared   # Unix: libmathlib.so; Windows: mathlib.dll (+ mathlib.lib)
   ```
 
-  The runtime is compiled into the library, exported `#[c_export]` functions are kept by
+  The runtime is compiled into the library, exported `extern "C" fn` functions are kept by
   dead-code elimination, and Windows shared builds install a matching import `.lib` next to
   the DLL.
 - Link native libraries with `-l name`, `-L dir` or `#[link("name")]`.

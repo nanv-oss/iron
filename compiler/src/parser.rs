@@ -213,41 +213,6 @@ impl Parser {
 
     fn parse_attr_arg(&mut self) -> Result<AttrArg> {
         match self.peek().clone() {
-            TokenKind::Lt => {
-                // `#[include(<stdio.h>)]`: raw header name in angle brackets.
-                self.bump();
-                let mut name = String::new();
-                while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Shr) && !self.at_eof() {
-                    let token = self.bump();
-                    match &token.kind {
-                        TokenKind::Ident(s) => name.push_str(s),
-                        TokenKind::Dot => name.push('.'),
-                        TokenKind::Slash => name.push('/'),
-                        TokenKind::Minus => name.push('-'),
-                        TokenKind::Int { value, .. } => name.push_str(&value.to_string()),
-                        TokenKind::Underscore => name.push('_'),
-                        other => {
-                            return self.error(format!(
-                                "unsupported token `{}` in header name",
-                                other.describe()
-                            ))
-                        }
-                    }
-                }
-                if self.at(&TokenKind::Shr) {
-                    // Split `>>` into two `>` tokens.
-                    let token = self.tokens[self.pos].clone();
-                    let mut second = token.clone();
-                    second.kind = TokenKind::Gt;
-                    second.span.start = token.span.start + 1;
-                    second.span.col = token.span.col + 1;
-                    self.tokens[self.pos].kind = TokenKind::Gt;
-                    self.tokens[self.pos].span.end = token.span.start + 1;
-                    self.tokens.insert(self.pos + 1, second);
-                }
-                self.expect(&TokenKind::Gt)?;
-                Ok(AttrArg::Str(format!("<{}>", name)))
-            }
             TokenKind::Str(value) => {
                 self.bump();
                 Ok(AttrArg::Str(value))

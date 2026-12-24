@@ -7,7 +7,7 @@ process.
 ## Features
 
 - **Syntax highlighting** — keywords, primitive/C/built-in types, user types, functions, macro
-  definitions (`macro name`) and macro calls, attributes (`#[include(<...>)]`, `#[c_export]`, ...),
+  definitions (`macro name`) and macro calls, attributes (`#[link]`, `#[no_mangle]`, ...),
   line/doc/block comments, strings with format placeholders, `c"..."` C strings, characters and
   lifetimes, numeric literals with bases and suffixes, operators.
 - **Hover** — inferred types for variables, parameters and pattern bindings; field types;

@@ -118,7 +118,6 @@
   "Extern C block": {
     "prefix": "extern",
     "body": [
-      "#[include(<${1:stdlib.h}>)]",
       "extern \"C\" {",
       "    fn ${2:function}(${3:arg}: ${4:c_int}) -> ${5:c_int};",
       "}"

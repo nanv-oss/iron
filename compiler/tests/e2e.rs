@@ -1120,15 +1120,12 @@ fn c_interop_headers_and_c_strings() {
         &[(
             "root.fe",
             r#"
-#[include(<stdlib.h>)]
-
 extern "C" {
     fn abs(value: c_int) -> c_int;
     fn strlen(text: *const c_char) -> c_size_t;
 }
 
-#[c_export]
-fn exported_add(a: c_int, b: c_int) -> c_int {
+extern "C" fn exported_add(a: c_int, b: c_int) -> c_int {
     a + b
 }
 
@@ -1152,8 +1149,6 @@ fn c_interop_variadic_functions() {
         &[(
             "root.fe",
             r#"
-#[include(<stdio.h>)]
-
 extern "C" {
     fn printf(format: *const c_char, ...) -> c_int;
 }
@@ -1235,8 +1230,7 @@ fn builds_static_and_shared_libraries() {
         &[(
             "mathlib.fe",
             r#"
-#[c_export]
-fn iron_add(a: c_int, b: c_int) -> c_int {
+extern "C" fn iron_add(a: c_int, b: c_int) -> c_int {
     a + b
 }
 "#,

@@ -25,8 +25,6 @@ pub struct Program {
     pub dyn_traits: Vec<DynTraitDef>,
     /// Concrete ADT canonical key -> generated method C name for custom `Drop` impls.
     pub custom_drops: HashMap<String, String>,
-    /// C headers requested with `#[include("...")]`.
-    pub includes: Vec<String>,
     /// Native libraries requested with `#[link("...")]`.
     pub links: Vec<String>,
 }
@@ -93,7 +91,11 @@ pub struct TFn {
     pub ret: Ty,
     pub body: TBlock,
     pub is_test: bool,
+    /// Uses the source name without C name mangling.
     pub no_mangle: bool,
+    /// Exported with external linkage (`extern "C" fn`).
+    #[serde(default)]
+    pub exported: bool,
     /// Kept even when unreferenced (`#[volatile]`).
     #[serde(default)]
     pub volatile: bool,

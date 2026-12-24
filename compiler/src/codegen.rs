@@ -164,8 +164,8 @@ impl<'a> Codegen<'a> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let storage = if f.no_mangle { "" } else { "static " };
-            let export = if f.no_mangle { "IRON_SHARED_EXPORT " } else { "" };
+            let storage = if f.exported { "" } else { "static " };
+            let export = if f.exported { "IRON_SHARED_EXPORT " } else { "" };
             let _ = writeln!(
                 fn_protos,
                 "{}{}{} {}({});",
@@ -205,16 +205,6 @@ impl<'a> Codegen<'a> {
         out.push_str("#else\n");
         out.push_str("#define IRON_SHARED_EXPORT\n");
         out.push_str("#endif\n");
-        for header in &self.program.includes {
-            let trimmed = header.trim();
-            if trimmed.starts_with('<') && trimmed.ends_with('>') {
-                let _ = writeln!(out, "#include {}", trimmed);
-            } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-                let _ = writeln!(out, "#include {}", trimmed);
-            } else {
-                let _ = writeln!(out, "#include \"{}\"", escape_header(trimmed));
-            }
-        }
         out.push_str("\n");
         out.push_str(&prelude);
         out.push_str(&fn_protos);
@@ -786,8 +776,8 @@ impl<'a> Codegen<'a> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let storage = if f.no_mangle { "" } else { "static " };
-        let export = if f.no_mangle { "IRON_SHARED_EXPORT " } else { "" };
+        let storage = if f.exported { "" } else { "static " };
+        let export = if f.exported { "IRON_SHARED_EXPORT " } else { "" };
         let _ = writeln!(
             out,
             "{}{}{} {}({}) {{",
@@ -3184,9 +3174,6 @@ fn root_place_var(e: &TExpr) -> Option<String> {
         TExprKind::VecIndex { vec, .. } => root_place_var(vec),
         _ => None,
     }
-}
-
-fn escape_header(s: &str) -> String {    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn c_string_lit(s: &str) -> String {
