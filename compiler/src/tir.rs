@@ -9,6 +9,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::token::Span;
 use crate::types::Ty;
+use std::collections::HashMap;
 
 #[derive(Default, Debug)]
 pub struct Program {
@@ -21,6 +22,8 @@ pub struct Program {
     pub vec_types: Vec<Ty>,
     /// Trait metadata for every trait used as a trait object.
     pub dyn_traits: Vec<DynTraitDef>,
+    /// Concrete ADT canonical key -> generated method C name for custom `Drop` impls.
+    pub custom_drops: HashMap<String, String>,
     /// C headers requested with `#[include("...")]`.
     pub includes: Vec<String>,
     /// Native libraries requested with `#[link("...")]`.
@@ -130,6 +133,10 @@ pub enum TStmt {
         name: String,
         ty: Ty,
     },
+    /// Run the destructor for a place/value immediately (`drop(x)`).
+    Drop {
+        value: TExpr,
+    },
     Expr(TExpr),
     If {
         cond: TExpr,
@@ -190,6 +197,9 @@ pub enum TPat {
         name: String,
         ty: Ty,
         mutable: bool,
+        /// True when matching through a borrowed scrutinee and the binding is
+        /// a reference into the scrutinee rather than a moved/copied value.
+        by_ref: bool,
     },
     Literal(TLit),
     Enum {

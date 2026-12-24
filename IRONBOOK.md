@@ -342,8 +342,9 @@ u.birthday();
 - `impl` blocks hold methods (`&self`, `&mut self`, `self`) and associated functions.
 - `Self { ... }` constructs the implementing type; field shorthand `Self { x, y }` works.
 - Field access and method calls auto-dereference references (`&T`, `&String`, ...).
-- Struct update syntax `User { name: ..., ..old }` copies remaining fields; it is only allowed
-  when those fields are `Copy`.
+- Struct update syntax `User { name: ..., ..old }` takes the remaining fields from `old`,
+  moving owned fields and dropping overridden fields of a consumed source. It is not allowed
+  on types that implement `Drop`.
 - Tuple structs: `struct Pair(i32, i32);` constructed with `Pair(1, 2)`; fields via `.0`, `.1`.
 - Unit structs (`struct Marker;`) are constructed by naming them.
 
@@ -407,8 +408,11 @@ while let Some(n) = numbers.get(i) {
 ```
 
 Matching an owned value moves it into the match (and cleans it up afterwards). Matching a
-reference (`match &value` or `match self`) borrows: bindings in such a match must be `Copy`,
-and the borrowed value is not dropped.
+reference (`match &value` or `match self`) borrows: non-`Copy` bindings become references to
+the matched fields, `Copy` bindings remain values, and the borrowed value is not dropped.
+Guards may bind non-`Copy` values and read/borrow them, but cannot move owned values. Owned
+matches on a type that implements `Drop` cannot move fields out in the pattern; match by
+reference or use wildcards so the value can be dropped normally.
 
 ## 2.9 Option, Result and `?`
 
@@ -490,8 +494,9 @@ fn show(shape: &dyn Drawable) { shape.draw(); }       // vtable dispatch
 - A `&Concrete` coerces to `&dyn Trait` through a generated vtable with thunks.
 - Recursive trait-method calls on `self` inside default methods are supported.
 - Built-in marker/derive traits recognized in bounds: `Send`, `Sync`, `Copy`, `Clone`,
-  `Debug`, `Display`, `Default`, `PartialEq`, `Eq`, `Hash`, `Drop`, `Sized`. (They act as
-  bounds; they do not generate methods.)
+  `Debug`, `Display`, `Default`, `PartialEq`, `Eq`, `Hash`, `Sized` (they act as bounds and do
+  not generate methods). `Drop` is special: `impl Drop for T { fn drop(&mut self) { ... } }`
+  registers a custom destructor invoked before fields are dropped (see Chapter 3).
 - Trait objects do not support associated types or generic methods; a by-value `self` method
   makes a trait non-object-safe.
 
@@ -723,9 +728,30 @@ A type is **owning** (needs a destructor) if it is, or contains:
 | tuple / array | elements | drop each element |
 | struct | fields | drop fields in order |
 | enum | active variant | switch on tag, drop active variant fields |
+| struct/enum with `impl Drop` | custom destructor | call `drop(&mut self)`, then drop fields |
 
 Everything else (`i*`, `u*`, `f*`, `bool`, `char`, `&str`, references, raw pointers, fn
 pointers, `&dyn Trait`, and structs/enums composed only of these) is `Copy`.
+
+Custom destructors are declared with the built-in `Drop` trait:
+
+```rust
+struct Buffer {
+    data: String,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        println!("releasing {}", self.data);
+    }
+}
+```
+
+A type with a `Drop` impl is always owning and never `Copy`, even if all fields are `Copy`.
+`Drop::drop` must be a non-generic method with the signature `fn drop(&mut self)` returning
+`()`, and a type may have at most one `Drop` impl. The custom method runs before the fields are
+dropped automatically. It cannot be called directly (`value.drop()` is rejected); use the
+explicit `drop(value)` function described below.
 
 ## 3.2 Moves
 
@@ -744,11 +770,26 @@ For a local variable, a move:
 1. marks it moved — later uses are the error `use of moved value`;
 2. is rejected while the value is borrowed (`cannot move ... while it is borrowed`);
 3. emits a reset of the source storage to all-zero bytes after the consuming statement. The
-   destination owns the resource; the source's drop is a no-op. Resetting happens after the
-   destination is evaluated, so `return s;` returns the owned value and then resets `s`
-   before function-exit drops run.
+   destination owns the resource; the moved-from variable is also removed from the scope's
+   automatic drop list, so custom destructors do not run on moved values. Resetting happens
+   after the destination is evaluated, so `return s;` returns the owned value and then resets
+   `s` before function-exit drops run.
 
-Reassignment (`x = new_value;`) reinitializes a moved variable.
+Reassignment (`x = new_value;`) reinitializes a moved variable and re-arms its automatic drop.
+
+Explicit destruction uses the built-in `drop(value)` function (also available as
+`std::mem::drop(value)`): it takes ownership, runs the destructor immediately, and marks a
+moved local as moved, so later use is rejected and scope exit does not drop it again.
+
+```rust
+let file = Buffer { data: String::from("log") };
+drop(file);                    // destructor runs here, deterministically
+// file is moved; using it now is a compile error
+```
+
+Owned temporaries in expression statements and `let _ = expr;` (for example a discarded
+`String` or the ignored `Option` returned by `HashMap::insert`) are destroyed immediately at
+the end of the statement instead of waiting for scope exit.
 
 ### Rejected moves
 
@@ -791,11 +832,23 @@ Drops emit in reverse declaration order for each lexical scope:
   and zero the source slot; bindings are dropped at arm end; after the arms, the subject is
   dropped, freeing fields not bound by the pattern.
 - **Assignment** `x = value`: the old value of an owning variable/field/index is dropped before
-  storing the new one.
+  storing the new one. Assigning to a moved variable re-arms its drop.
 - **Parameters**: owning parameters are dropped at function exit (unless moved out).
 - **Results in `main`**: a returned `Result` is dropped by the wrapper after inspection.
+- **Discarded values**: owning results of expression statements and `let _ = expr;` are dropped
+  immediately at the end of the statement, including ignored `Option`s from `insert`/`remove`.
+- **Borrowed temporaries**: owned temporaries passed by reference (format arguments, `&expr`,
+  borrowed receivers, temporary map keys, temporary method receivers) are kept in hidden
+  droppable locals and released at scope exit.
+- **Custom destructors**: drop glue calls a type's `impl Drop::drop(&mut self)` method first,
+  then drops its fields (or active enum variant fields).
+- **Explicit drop**: `drop(value)` / `std::mem::drop(value)` runs the destructor immediately;
+  the value is consumed and a moved local is reset so it is not dropped twice.
 
-Destructors are generated on demand as functions named `iron_glue_drop_<type>`.
+Destructors are generated on demand as functions named `iron_glue_drop_<type>`; custom drop
+methods are monomorphized per concrete type and invoked from that glue. Move zeroing removes
+moved-from locals from active drop scopes, and reassignment restores them, so custom
+destructors execute exactly once.
 
 ## 3.4 Borrow checking
 
@@ -844,20 +897,20 @@ temporaries) asserting zero live allocations. All examples pass the leak check. 
 
 ## 3.6 Limits
 
-- Custom `Drop` impls are not executed yet; `Drop` is a recognized bound only.
-- Guards cannot bind non-`Copy` values or move owned values.
-- `match` on a borrowed value requires `Copy` bindings.
-- Struct update syntax only copies remaining `Copy` fields.
-- Discarded owning return values (e.g. ignoring the `Option` returned by `HashMap::insert`
-  when the value owns memory, or ignoring a function returning `String`) are not freed. Bind
-  the result or use `Copy` types.
+- Guards cannot move owned values (they may bind and read/borrow non-`Copy` bindings).
+- Owned `match` patterns cannot move fields out of a type that implements `Drop`; match by
+  reference or use wildcards so the value drops normally. Struct update syntax is likewise not
+  allowed on `Drop` types.
+- Destructors do not run during a panic: panics abort without unwinding.
 - Borrow checking is lexical and conservative; there is no NLL-style early release and only
   root-variable precision. `&mut dyn Trait` mutability is not tracked precisely.
 - Returning references to locals is not prevented by lifetime analysis; lifetime annotations
   are parsed and ignored.
 - `any` is linear (not `Copy`); pass `&any` to inspect.
 - Closures cannot capture; capturing closures are rejected.
-- Panics abort without unwinding (no destructors run on panic).
+- Partially moving fields out of a non-`Drop` aggregate that has fields with custom `Drop`
+  impls is not tracked with per-field drop flags; the remaining aggregate drop may observe a
+  zeroed field.
 
 ---
 
@@ -1503,9 +1556,13 @@ are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, n
 - Type system: primitives, C aliases, strings, Vec, HashMap, arrays, slices, tuples, refs, raw
   pointers, fn pointers, Option/Result, `?`, generics with monomorphization, traits (bounds,
   default methods, `dyn Trait` vtables), `any` (tagged, owned, matchable), `class` sugar.
-- Ownership: moves with reset, rejected partial moves, lexical borrow checking, generated drop
-  glue, drops on scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
-  runtime tracking with double-free detection, leak-check e2e test and all examples clean.
+- Ownership: moves with reset and re-armed drops, rejected partial moves, lexical borrow
+  checking, custom `Drop` impls executed before field drops, explicit `drop(x)` /
+  `std::mem::drop(x)`, immediate cleanup of discarded owning results and borrowed temporaries,
+  guards with non-`Copy` bindings, borrowed matches binding non-`Copy` fields by reference,
+  owned-field struct update, generated drop glue, drops on
+  scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
+  runtime tracking with double-free detection, leak-check e2e tests and all examples clean.
 - C interop: `#[include]`, C type aliases, `c"..."`, extern declarations, `#[c_export]` /
   `#[no_mangle]` / `extern "C" fn`, `--emit-obj` verified with a C caller, library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
@@ -1520,17 +1577,17 @@ are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, n
 
 ## Known limitations
 
-1. Custom `Drop` impls are not run; ignored owning return values are not freed; panics abort
-   without unwinding; borrow checking is lexical with root-variable precision; lifetimes are
-   parsed but ignored; capturing closures and `async`/`await` are unsupported; guards and
-   borrowed matches restrict owning bindings.
+1. Panics abort without unwinding, so destructors do not run for values live at the panic
+   point; borrow checking is lexical with root-variable precision; lifetimes are parsed but
+   ignored; capturing closures and `async`/`await` are unsupported; guards cannot move owned
+   values, and owned patterns cannot move fields out of `Drop` types.
 2. `i128`/`u128` not supported by the MSVC backend; no Iron-level optimizer passes beyond C
    compiler LTO and codegen fast paths.
 3. No incremental compilation, package manager, formatter, semantic LSP (the VS Code extension
    uses the analyzer server directly), or shared/static library output.
 4. C interop lacks varargs, C macro invocation, direct header struct import, C++ interop.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
-   requires `Copy` items; struct update syntax requires `Copy` remaining fields.
+   requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
 7. `std` is small: prelude, fs, io, env, time, process, thread; no networking/HTTP/JSON/async.
 8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
@@ -1541,7 +1598,8 @@ are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, n
 
 ## Roadmap
 
-1. Custom `Drop` impls, drop flags for conditional moves and ignored owning results.
+1. Drop flags for conditional/partial moves (including fields with custom `Drop` impls) and
+   unwinding destructors on panic.
 2. NLL-style and field-precise borrow checking, reference lifetimes.
 3. Capturing closures and async runtime.
 4. `--library shared|static`, generated C headers, varargs wrappers.

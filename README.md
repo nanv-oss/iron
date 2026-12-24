@@ -39,8 +39,10 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   tuples, references, raw pointers, function pointers, `Option`/`Result`, monomorphized
   generics, trait bounds, default methods and `dyn Trait` vtables, dynamic `any`.
 - **Memory safety with no GC**: moves, lexical borrow checking, and **automatic destruction**
-  (drop glue for strings, collections, structs, enums, tuples, arrays, `any`). A
-  `--leak-check` build mode tracks allocations and verifies zero leaks in the test suite.
+  (drop glue for strings, collections, structs, enums, tuples, arrays, `any`), custom
+  `impl Drop` destructors, explicit `drop(value)` for deterministic release, immediate cleanup
+  of discarded owning values and borrowed temporaries. A `--leak-check` build mode tracks
+  allocations and verifies zero leaks in the test suite.
 - **C interop**: `#[include(<header.h>)]` to include C headers, C type aliases (`c_int`, ...),
   `c"..."` C string literals, `extern "C"` declarations, `#[c_export]` / `#[no_mangle]` /
   `extern "C" fn` exports, `--emit-obj` to link Iron objects into C programs, `-l`/`-L` and
@@ -136,10 +138,14 @@ fn main() {
 ```
 
 The checker rejects use-after-move, moves while borrowed, conflicting borrows, and moving owned
-values out of fields or references. Moved-from locals are zeroed after the consuming statement,
-and every lexical scope, loop iteration, `return`, `break`, `continue` and match arm emits
-drops in reverse declaration order. See [The Iron Book](IRONBOOK.md#3-ownership-memory-safety-and-leak-checking) for the exact
-rules and current limits (custom `Drop` impls, ignored owning return values, lexical borrows).
+values out of fields or references. Moved-from locals are zeroed after the consuming statement
+and skipped by automatic drops; every lexical scope, loop iteration, `return`, `break`,
+`continue` and match arm emits drops in reverse declaration order. Custom destructors use
+`impl Drop for T { fn drop(&mut self) { ... } }` (run before fields are dropped), and
+`drop(value)` / `std::mem::drop(value)` destroys a value immediately for deterministic
+resource release. Discarded owning results and borrowed temporaries are freed automatically.
+See [The Iron Book](IRONBOOK.md#3-ownership-memory-safety-and-leak-checking) for the exact
+rules and current limits (lexical borrows, no panic unwinding, NLL/lifetimes not implemented).
 
 ### Leak checking
 
@@ -149,8 +155,9 @@ ironc root.fe --run --leak-check
 
 With `--leak-check` the runtime records every allocation, detects double/invalid frees, and
 reports live allocations at process exit (`IRON_LEAK_VERBOSE=1` prints a pass message). The
-end-to-end suite includes a leak-check test covering strings, nested collections, enums with
-owned payloads, loops, reassignment and formatting temporaries; all examples pass cleanly.
+end-to-end suite includes leak-check tests covering strings, nested collections, enums with
+owned payloads, loops, reassignment, formatting temporaries, discarded owning values,
+temporary references and custom `Drop` impls; all examples pass cleanly.
 
 ## C interop
 
@@ -346,8 +353,8 @@ manual dispatches:
 ## Current limits
 
 See [The Iron Book](IRONBOOK.md#8-project-status-limits-and-roadmap)
-for the complete list. The headline items: no custom `Drop` impl execution yet, no capturing
-closures, no async/await, lexical (non-NLL) borrow checking, no token-tree/derive/attribute
-macros (user-defined expression macros are supported; see
+for the complete list. The headline items: panics abort without unwinding (no destructor
+unwinding), no capturing closures, no async/await, lexical (non-NLL) borrow checking, no
+token-tree/derive/attribute macros (user-defined expression macros are supported; see
 [The Iron Book](IRONBOOK.md#217-user-defined-macros)), no package manager/formatter/LSP, and no
 shared-library output mode (use `--emit-obj` with your linker).

@@ -54,6 +54,8 @@ struct Codegen<'a> {
     loop_drop_depths: Vec<usize>,
     /// Names of locals in the current function that own droppable values.
     droppable: HashSet<String>,
+    /// Locals with a runtime drop flag (`_alive_<name>`) for conditional moves.
+    alive_vars: HashSet<String>,
 }
 
 impl<'a> Codegen<'a> {
@@ -84,6 +86,7 @@ impl<'a> Codegen<'a> {
             drop_scopes: Vec::new(),
             loop_drop_depths: Vec::new(),
             droppable: HashSet::new(),
+            alive_vars: HashSet::new(),
         }
     }
 
@@ -781,15 +784,20 @@ impl<'a> Codegen<'a> {
             f.name,
             params
         );
-        let mut body = String::new();
         self.drop_scopes.clear();
         self.loop_drop_depths.clear();
         self.droppable.clear();
+        self.alive_vars.clear();
         self.drop_scopes.push(Vec::new());
+        let mut body = String::new();
         for p in &f.params {
             if self.type_needs_drop(&p.ty) {
                 self.drop_scopes[0].push((p.name.clone(), p.ty.clone()));
                 self.droppable.insert(p.name.clone());
+                if self.alive_vars.insert(p.name.clone()) {
+                    self.indent(&mut body, 1);
+                    let _ = writeln!(body, "bool {} = true;", alive_name(&p.name));
+                }
             }
         }
         self.emit_block(&f.body, &mut body, 1, &f.ret, false)?;
@@ -858,7 +866,17 @@ impl<'a> Codegen<'a> {
             }
             if let Some(drop_fn) = self.emit_drop_fn(ty)? {
                 self.indent(out, indent);
-                let _ = writeln!(out, "{}(&{});", drop_fn, name);
+                if self.alive_vars.contains(name) {
+                    let _ = writeln!(out, "if ({}) {{", alive_name(name));
+                    self.indent(out, indent + 1);
+                    let _ = writeln!(out, "{}(&{});", drop_fn, name);
+                    self.indent(out, indent + 1);
+                    let _ = writeln!(out, "{} = false;", alive_name(name));
+                    self.indent(out, indent);
+                    let _ = writeln!(out, "}}");
+                } else {
+                    let _ = writeln!(out, "{}(&{});", drop_fn, name);
+                }
             }
         }
         Ok(())
@@ -889,6 +907,9 @@ impl<'a> Codegen<'a> {
             Ty::Array(inner, _) => self.type_needs_drop(inner),
             Ty::Adt { base, args } => {
                 let key = Ty::adt_key(base, args);
+                if self.program.custom_drops.contains_key(&key) {
+                    return true;
+                }
                 if let Some(s) = self.struct_map.get(&key) {
                     s.fields.iter().any(|f| self.type_needs_drop(&f.ty))
                 } else if let Some(e) = self.enum_map.get(&key) {
@@ -973,6 +994,9 @@ impl<'a> Codegen<'a> {
             }
             Ty::Adt { base, args } => {
                 let adt_key = Ty::adt_key(base, args);
+                if let Some(custom) = self.program.custom_drops.get(&adt_key).cloned() {
+                    let _ = writeln!(f, "    {}(v);", custom);
+                }
                 if let Some(s) = self.struct_map.get(&adt_key).cloned() {
                     for (i, field) in s.fields.iter().enumerate() {
                         if let Some(sub) = self.emit_drop_fn(&field.ty)? {
@@ -1027,6 +1051,10 @@ impl<'a> Codegen<'a> {
                 }
                 if *owned && self.type_needs_drop(ty) {
                     self.droppable.insert(name.clone());
+                    if self.alive_vars.insert(name.clone()) {
+                        self.indent(out, indent);
+                        let _ = writeln!(out, "bool {} = true;", alive_name(name));
+                    }
                     if let Some(scope) = self.drop_scopes.last_mut() {
                         scope.push((name.clone(), ty.clone()));
                     }
@@ -1035,6 +1063,35 @@ impl<'a> Codegen<'a> {
             TStmt::Forget { name, .. } => {
                 self.indent(out, indent);
                 let _ = writeln!(out, "memset(&{}, 0, sizeof({}));", name, name);
+                if self.alive_vars.contains(name) {
+                    self.indent(out, indent);
+                    let _ = writeln!(out, "{} = false;", alive_name(name));
+                }
+            }
+            TStmt::Drop { value } => {
+                if self.type_needs_drop(&value.ty) {
+                    if let Some(drop_fn) = self.emit_drop_fn(&value.ty)? {
+                        let v = self.emit_expr(value)?;
+                        let root = root_place_var(value)
+                            .filter(|n| self.alive_vars.contains(n));
+                        match root {
+                            Some(name) => {
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "if ({}) {{", alive_name(&name));
+                                self.indent(out, indent + 1);
+                                let _ = writeln!(out, "{}(&({}));", drop_fn, v);
+                                self.indent(out, indent + 1);
+                                let _ = writeln!(out, "{} = false;", alive_name(&name));
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "}}");
+                            }
+                            None => {
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "{}(&({}));", drop_fn, v);
+                            }
+                        }
+                    }
+                }
             }
             TStmt::Expr(e) => {
                 if matches!(e.kind, TExprKind::Unit) {
@@ -1187,18 +1244,40 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(out, "{} {}= {};", t, op.text(), v);
                     }
                     None => {
+                        let root = root_place_var(target);
                         let owning_place = self.type_needs_drop(&target.ty)
-                            && root_place_var(target)
-                                .map(|n| self.droppable.contains(&n))
+                            && root
+                                .as_ref()
+                                .map(|n| self.droppable.contains(n))
                                 .unwrap_or(false);
                         if owning_place {
                             if let Some(drop_fn) = self.emit_drop_fn(&target.ty)? {
-                                self.indent(out, indent);
-                                let _ = writeln!(out, "{}(&({}));", drop_fn, t);
+                                match root.filter(|n| self.alive_vars.contains(n)) {
+                                    Some(name) => {
+                                        self.indent(out, indent);
+                                        let _ = writeln!(out, "if ({}) {{", alive_name(&name));
+                                        self.indent(out, indent + 1);
+                                        let _ = writeln!(out, "{}(&({}));", drop_fn, t);
+                                        self.indent(out, indent);
+                                        let _ = writeln!(out, "}}");
+                                    }
+                                    None => {
+                                        self.indent(out, indent);
+                                        let _ = writeln!(out, "{}(&({}));", drop_fn, t);
+                                    }
+                                }
                             }
                         }
                         self.indent(out, indent);
                         let _ = writeln!(out, "{} = {};", t, v);
+                        if let TExprKind::Var(name) = &target.kind {
+                            if self.type_needs_drop(&target.ty)
+                                && self.alive_vars.contains(name)
+                            {
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "{} = true;", alive_name(name));
+                            }
+                        }
                     }
                 }
             }
@@ -1289,9 +1368,9 @@ impl<'a> Codegen<'a> {
                 self.indent(out, indent + 2);
                 let _ = writeln!(out, "{} {} = {};", self.c_ty(ty), name, init);
                 if self.type_needs_drop(ty) {
-                    if owned && init.starts_with(&subject) {
+                    if self.alive_vars.insert(name.clone()) {
                         self.indent(out, indent + 2);
-                        let _ = writeln!(out, "memset(&({}), 0, sizeof({}));", init, init);
+                        let _ = writeln!(out, "bool {} = true;", alive_name(name));
                     }
                     self.drop_scopes
                         .last_mut()
@@ -1307,20 +1386,27 @@ impl<'a> Codegen<'a> {
                 Some(g) => {
                     self.indent(out, indent + 2);
                     let _ = writeln!(out, "if ({}) {{", g);
+                    // Owned bindings moved from the subject are only transferred
+                    // after the guard succeeds; on failure the subject stays intact
+                    // for later arms and the aliases are not dropped.
+                    self.emit_binding_moves(&bindings, &subject, owned, out, indent + 3);
                     self.indent(out, indent + 3);
                     let _ = writeln!(out, "{} = true;", matched);
                     self.emit_block(&arm.body, out, indent + 3, &Ty::Unit, false)?;
+                    let depth = self.drop_scopes.len() - 1;
+                    self.emit_scope_drops(depth, out, indent + 3)?;
                     self.indent(out, indent + 2);
                     let _ = writeln!(out, "}}");
                 }
                 None => {
+                    self.emit_binding_moves(&bindings, &subject, owned, out, indent + 2);
                     self.indent(out, indent + 2);
                     let _ = writeln!(out, "{} = true;", matched);
                     self.emit_block(&arm.body, out, indent + 2, &Ty::Unit, false)?;
+                    let depth = self.drop_scopes.len() - 1;
+                    self.emit_scope_drops(depth, out, indent + 2)?;
                 }
             }
-            let depth = self.drop_scopes.len() - 1;
-            self.emit_scope_drops(depth, out, indent + 2)?;
             self.drop_scopes.pop();
             self.indent(out, indent + 1);
             let _ = writeln!(out, "}}");
@@ -1342,6 +1428,25 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    fn emit_binding_moves(
+        &mut self,
+        bindings: &[(String, Ty, String)],
+        subject: &str,
+        owned: bool,
+        out: &mut String,
+        indent: usize,
+    ) {
+        if !owned {
+            return;
+        }
+        for (_, ty, init) in bindings {
+            if self.type_needs_drop(ty) && init.starts_with(subject) {
+                self.indent(out, indent);
+                let _ = writeln!(out, "memset(&({}), 0, sizeof({}));", init, init);
+            }
+        }
+    }
+
     fn emit_pattern(
         &mut self,
         pat: &TPat,
@@ -1354,8 +1459,18 @@ impl<'a> Codegen<'a> {
             TPat::Wild => {
                 cond.push_str("true");
             }
-            TPat::Binding { name, ty, .. } => {
-                bindings.push((name.clone(), ty.clone(), subject.to_string()));
+            TPat::Binding {
+                name,
+                ty,
+                by_ref,
+                ..
+            } => {
+                let init = if *by_ref {
+                    format!("&({})", subject)
+                } else {
+                    subject.to_string()
+                };
+                bindings.push((name.clone(), ty.clone(), init));
                 cond.push_str("true");
             }
             TPat::Literal(lit) => {
@@ -3042,6 +3157,10 @@ fn type_helper_name(ty: &Ty) -> String {
     }
 }
 
+fn alive_name(name: &str) -> String {
+    format!("_alive_{}", name)
+}
+
 fn root_place_var(e: &TExpr) -> Option<String> {
     match &e.kind {
         TExprKind::Var(n) => Some(n.clone()),
@@ -3130,6 +3249,7 @@ fn collect_block_tys(block: &TBlock, out: &mut Vec<Ty>) {
                 }
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
+            TStmt::Drop { value } => collect_expr_tys(value, out),
             TStmt::Expr(e) => collect_expr_tys(e, out),
             TStmt::If {
                 cond,

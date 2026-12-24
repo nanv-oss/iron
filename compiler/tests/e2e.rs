@@ -80,6 +80,49 @@ fn expect_run(name: &str, files: &[(&str, &str)], expected: &str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Compile, run with runtime leak tracking, and assert a clean leak report
+/// plus the expected stdout fragments in order.
+fn expect_run_leak_check(name: &str, files: &[(&str, &str)], expected: &[&str]) {
+    if !c_compiler_available() {
+        eprintln!("skipping `{}`: no C compiler available", name);
+        return;
+    }
+    let dir = project(name, files);
+    let output = Command::new(bin())
+        .args(["root.fe", "--run", "--leak-check"])
+        .current_dir(&dir)
+        .env("IRON_LEAK_VERBOSE", "1")
+        .output()
+        .expect("failed to run ironc");
+    assert!(
+        output.status.success(),
+        "{} failed\nstdout:\n{}\nstderr:\n{}",
+        name,
+        stdout(&output),
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("leak check passed"),
+        "{}: expected a clean leak check, got:\n{}\nstdout:\n{}",
+        name,
+        err,
+        stdout(&output)
+    );
+    let out = stdout(&output);
+    let mut pos = 0usize;
+    for needle in expected {
+        match out[pos..].find(needle) {
+            Some(idx) => pos += idx + needle.len(),
+            None => panic!(
+                "{}: expected {:?} after offset {} in output:\n{}\nstderr:\n{}",
+                name, needle, pos, out, err
+            ),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Check-only, expecting a compile error containing `expected`.
 fn expect_error(name: &str, files: &[(&str, &str)], expected: &str) {
     let dir = project(name, files);
@@ -782,6 +825,260 @@ fn main() {
     assert!(out.contains("buckets = 2"), "{}", out);
     assert!(out.contains("hello"), "{}", out);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_drop_and_explicit_drop_work() {
+    expect_run_leak_check(
+        "custom_drop",
+        &[(
+            "root.fe",
+            r#"struct Tracked {
+    name: String,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        println!("drop {}", self.name);
+    }
+}
+
+struct Wrapper {
+    name: String,
+    inner: Tracked,
+}
+
+impl Drop for Wrapper {
+    fn drop(&mut self) {
+        println!("wrap {}", self.name);
+    }
+}
+
+fn make() -> Tracked {
+    Tracked { name: String::from("temp") }
+}
+
+fn main() {
+    let a = Tracked { name: String::from("a") };
+    {
+        let b = Tracked { name: String::from("b") };
+    }
+    let mut c = Tracked { name: String::from("c") };
+    c = Tracked { name: String::from("c2") };
+    let d = Wrapper {
+        name: String::from("w"),
+        inner: Tracked { name: String::from("inner") },
+    };
+    drop(a);
+    drop(make());
+    let e = Tracked { name: String::from("e") };
+    let f = e;
+    let items = vec![
+        Tracked { name: String::from("v1") },
+        Tracked { name: String::from("v2") },
+    ];
+    drop(items);
+    println!("end {}", f.name);
+}
+"#,
+        )],
+        &[
+            "drop b",
+            "drop c",
+            "drop a",
+            "drop temp",
+            "drop v1",
+            "drop v2",
+            "end e",
+            "drop e",
+            "wrap w",
+            "drop inner",
+            "drop c2",
+        ],
+    );
+}
+
+#[test]
+fn discarded_and_temporary_owned_values_do_not_leak() {
+    expect_run_leak_check(
+        "discard_temps",
+        &[(
+            "root.fe",
+            r#"fn make_string() -> String {
+    String::from("hello")
+}
+
+fn make_vec() -> Vec<String> {
+    vec![String::from("a"), String::from("b")]
+}
+
+fn greet(s: &str) -> usize {
+    s.len()
+}
+
+fn main() {
+    make_string();
+    let _ = make_string();
+    let mut map: HashMap<String, String> = HashMap::new();
+    map.insert(String::from("k"), String::from("v"));
+    let mut map2: HashMap<i32, String> = HashMap::new();
+    map2.insert(1, String::from("old"));
+    map2.insert(1, String::from("new"));
+    println!("{} {}", map.len(), map2.len());
+    println!("{} {}", make_vec().len(), make_string().len());
+    println!("{}", make_string() == "hello");
+    assert_eq!(make_string(), "hello");
+    println!("{}", greet(make_string()));
+    let borrowed = &make_string();
+    println!("{}", borrowed.len());
+    let text: &str = make_string();
+    println!("{}", text);
+    println!("{}", (if true { String::from("if") } else { String::from("else") }).len());
+    for item in &make_vec() {
+        println!("{}", item);
+    }
+    let v = vec![String::from("x")];
+    for n in vec![1, 2, 3] {
+        println!("{}", n + v.len() as i32);
+    }
+}
+"#,
+        )],
+        &[
+            "1 1",
+            "2 5",
+            "true",
+            "5",
+            "5",
+            "hello",
+            "2",
+            "a",
+            "b",
+            "2",
+            "3",
+            "4",
+        ],
+    );
+}
+
+#[test]
+fn guards_borrowed_match_struct_update_and_rest_drop() {
+    expect_run_leak_check(
+        "memory_ownership_patterns",
+        &[(
+            "root.fe",
+            r#"struct User {
+    name: String,
+    age: i32,
+    tag: String,
+}
+
+struct Pair {
+    a: String,
+    b: String,
+}
+
+fn main() {
+    let old = User {
+        name: String::from("old"),
+        age: 1,
+        tag: String::from("t"),
+    };
+    let updated = User {
+        name: String::from("new"),
+        ..old
+    };
+    println!("{} {} {}", updated.name, updated.age, updated.tag);
+    let source = User {
+        name: String::from("A"),
+        age: 2,
+        tag: String::from("x"),
+    };
+    let moved = User { age: 3, ..source };
+    println!("{} {} {}", moved.name, moved.age, moved.tag);
+
+    let value = Some(String::from("hi"));
+    match value {
+        Some(s) if s.len() == 1 => println!("one {}", s),
+        Some(s) if s.len() == 2 => println!("two {}", s),
+        Some(s) => println!("other {}", s),
+        None => println!("none"),
+    }
+    let borrowed = Some(String::from("hello"));
+    match &borrowed {
+        Some(s) if s.len() > 3 => println!("borrowed {}", s),
+        Some(s) => println!("short {}", s),
+        None => println!("none"),
+    }
+    println!("{}", borrowed.unwrap());
+    let copy = Some(5);
+    match &copy {
+        Some(n) => println!("copy {}", n + 1),
+        None => println!("none"),
+    }
+    let pair = Pair {
+        a: String::from("keep"),
+        b: String::from("dropped"),
+    };
+    let Pair { a, .. } = pair;
+    println!("{}", a);
+}
+"#,
+        )],
+        &[
+            "new 1 t",
+            "A 3 x",
+            "two hi",
+            "borrowed hello",
+            "hello",
+            "copy 6",
+            "keep",
+        ],
+    );
+}
+
+#[test]
+fn memory_manager_error_cases() {
+    expect_error(
+        "drop_bad_signature",
+        &[(
+            "root.fe",
+            "struct Foo { x: i32 }\nimpl Drop for Foo {\n    fn drop(&self) {}\n}\nfn main() {}\n",
+        )],
+        "`Drop::drop` must have the signature `fn drop(&mut self)`",
+    );
+    expect_error(
+        "drop_missing_method",
+        &[(
+            "root.fe",
+            "struct Foo { x: i32 }\nimpl Drop for Foo {}\nfn main() {}\n",
+        )],
+        "must define `fn drop(&mut self)`",
+    );
+    expect_error(
+        "drop_direct_call",
+        &[(
+            "root.fe",
+            "struct Foo { x: i32 }\nimpl Drop for Foo {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let f = Foo { x: 1 };\n    f.drop();\n}\n",
+        )],
+        "cannot be called directly",
+    );
+    expect_error(
+        "drop_use_after_drop",
+        &[(
+            "root.fe",
+            "struct Foo { name: String }\nfn main() {\n    let f = Foo { name: String::from(\"x\") };\n    drop(f);\n    println!(\"{}\", f.name);\n}\n",
+        )],
+        "use of moved value",
+    );
+    expect_error(
+        "drop_struct_update",
+        &[(
+            "root.fe",
+            "struct Foo { name: String, age: i32 }\nimpl Drop for Foo {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let a = Foo { name: String::from(\"a\"), age: 1 };\n    let b = Foo { age: 2, ..a };\n}\n",
+        )],
+        "struct update syntax on a type that implements `Drop`",
+    );
 }
 
 #[test]

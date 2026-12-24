@@ -322,6 +322,10 @@ pub struct Checker {
 
     struct_defs: HashMap<String, StructDef>,
     enum_defs: HashMap<String, EnumDef>,
+    /// Base paths of structs/enums that have an `impl Drop` block.
+    custom_drop_bases: HashSet<String>,
+    /// Concrete ADT canonical key -> C name of its instantiated `Drop::drop`.
+    drop_methods: HashMap<String, String>,
     instances: HashMap<String, Instance>,
     queue: Vec<String>,
     checked: HashSet<String>,
@@ -356,6 +360,8 @@ impl Checker {
             fn_order: Vec::new(),
             struct_defs: HashMap::new(),
             enum_defs: HashMap::new(),
+            custom_drop_bases: HashSet::new(),
+            drop_methods: HashMap::new(),
             instances: HashMap::new(),
             queue: Vec::new(),
             checked: HashSet::new(),
@@ -1350,13 +1356,24 @@ impl Checker {
         Ok(out)
     }
 
+    fn is_stable_place(&self, e: &TExpr) -> bool {
+        match &e.kind {
+            TExprKind::Var(name) => self.is_local_c_name(name),
+            TExprKind::Field { base, .. }
+            | TExprKind::TupleField { base, .. }
+            | TExprKind::Index { base, .. } => self.is_stable_place(base),
+            TExprKind::Deref(_) => true,
+            _ => false,
+        }
+    }
+
     /// For borrowed parameters: keep an owned temporary argument in a
     /// droppable local so it is freed at scope exit.
     fn borrow_temp(&mut self, e: TExpr) -> Result<TExpr> {
-        if self.needs_drop(&e.ty) && !is_place_expr(&e) {
-            let tmp = self.fresh("_arg");
+        if self.needs_drop(&e.ty) && !self.is_stable_place(&e) {
             let ty = e.ty.clone();
             let span = e.span;
+            let tmp = self.declare_local("_arg", ty.clone(), false, span);
             self.emit(TStmt::Let {
                 name: tmp.clone(),
                 ty: ty.clone(),
@@ -2056,6 +2073,7 @@ impl Checker {
     }
 
     fn check_all(&mut self) -> Result<tir::Program> {
+        self.collect_drop_impls()?;
         let order = self.fn_order.clone();
         for path in order {
             let base = self.fn_bases.get(&path).cloned().unwrap();
@@ -2069,6 +2087,20 @@ impl Checker {
             }
         }
         self.process_queue()?;
+        // Instantiate Drop::drop for every concrete type that has a Drop impl.
+        // Method bodies may in turn instantiate more concrete types.
+        loop {
+            let before_methods = self.drop_methods.len();
+            let before_defs = self.struct_defs.len() + self.enum_defs.len();
+            self.instantiate_drop_methods()?;
+            self.process_queue()?;
+            if self.drop_methods.len() == before_methods
+                && self.struct_defs.len() + self.enum_defs.len() == before_defs
+            {
+                break;
+            }
+        }
+        self.program.custom_drops = self.drop_methods.clone();
         self.finish_program();
         Ok(std::mem::take(&mut self.program))
     }
@@ -2305,6 +2337,162 @@ impl Checker {
     // Methods
     // -----------------------------------------------------------------
 
+    fn collect_drop_impls(&mut self) -> Result<()> {
+        let impls = self.impls.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (block, module) in &impls {
+            let Some(tp) = &block.trait_path else {
+                continue;
+            };
+            if !trait_is_drop_path(tp) {
+                continue;
+            }
+            let impl_generics = generic_names_from_block(block);
+            let base_subst: HashMap<String, Ty> = impl_generics
+                .iter()
+                .map(|g| (g.clone(), Ty::Param(g.clone())))
+                .collect();
+            let pattern = self
+                .resolve_type_in(&block.self_ty, &base_subst, module, None)
+                .map_err(|d| self.attach_file(d, module))?;
+            let Ty::Adt { base, .. } = &pattern else {
+                return Err(Diagnostic::error(
+                    "`Drop` can only be implemented for a struct or enum",
+                    block.self_ty.span,
+                ));
+            };
+            if !seen.insert(base.clone()) {
+                return Err(Diagnostic::error(
+                    format!("type `{}` has more than one `Drop` implementation", base),
+                    block.self_ty.span,
+                ));
+            }
+            let mut found = false;
+            for item in &block.items {
+                let ItemKind::Fn(decl) = &item.kind else {
+                    continue;
+                };
+                if decl.name.name != "drop" {
+                    continue;
+                }
+                found = true;
+                let receiver = decl.params.first().and_then(|p| p.receiver);
+                if decl.params.len() != 1 || receiver != Some(Receiver::RefMut) {
+                    return Err(Diagnostic::error(
+                        "`Drop::drop` must have the signature `fn drop(&mut self)`",
+                        decl.name.span,
+                    ));
+                }
+                if !decl.generics.params.is_empty() {
+                    return Err(Diagnostic::error(
+                        "`Drop::drop` cannot be generic",
+                        decl.name.span,
+                    ));
+                }
+                let sig = self
+                    .resolve_sig(decl, module, Some(&pattern), &impl_generics, &base_subst)
+                    .map_err(|d| self.attach_file(d, module))?;
+                if sig.ret != Ty::Unit {
+                    return Err(Diagnostic::error(
+                        "`Drop::drop` must return `()`",
+                        decl.name.span,
+                    ));
+                }
+            }
+            if !found {
+                return Err(Diagnostic::error(
+                    format!(
+                        "`Drop` implementation for `{}` must define `fn drop(&mut self)`",
+                        base
+                    ),
+                    block.self_ty.span,
+                ));
+            }
+            self.custom_drop_bases.insert(base.clone());
+        }
+        Ok(())
+    }
+
+    fn find_drop_method(&mut self, ty: &Ty) -> Result<Option<MethodMatch>> {
+        let impls = self.impls.clone();
+        for (impl_block, module) in &impls {
+            let Some(tp) = &impl_block.trait_path else {
+                continue;
+            };
+            if !trait_is_drop_path(tp) {
+                continue;
+            }
+            let impl_generics = generic_names_from_block(impl_block);
+            let base_subst: HashMap<String, Ty> = impl_generics
+                .iter()
+                .map(|g| (g.clone(), Ty::Param(g.clone())))
+                .collect();
+            let pattern_self = self
+                .resolve_type_in(&impl_block.self_ty, &base_subst, module, None)?;
+            let mut subst = HashMap::new();
+            if self.unify(&pattern_self, ty, &mut subst).is_err() {
+                continue;
+            }
+            for item in &impl_block.items {
+                let ItemKind::Fn(decl) = &item.kind else {
+                    continue;
+                };
+                if decl.name.name != "drop" {
+                    continue;
+                }
+                let receiver = decl.params.first().and_then(|p| p.receiver);
+                return Ok(Some(MethodMatch {
+                    impl_block: impl_block.clone(),
+                    method: decl.clone(),
+                    module: module.clone(),
+                    subst,
+                    receiver,
+                    trait_path: Some(tp.display()),
+                    self_ty: ty.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn instantiate_drop_methods(&mut self) -> Result<()> {
+        let mut types: Vec<Ty> = Vec::new();
+        for def in self.struct_defs.values() {
+            if !def.ty.contains_param() {
+                types.push(def.ty.clone());
+            }
+        }
+        for def in self.enum_defs.values() {
+            if !def.ty.contains_param() {
+                types.push(def.ty.clone());
+            }
+        }
+        types.sort_by_key(|t| t.to_string());
+        for ty in types {
+            let Ty::Adt { base, args } = &ty else {
+                continue;
+            };
+            if !self.custom_drop_bases.contains(base) {
+                continue;
+            }
+            let key = Ty::adt_key(base, args);
+            if self.drop_methods.contains_key(&key) {
+                continue;
+            }
+            let Some(m) = self.find_drop_method(&ty)? else {
+                return Err(Diagnostic::error(
+                    format!("`{}` has a `Drop` implementation without a `drop` method", ty),
+                    Span::default(),
+                ));
+            };
+            let c_name = self.method_c_name(&m, &[]);
+            self.instantiate_method(&m, &m.subst, c_name.clone())
+                .map_err(|d| self.attach_file(d, &m.module))?;
+            self.drop_methods.insert(key, c_name);
+        }
+        Ok(())
+    }
+
     fn check_bounds(
         &mut self,
         generics: &Generics,
@@ -2438,6 +2626,9 @@ impl Checker {
     fn is_copy_ty(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Adt { base, args } => {
+                if self.custom_drop_bases.contains(base) {
+                    return false;
+                }
                 let key = Ty::adt_key(base, args);
                 if let Some(def) = self.struct_defs.get(&key) {
                     def.fields.iter().all(|(_, t)| self.is_copy_ty(t))
@@ -2657,6 +2848,9 @@ impl Checker {
             Ty::Tuple(items) => items.iter().any(|t| self.needs_drop(t)),
             Ty::Array(inner, _) => self.needs_drop(inner),
             Ty::Adt { base, args } => {
+                if self.custom_drop_bases.contains(base) {
+                    return true;
+                }
                 let key = Ty::adt_key(base, args);
                 if let Some(def) = self.struct_defs.get(&key) {
                     def.fields.iter().any(|(_, t)| self.needs_drop(t))
@@ -3229,7 +3423,7 @@ impl Checker {
                         tail = Some(Box::new(e));
                     } else {
                         let e = self.lower_expr(expr, None)?;
-                        self.emit(TStmt::Expr(e));
+                        self.discard_value(e)?;
                         self.flush_pending_moves();
                     }
                 }
@@ -3248,6 +3442,76 @@ impl Checker {
         self.pop_scope();
         self.cur.pending_moves = saved_pending;
         Ok(TBlock { stmts, tail })
+    }
+
+    /// Lower a block used as an expression. The block gets its own C scope so
+    /// locals are dropped when the block ends; a value-producing tail is
+    /// assigned to a non-owning temporary before the block's drops run.
+    fn lower_block_expr(
+        &mut self,
+        block: &Block,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Result<TExpr> {
+        let TBlock { mut stmts, tail } = self.lower_block(block, expected)?;
+        match tail {
+            None => {
+                self.emit(TStmt::Block(TBlock { stmts, tail: None }));
+                Ok(TExpr::new(TExprKind::Unit, Ty::Unit, span))
+            }
+            Some(t) if t.ty.is_unit() || t.ty.is_never() => {
+                let ty = t.ty.clone();
+                self.emit(TStmt::Block(TBlock {
+                    stmts,
+                    tail: Some(t),
+                }));
+                Ok(TExpr::new(TExprKind::Unit, ty, span))
+            }
+            Some(t) => {
+                let ty = t.ty.clone();
+                let tmp = self.temp_var(&ty, span);
+                self.consume_value(&t)?;
+                stmts.push(TStmt::Assign {
+                    target: tmp.clone(),
+                    op: None,
+                    value: *t,
+                });
+                self.emit(TStmt::Block(TBlock { stmts, tail: None }));
+                Ok(tmp)
+            }
+        }
+    }
+
+    /// Drop an owned value that was evaluated only for its side effects.
+    fn discard_value(&mut self, e: TExpr) -> Result<()> {
+        if e.ty.is_unit() || e.ty.is_never() {
+            self.emit(TStmt::Expr(e));
+            return Ok(());
+        }
+        if self.needs_drop(&e.ty) {
+            self.consume_value(&e)?;
+            let ty = e.ty.clone();
+            let tmp = self.fresh("_discard");
+            self.emit(TStmt::Let {
+                name: tmp.clone(),
+                ty: ty.clone(),
+                init: Some(e),
+                owned: false,
+            });
+            self.emit(TStmt::Drop {
+                value: TExpr::new(TExprKind::Var(tmp), ty, Span::default()),
+            });
+        } else {
+            self.emit(TStmt::Expr(e));
+        }
+        Ok(())
+    }
+
+    fn is_local_c_name(&self, c_name: &str) -> bool {
+        self.cur
+            .scopes
+            .iter()
+            .any(|scope| scope.values().any(|v| v.c_name == c_name))
     }
 
     /// Move a block's tail value into a non-droppable temporary so that any
@@ -3283,6 +3547,7 @@ impl Checker {
         init: Option<&Expr>,
         span: Span,
     ) -> Result<()> {
+        let uninitialized = init.is_none();
         let expected = match ty {
             Some(t) => Some(self.resolve_type(t)?),
             None => None,
@@ -3318,15 +3583,43 @@ impl Checker {
         if let PatKind::Binding { name, .. } = &pat.kind {
             if let Some(local) = self.lookup_local(&name.name).cloned() {
                 self.attach_loans(&value_for_loans, &local.c_name);
+                if uninitialized {
+                    // `let x: T;` starts uninitialized: clear it and disarm its
+                    // drop flag until an assignment initializes it.
+                    let (c_name, ty) = (local.c_name.clone(), local.ty.clone());
+                    self.emit(TStmt::Forget { name: c_name, ty });
+                }
             }
         }
         Ok(())
     }
 
     fn bind_pattern(&mut self, pat: &Pat, value: TExpr) -> Result<()> {
+        if let Ty::Adt { base, .. } = &value.ty {
+            if self.custom_drop_bases.contains(base)
+                && matches!(pat.kind, PatKind::Struct { .. } | PatKind::TupleStruct { .. })
+            {
+                return self.err(
+                    "cannot destructure a type that implements `Drop`; bind the whole value instead",
+                    pat.span,
+                );
+            }
+        }
         match &pat.kind {
             PatKind::Wild => {
-                if !matches!(value.kind, TExprKind::Var(_)) {
+                if self.needs_drop(&value.ty) {
+                    let ty = value.ty.clone();
+                    let tmp = self.fresh("_discard");
+                    self.emit(TStmt::Let {
+                        name: tmp.clone(),
+                        ty: ty.clone(),
+                        init: Some(value),
+                        owned: false,
+                    });
+                    self.emit(TStmt::Drop {
+                        value: TExpr::new(TExprKind::Var(tmp), ty, Span::default()),
+                    });
+                } else if !matches!(value.kind, TExprKind::Var(_)) {
                     self.emit(TStmt::Expr(value));
                 }
                 Ok(())
@@ -3451,6 +3744,21 @@ impl Checker {
                         format!("pattern does not mention all fields of `{}`", def.canonical),
                         pat.span,
                     );
+                }
+                if *rest {
+                    for (idx, (_, fty)) in def.fields.iter().enumerate() {
+                        if !seen.contains(&idx) && self.needs_drop(fty) {
+                            let field = TExpr::new(
+                                TExprKind::Field {
+                                    base: Box::new(base.clone()),
+                                    index: idx,
+                                },
+                                fty.clone(),
+                                pat.span,
+                            );
+                            self.emit(TStmt::Drop { value: field });
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -3610,6 +3918,7 @@ impl Checker {
                 if *mutable && !self.place_is_mutable(&e) {
                     return self.err("cannot take a mutable borrow of this value", expr.span);
                 }
+                let e = self.borrow_temp(e)?;
                 let place = self.ensure_place(e)?;
                 let inner_ty = place.ty.clone();
                 if let Some(root) = root_var(&place) {
@@ -3634,17 +3943,7 @@ impl Checker {
                 then_branch,
                 else_branch,
             } => self.lower_if(cond, then_branch, else_branch.as_deref(), expected, expr.span),
-            ExprKind::Block(block) => {
-                let b = self.lower_block(block, expected)?;
-                let TBlock { stmts, tail } = b;
-                for s in stmts {
-                    self.emit(s);
-                }
-                Ok(match tail {
-                    Some(t) => *t,
-                    None => TExpr::new(TExprKind::Unit, Ty::Unit, expr.span),
-                })
-            }
+            ExprKind::Block(block) => self.lower_block_expr(block, expected, expr.span),
             ExprKind::While { cond, body } => {
                 let c = self.lower_expr(cond, Some(&Ty::Bool))?;
                 self.expect_ty(&c.ty, &Ty::Bool, cond.span)?;
@@ -3807,17 +4106,7 @@ impl Checker {
                 self.emit(TStmt::Continue);
                 Ok(TExpr::new(TExprKind::Unit, Ty::Never, expr.span))
             }
-            ExprKind::UnsafeBlock(block) => {
-                let b = self.lower_block(block, expected)?;
-                let TBlock { stmts, tail } = b;
-                for s in stmts {
-                    self.emit(s);
-                }
-                Ok(match tail {
-                    Some(t) => *t,
-                    None => TExpr::new(TExprKind::Unit, Ty::Unit, expr.span),
-                })
-            }
+            ExprKind::UnsafeBlock(block) => self.lower_block_expr(block, expected, expr.span),
             ExprKind::Unit => Ok(TExpr::new(TExprKind::Unit, Ty::Unit, expr.span)),
         }
     }
@@ -3931,6 +4220,16 @@ impl Checker {
                 let l = self.lower_expr(lhs, None)?;
                 let r = self.lower_expr(rhs, Some(&l.ty))?;
                 if is_string_like(&l.ty) && is_string_like(&r.ty) {
+                    let l = if l.ty == Ty::String {
+                        self.borrow_temp(l)?
+                    } else {
+                        l
+                    };
+                    let r = if r.ty == Ty::String {
+                        self.borrow_temp(r)?
+                    } else {
+                        r
+                    };
                     return self.string_compare_call(op, l, r, span);
                 }
                 let (l, r, _) = if l.ty != r.ty {
@@ -4371,6 +4670,7 @@ impl Checker {
                 iter.span,
             );
         }
+        let iter_expr = self.borrow_temp(iter_expr)?;
         let iter_place = self.ensure_place(iter_expr)?;
         self.cur.loop_depth += 1;
         self.push_scope_span(body.span);
@@ -4617,7 +4917,8 @@ impl Checker {
                 span,
             )),
             Ty::Vec(elem) => {
-                let place = self.ensure_place(b)?;
+                let place = self.borrow_temp(b)?;
+                let place = self.ensure_place(place)?;
                 Ok(TExpr::new(
                     TExprKind::VecIndex {
                         vec: Box::new(place),
@@ -4741,16 +5042,49 @@ impl Checker {
         if let Some(rest_expr) = rest {
             let r = self.lower_expr(rest_expr, Some(&ty))?;
             self.expect_ty(&r.ty, &ty, rest_expr.span)?;
-            for (idx, (_, fty)) in def.fields.iter().enumerate() {
-                if !seen.contains(&idx) && self.needs_drop(fty) {
-                    return self.err(
-                        "struct update syntax cannot copy owned fields; construct the value explicitly",
-                        rest_expr.span,
-                    );
-                }
+            if self.custom_drop_bases.contains(&def.base) {
+                return self.err(
+                    "cannot use struct update syntax on a type that implements `Drop`",
+                    rest_expr.span,
+                );
             }
-            self.consume_value(&r)?;
-            let place = self.ensure_place(r)?;
+            let missing_owned = def
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(idx, (_, fty))| !seen.contains(&idx) && self.needs_drop(fty));
+            let rest_is_place = is_place_expr(&r);
+            if missing_owned && rest_is_place && !matches!(r.kind, TExprKind::Var(_)) {
+                return self.err(
+                    "cannot move owned fields out of a field or reference with struct update syntax",
+                    rest_expr.span,
+                );
+            }
+            let source_consumed = !rest_is_place || matches!(r.kind, TExprKind::Var(_));
+            let place = if rest_is_place {
+                r
+            } else {
+                self.ensure_place(r)?
+            };
+            if source_consumed {
+                // Fields overridden by explicit values are dropped now. Fields
+                // taken from `..source` are bitwise moved below, and the source
+                // local is reset after this statement so it is not dropped again.
+                for (idx, (_, fty)) in def.fields.iter().enumerate() {
+                    if seen.contains(&idx) && self.needs_drop(fty) {
+                        let field = TExpr::new(
+                            TExprKind::Field {
+                                base: Box::new(place.clone()),
+                                index: idx,
+                            },
+                            fty.clone(),
+                            span,
+                        );
+                        self.emit(TStmt::Drop { value: field });
+                    }
+                }
+                self.consume_value(&place)?;
+            }
             for (idx, (_, fty)) in def.fields.iter().enumerate() {
                 if seen.contains(&idx) {
                     continue;
@@ -4763,7 +5097,23 @@ impl Checker {
                     fty.clone(),
                     span,
                 );
-                out.push((idx, field));
+                if self.needs_drop(fty) {
+                    // Materialize each moved field into a non-owning temporary so
+                    // the new struct takes ownership and the source can be reset.
+                    let tmp = self.fresh("_move");
+                    self.emit(TStmt::Let {
+                        name: tmp.clone(),
+                        ty: fty.clone(),
+                        init: Some(field),
+                        owned: false,
+                    });
+                    out.push((
+                        idx,
+                        TExpr::new(TExprKind::Var(tmp), fty.clone(), span),
+                    ));
+                } else {
+                    out.push((idx, field));
+                }
             }
         } else if seen.len() != def.fields.len() {
             let missing: Vec<_> = def
@@ -4874,6 +5224,32 @@ impl Checker {
     ) -> Result<Option<TExpr>> {
         let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
         match segs.as_slice() {
+            ["drop"] | ["std", "mem", "drop"] | ["mem", "drop"] => {
+                if args.len() != 1 {
+                    return self.err("`drop` takes one argument", span);
+                }
+                if args[0].name.is_some() {
+                    return self.err("`drop` does not accept named arguments", args[0].value.span);
+                }
+                let mut e = self.lower_expr(&args[0].value, None)?;
+                let ty = e.ty.clone();
+                if self.needs_drop(&ty) {
+                    if !is_place_expr(&e) {
+                        let tmp = self.fresh("_drop");
+                        self.emit(TStmt::Let {
+                            name: tmp.clone(),
+                            ty: ty.clone(),
+                            init: Some(e),
+                            owned: false,
+                        });
+                        e = TExpr::new(TExprKind::Var(tmp), ty, args[0].value.span);
+                    } else {
+                        self.consume_value(&e)?;
+                    }
+                    self.emit(TStmt::Drop { value: e });
+                }
+                Ok(Some(TExpr::new(TExprKind::Unit, Ty::Unit, span)))
+            }
             ["String", "from"] => {
                 if args.len() != 1 {
                     return self.err("`String::from` takes one argument", span);
@@ -5263,7 +5639,10 @@ impl Checker {
         expected: Option<&Ty>,
         span: Span,
     ) -> Result<TExpr> {
-        let recv = self.lower_expr(receiver, None)?;
+        let mut recv = self.lower_expr(receiver, None)?;
+        if matches!(recv.ty, Ty::Vec(_) | Ty::HashMap(..) | Ty::String) {
+            recv = self.borrow_temp(recv)?;
+        }
         if let Some(result) = self.lower_builtin_method(recv.clone(), &method.name, args, span)? {
             self.record_builtin_method_hover(&recv.ty, method, &result, span);
             return Ok(result);
@@ -5295,6 +5674,14 @@ impl Checker {
                 method.span,
             );
         };
+        if let Some(tp) = &m.trait_path {
+            if tp.rsplit("::").next() == Some("Drop") {
+                return self.err(
+                    "`Drop::drop` cannot be called directly; use `drop(value)` or let the owner drop it",
+                    method.span,
+                );
+            }
+        }
         self.lower_method_match(m, Some(recv), args, expected, span, method.span)
     }
 
@@ -5559,6 +5946,7 @@ impl Checker {
                 if required_mut && !self.place_is_mutable(&recv) {
                     return self.err("cannot take a mutable borrow of this value", span);
                 }
+                let recv = self.borrow_temp(recv)?;
                 let place = self.ensure_place(recv)?;
                 let ty = place.ty.clone();
                 Ok(TExpr::new(
@@ -6260,6 +6648,7 @@ impl Checker {
                     };
                     let mut e = self.lower_expr(&arg.value, expected.as_ref())?;
                     if param_ty == Ty::Str && e.ty == Ty::String {
+                        e = self.borrow_temp(e)?;
                         e = TExpr::new(
                             TExprKind::Call {
                                 func: "iron_string_as_str".into(),
@@ -6316,6 +6705,7 @@ impl Checker {
             return Ok(e);
         }
         if expected == &Ty::Str && e.ty == Ty::String {
+            let e = self.borrow_temp(e)?;
             return Ok(TExpr::new(
                 TExprKind::Call {
                     func: "iron_string_as_str".into(),
@@ -6588,8 +6978,14 @@ impl Checker {
                 if args.len() != 2 {
                     return self.err(format!("`{}!` requires two arguments", name), span);
                 }
-                let l = self.lower_expr(&args[0], None)?;
-                let r = self.lower_expr(&args[1], Some(&l.ty))?;
+                let mut l = self.lower_expr(&args[0], None)?;
+                let mut r = self.lower_expr(&args[1], Some(&l.ty))?;
+                if l.ty == Ty::String {
+                    l = self.borrow_temp(l)?;
+                }
+                if r.ty == Ty::String {
+                    r = self.borrow_temp(r)?;
+                }
                 let eq = if is_string_like(&l.ty) && is_string_like(&r.ty) {
                     self.string_compare_call(BinOp::Eq, l, r, span)?
                 } else {
@@ -6782,7 +7178,7 @@ impl Checker {
             },
         };
         let vec_ty = Ty::Vec(Box::new(elem.clone()));
-        let name = self.fresh("_vec");
+        let name = self.declare_local("_vec", vec_ty.clone(), true, span);
         self.emit(TStmt::Let {
             name: name.clone(),
             ty: vec_ty.clone(),
@@ -6791,7 +7187,7 @@ impl Checker {
                 vec_ty.clone(),
                 span,
             )),
-            owned: false,
+            owned: true,
         });
         let mut elements: Vec<(TExpr, Span)> = Vec::new();
         if let Some(e) = pre_lowered {
@@ -6872,20 +7268,9 @@ impl Checker {
                         );
                     }
                     // Formatting only borrows its arguments. If an argument is
-                    // an owned temporary (not a place), keep it in a droppable
-                    // local so it is released at scope exit.
-                    if self.needs_drop(&e.ty) && !is_place_expr(&e) {
-                        let tmp = self.fresh("_fmtarg");
-                        let ty = e.ty.clone();
-                        let arg_span = value_args[arg_index].span;
-                        self.emit(TStmt::Let {
-                            name: tmp.clone(),
-                            ty: ty.clone(),
-                            init: Some(e),
-                            owned: true,
-                        });
-                        e = TExpr::new(TExprKind::Var(tmp), ty, arg_span);
-                    }
+                    // an owned temporary, keep it in a droppable local so it is
+                    // released at scope exit.
+                    e = self.borrow_temp(e)?;
                     pieces.push(FormatPiece::Arg {
                         index: arg_index,
                         debug,
@@ -7105,29 +7490,27 @@ impl Checker {
             self.push_scope_span(arm.body.span);
             let mut bindings = Vec::new();
             let pat = if arm.pats.len() == 1 {
-                self.check_pattern(&arm.pats[0], &match_ty, true, &mut bindings)?
+                self.check_pattern(&arm.pats[0], &match_ty, true, was_ref, &mut bindings)?
             } else {
                 let mut alts = Vec::new();
                 for p in &arm.pats {
-                    alts.push(self.check_pattern(p, &match_ty, false, &mut bindings)?);
+                    alts.push(self.check_pattern(p, &match_ty, false, was_ref, &mut bindings)?);
                 }
                 TPat::Or(alts)
             };
-            if was_ref && pat_has_owned_binding(&pat, &|t| self.is_copy_ty(t)) {
-                return self.err(
-                    "cannot bind a non-Copy value from a borrowed scrutinee; match the owned value or bind a Copy field",
-                    arm.pats[0].span,
-                );
+            if !was_ref {
+                if let Ty::Adt { base, .. } = &match_ty {
+                    if self.custom_drop_bases.contains(base) && tpat_has_binding(&pat) {
+                        return self.err(
+                            "cannot move fields out of a type that implements `Drop` in a pattern; match by reference or use wildcards",
+                            arm.pats[0].span,
+                        );
+                    }
+                }
             }
             let outer_pending = std::mem::take(&mut self.cur.pending_moves);
             let guard = match &arm.guard {
                 Some(g) => {
-                    if pat_has_owned_binding(&pat, &|t| self.is_copy_ty(t)) {
-                        return self.err(
-                            "guards on patterns that bind non-Copy values are not supported yet",
-                            g.span,
-                        );
-                    }
                     let e = self.lower_expr(g, Some(&Ty::Bool))?;
                     self.expect_ty(&e.ty, &Ty::Bool, g.span)?;
                     if !self.cur.pending_moves.is_empty() {
@@ -7280,6 +7663,7 @@ impl Checker {
                     name: ok_bind.clone(),
                     ty: args[0].clone(),
                     mutable: false,
+                    by_ref: false,
                 }],
             },
             guard: None,
@@ -7310,6 +7694,7 @@ impl Checker {
                         name: err_bind.clone(),
                         ty: args[1].clone(),
                         mutable: false,
+                        by_ref: false,
                     }],
                 },
                 guard: None,
@@ -7381,6 +7766,7 @@ impl Checker {
         pat: &Pat,
         ty: &Ty,
         allow_bindings: bool,
+        bind_by_ref: bool,
         bindings: &mut Vec<(String, Ty)>,
     ) -> Result<TPat> {
         match &pat.kind {
@@ -7396,8 +7782,14 @@ impl Checker {
                 if !allow_bindings {
                     return self.err("bindings are not allowed here", name.span);
                 }
-                let c_name = self.declare_local(&name.name, ty.clone(), *mutable, name.span);
-                self.record_binding_at(&name.name, ty, *mutable, name.span, false);
+                let binding_by_ref = bind_by_ref && !self.is_copy_ty(ty);
+                let binding_ty = if binding_by_ref {
+                    Ty::Ref(false, Box::new(ty.clone()))
+                } else {
+                    ty.clone()
+                };
+                let c_name = self.declare_local(&name.name, binding_ty.clone(), *mutable, name.span);
+                self.record_binding_at(&name.name, &binding_ty, *mutable, name.span, false);
                 self.record_hover(
                     name.span,
                     "variable",
@@ -7405,15 +7797,16 @@ impl Checker {
                         "{}{}: {}",
                         if *mutable { "mut " } else { "" },
                         name.name,
-                        ty
+                        binding_ty
                     ),
                     "pattern binding".to_string(),
                 );
-                bindings.push((c_name.clone(), ty.clone()));
+                bindings.push((c_name.clone(), binding_ty.clone()));
                 Ok(TPat::Binding {
                     name: c_name,
-                    ty: ty.clone(),
+                    ty: binding_ty,
                     mutable: *mutable,
+                    by_ref: binding_by_ref,
                 })
             }
             PatKind::Literal(lit) => Ok(TPat::Literal(self.check_lit(lit, ty, pat.span)?)),
@@ -7452,8 +7845,13 @@ impl Checker {
                         return self.err("`any` patterns take exactly one binding", pat.span);
                     }
                     let payload_ty = tag.payload_ty();
-                    let sub =
-                        self.check_pattern(&items[0], &payload_ty, allow_bindings, bindings)?;
+                    let sub = self.check_pattern(
+                        &items[0],
+                        &payload_ty,
+                        allow_bindings,
+                        bind_by_ref,
+                        bindings,
+                    )?;
                     return Ok(TPat::Any {
                         tag,
                         field: Some(Box::new(sub)),
@@ -7483,7 +7881,7 @@ impl Checker {
                             .map(|s| s.span)
                             .unwrap_or(pat.span);
                         self.record_variant_def(vspan, &base, &rest[0]);
-                        self.enum_pattern_fields(&key, idx, items, bindings)
+                        self.enum_pattern_fields(&key, idx, items, bind_by_ref, bindings)
                     }
                     Decl::Variant { enum_path, variant } if rest.is_empty() => {
                         self.require_enum_ty(ty, &enum_path, pat.span)?;
@@ -7495,7 +7893,7 @@ impl Checker {
                             .ok_or_else(|| {
                                 Diagnostic::error("unknown enum variant", pat.span)
                             })?;
-                        self.enum_pattern_fields(&key, idx, items, bindings)
+                        self.enum_pattern_fields(&key, idx, items, bind_by_ref, bindings)
                     }
                     Decl::Struct(_) => {
                         let key = ty.adt_key_of().ok_or_else(|| {
@@ -7523,6 +7921,7 @@ impl Checker {
                                 item,
                                 &def.fields[i].1,
                                 allow_bindings,
+                                bind_by_ref,
                                 bindings,
                             )?;
                             fields.push((i, sub));
@@ -7560,7 +7959,7 @@ impl Checker {
                             .unwrap_or(pat.span);
                         self.record_variant_def(vspan, &enum_base, &rest_path[0]);
                         self.enum_struct_pattern(
-                            &key, idx, fields, *rest, bindings,
+                            &key, idx, fields, *rest, bind_by_ref, bindings,
                         )
                     }
                     Decl::Variant { enum_path, variant } if rest_path.is_empty() => {
@@ -7573,7 +7972,7 @@ impl Checker {
                             .ok_or_else(|| {
                                 Diagnostic::error("unknown enum variant", pat.span)
                             })?;
-                        self.enum_struct_pattern(&key, idx, fields, *rest, bindings)
+                        self.enum_struct_pattern(&key, idx, fields, *rest, bind_by_ref, bindings)
                     }
                     Decl::Struct(_) => {
                         let key = ty.adt_key_of().ok_or_else(|| {
@@ -7616,8 +8015,14 @@ impl Checker {
                             }
                             let fty = def.fields[idx].1.clone();
                             let sub = match sub {
-                                Some(p) => self.check_pattern(p, &fty, allow_bindings, bindings)?,
-                                None => self.shorthand_binding(name, &fty)?,
+                                Some(p) => self.check_pattern(
+                                    p,
+                                    &fty,
+                                    allow_bindings,
+                                    bind_by_ref,
+                                    bindings,
+                                )?,
+                                None => self.shorthand_binding(name, &fty, bind_by_ref)?,
                             };
                             out.push((idx, sub));
                         }
@@ -7648,7 +8053,13 @@ impl Checker {
                 }
                 let mut out = Vec::new();
                 for (item, ty) in items.iter().zip(tys) {
-                    out.push(self.check_pattern(item, ty, allow_bindings, bindings)?);
+                    out.push(self.check_pattern(
+                        item,
+                        ty,
+                        allow_bindings,
+                        bind_by_ref,
+                        bindings,
+                    )?);
                 }
                 Ok(TPat::Tuple(out))
             }
@@ -7681,7 +8092,7 @@ impl Checker {
                 let mut alts = Vec::new();
                 for p in pats {
                     self.push_scope();
-                    let t = self.check_pattern(p, ty, false, bindings)?;
+                    let t = self.check_pattern(p, ty, false, bind_by_ref, bindings)?;
                     self.pop_scope();
                     alts.push(t);
                 }
@@ -7695,6 +8106,7 @@ impl Checker {
         key: &str,
         variant: usize,
         items: &[Pat],
+        bind_by_ref: bool,
         bindings: &mut Vec<(String, Ty)>,
     ) -> Result<TPat> {
         let def = self
@@ -7715,7 +8127,7 @@ impl Checker {
         }
         let mut out = Vec::new();
         for (item, (_, fty)) in items.iter().zip(fields) {
-            out.push(self.check_pattern(item, &fty, true, bindings)?);
+            out.push(self.check_pattern(item, &fty, true, bind_by_ref, bindings)?);
         }
         Ok(TPat::Enum {
             enum_name: key.to_string(),
@@ -7730,6 +8142,7 @@ impl Checker {
         variant: usize,
         fields: &[(Ident, Option<Pat>)],
         rest: bool,
+        bind_by_ref: bool,
         bindings: &mut Vec<(String, Ty)>,
     ) -> Result<TPat> {
         let def = self
@@ -7764,8 +8177,8 @@ impl Checker {
             }
             let fty = field_defs[idx].1.clone();
             let sub = match sub {
-                Some(p) => self.check_pattern(p, &fty, true, bindings)?,
-                None => self.shorthand_binding(name, &fty)?,
+                Some(p) => self.check_pattern(p, &fty, true, bind_by_ref, bindings)?,
+                None => self.shorthand_binding(name, &fty, bind_by_ref)?,
             };
             slots[idx] = Some(sub);
         }
@@ -7782,12 +8195,19 @@ impl Checker {
         })
     }
 
-    fn shorthand_binding(&mut self, name: &Ident, ty: &Ty) -> Result<TPat> {
-        let c_name = self.declare_local(&name.name, ty.clone(), false, name.span);
+    fn shorthand_binding(&mut self, name: &Ident, ty: &Ty, bind_by_ref: bool) -> Result<TPat> {
+        let binding_by_ref = bind_by_ref && !self.is_copy_ty(ty);
+        let binding_ty = if binding_by_ref {
+            Ty::Ref(false, Box::new(ty.clone()))
+        } else {
+            ty.clone()
+        };
+        let c_name = self.declare_local(&name.name, binding_ty.clone(), false, name.span);
         Ok(TPat::Binding {
             name: c_name,
-            ty: ty.clone(),
+            ty: binding_ty,
             mutable: false,
+            by_ref: binding_by_ref,
         })
     }
 
@@ -8951,9 +9371,21 @@ fn is_place_expr(e: &TExpr) -> bool {
     )
 }
 
+fn tpat_has_binding(pat: &TPat) -> bool {
+    match pat {
+        TPat::Binding { .. } => true,
+        TPat::Enum { fields, .. } => fields.iter().any(tpat_has_binding),
+        TPat::Any { field, .. } => field.as_deref().map(tpat_has_binding).unwrap_or(false),
+        TPat::Tuple(items) => items.iter().any(tpat_has_binding),
+        TPat::Struct { fields, .. } => fields.iter().any(|(_, p)| tpat_has_binding(p)),
+        TPat::Or(alts) => alts.iter().any(tpat_has_binding),
+        _ => false,
+    }
+}
+
 fn pat_has_owned_binding(pat: &TPat, is_copy: &dyn Fn(&Ty) -> bool) -> bool {
     match pat {
-        TPat::Binding { ty, .. } => !is_copy(ty),
+        TPat::Binding { ty, by_ref, .. } => !*by_ref && !is_copy(ty),
         TPat::Enum { fields, .. } | TPat::Tuple(fields) => {
             fields.iter().any(|p| pat_has_owned_binding(p, is_copy))
         }
@@ -8977,6 +9409,13 @@ fn root_var(e: &TExpr) -> Option<String> {    match &e.kind {
         TExprKind::VecIndex { vec, .. } => root_var(vec),
         _ => None,
     }
+}
+
+fn trait_is_drop_path(path: &Path) -> bool {
+    path.segments
+        .last()
+        .map(|s| s.name == "Drop")
+        .unwrap_or(false)
 }
 
 fn builtin_trait(path: &str) -> bool {
@@ -9346,6 +9785,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
                 }
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
+            TStmt::Drop { value } => collect_expr_types(value, out),
             TStmt::Expr(e) => collect_expr_types(e, out),
             TStmt::If {
                 cond,
