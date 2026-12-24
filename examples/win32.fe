@@ -41,6 +41,7 @@ extern "C" {
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> Hcursor;
     fn GetStockObject(index: c_int) -> Hbrush;
     fn RegisterClassExW(window_class: &WndClassExW) -> u16;
+    fn UnregisterClassW(class_name: &u16, instance: Hinstance) -> c_int;
     fn CreateWindowExW(
         ex_style: u32,
         class_name: &u16,
@@ -107,6 +108,10 @@ fn main() {
     };
     unsafe {
         RegisterClassExW(&window_class);
+    }
+    // Always unregister the window class when `main` exits.
+    defer unsafe {
+        UnregisterClassW(class_name_ptr, instance);
     }
 
     let hwnd = unsafe {

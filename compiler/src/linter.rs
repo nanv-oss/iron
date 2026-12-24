@@ -668,6 +668,7 @@ impl Linter {
                         diverged = true;
                     }
                 }
+                Stmt::Defer { body, .. } => self.block(body),
                 Stmt::Item(item) => self.item(item),
             }
         }
@@ -1047,6 +1048,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. } => *span,
         Stmt::Expr { expr, .. } => expr.span,
+        Stmt::Defer { span, .. } => *span,
         Stmt::Item(item) => item.span,
     }
 }

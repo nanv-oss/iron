@@ -664,6 +664,214 @@ fn main() {
 }
 
 #[test]
+fn defer_runs_lifo_and_on_early_return() {
+    expect_run_leak_check(
+        "defer",
+        &[(
+            "root.fe",
+            r#"
+fn order() {
+    defer println!("first");
+    defer { println!("second"); }
+    println!("body");
+}
+
+fn early() -> i32 {
+    defer println!("early cleanup");
+    return 7;
+}
+
+fn main() {
+    order();
+    println!("{}", early());
+    let owned = String::from("owned");
+    defer println!("deferred {}", owned);
+    println!("after");
+}
+"#,
+        )],
+        &[
+            "body",
+            "second",
+            "first",
+            "early cleanup",
+            "7",
+            "after",
+            "deferred owned",
+        ],
+    );
+}
+
+#[test]
+fn defer_runs_in_closures() {
+    expect_run_leak_check(
+        "defer_closure",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let f = |x: i32| -> i32 {
+        defer println!("closure defer {}", x);
+        let y = 2;
+        defer println!("closure y = {}", y);
+        return x + y;
+    };
+    println!("result = {}", f(40));
+}
+"#,
+        )],
+        &["closure y = 2", "closure defer 40", "result = 42"],
+    );
+}
+
+#[test]
+fn defer_runs_before_drops_and_on_question_mark_return() {
+    expect_run_leak_check(
+        "defer_drops",
+        &[(
+            "root.fe",
+            r#"
+struct Guard {
+    name: String,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        println!("drop {}", self.name);
+    }
+}
+
+fn maybe(ok: bool) -> Option<i32> {
+    defer println!("maybe cleanup");
+    let value: Option<i32> = if ok { Some(1) } else { None };
+    let v = value?;
+    Some(v + 1)
+}
+
+fn main() {
+    let guard = Guard { name: String::from("g") };
+    defer println!("defer {}", guard.name);
+    match maybe(false) {
+        Some(v) => println!("some {}", v),
+        None => println!("none"),
+    }
+    match maybe(true) {
+        Some(v) => println!("some {}", v),
+        None => println!("none"),
+    }
+}
+"#,
+        )],
+        &[
+            "maybe cleanup",
+            "none",
+            "maybe cleanup",
+            "some 2",
+            "defer g",
+            "drop g",
+        ],
+    );
+}
+
+#[test]
+fn defer_runs_only_when_reached() {
+    expect_run_leak_check(
+        "defer_conditional",
+        &[(
+            "root.fe",
+            r#"
+fn maybe(flag: bool) {
+    defer println!("always");
+    if flag {
+        defer println!("conditional");
+    }
+    println!("body");
+}
+
+fn main() {
+    maybe(true);
+    maybe(false);
+    let mut value = 1;
+    defer {
+        let message = String::from("updated");
+        println!("{} {}", message, value);
+    }
+    value = 2;
+    println!("after");
+}
+"#,
+        )],
+        &[
+            "body",
+            "conditional",
+            "always",
+            "body",
+            "always",
+            "after",
+            "updated 2",
+        ],
+    );
+}
+
+#[test]
+fn defer_rejects_control_flow_and_nested_block_locals() {
+    expect_error(
+        "defer_return",
+        &[(
+            "root.fe",
+            "fn main() {\n    defer {\n        return;\n    }\n}\n",
+        )],
+        "`return` is not allowed inside a deferred action",
+    );
+    expect_error(
+        "defer_nested",
+        &[(
+            "root.fe",
+            "fn main() {\n    defer {\n        defer println!(\"nested\");\n    }\n}\n",
+        )],
+        "cannot nest `defer` inside a deferred action",
+    );
+    expect_error(
+        "defer_nested_local",
+        &[(
+            "root.fe",
+            "fn main() {\n    {\n        let hidden = 1;\n        defer println!(\"{}\", hidden);\n    }\n}\n",
+        )],
+        "deferred action cannot reference `hidden` declared in a nested block",
+    );
+    expect_error(
+        "defer_try",
+        &[(
+            "root.fe",
+            "fn helper() -> Option<i32> { Some(1) }\nfn main() {\n    defer {\n        let value = helper()?;\n    }\n}\n",
+        )],
+        "`?` is not allowed inside a deferred action",
+    );
+}
+
+#[test]
+fn while_condition_is_reevaluated() {
+    expect_run_leak_check(
+        "while_reeval",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let mut i = 0;
+    while unsafe {
+        i += 1;
+        i < 4
+    } {
+        println!("tick {}", i);
+    }
+}
+"#,
+        )],
+        &["tick 1", "tick 2", "tick 3"],
+    );
+}
+
+#[test]
 fn threads_run() {
     expect_run(
         "threads",

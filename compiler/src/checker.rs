@@ -306,6 +306,15 @@ struct FnState {
     pending_moves: Vec<(String, Ty)>,
     /// Source span of each active lexical scope (parallel to `scopes`).
     scope_spans: Vec<Span>,
+    /// Deferred action bodies for the enclosing function/closure.
+    defers: Vec<TBlock>,
+    /// Nonzero while lowering the body of a `defer` action.
+    in_defer: usize,
+    /// Locals from nested blocks that are out of scope at function exit;
+    /// deferred actions may not reference them.
+    defer_nested_locals: Option<HashSet<String>>,
+    /// Highest scope index whose locals are visible at function exit.
+    exit_scope_max: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -2361,6 +2370,10 @@ impl Checker {
             loans: Vec::new(),
             pending_moves: Vec::new(),
             scope_spans: vec![body.span],
+            defers: Vec::new(),
+            in_defer: 0,
+            defer_nested_locals: None,
+            exit_scope_max: 1,
         };
         let mut c_params = Vec::new();
         for (index, (name, ty)) in inst.params.iter().enumerate() {
@@ -2402,6 +2415,7 @@ impl Checker {
                 body.span,
             ));
         }
+        let defers = std::mem::take(&mut self.cur.defers);
         let tf = TFn {
             name: inst.c_name.clone(),
             source_name: inst.source_name.clone(),
@@ -2413,6 +2427,7 @@ impl Checker {
             exported: inst.exported,
             volatile: inst.volatile,
             unit: self.unit_for_module(&inst.module),
+            defers,
         };
         self.program.fns.push(tf);
         Ok(())
@@ -3539,6 +3554,10 @@ impl Checker {
                         self.flush_pending_moves();
                     }
                 }
+                Stmt::Defer { body, span } => {
+                    self.lower_defer(body, *span)?;
+                    self.flush_pending_moves();
+                }
                 Stmt::Item(item) => {
                     return self.err(
                         "nested items are not supported in this compiler version",
@@ -3554,6 +3573,47 @@ impl Checker {
         self.pop_scope();
         self.cur.pending_moves = saved_pending;
         Ok(TBlock { stmts, tail })
+    }
+
+    fn lower_defer(&mut self, body: &Block, span: Span) -> Result<()> {
+        if self.cur.in_defer > 0 {
+            return self.err("cannot nest `defer` inside a deferred action", span);
+        }
+        let mut nested: HashSet<String> = HashSet::new();
+        for scope in self.cur.scopes.iter().skip(self.cur.exit_scope_max + 1) {
+            for local in scope.values() {
+                nested.insert(local.c_name.clone());
+            }
+        }
+        self.cur.in_defer += 1;
+        self.cur.defer_nested_locals = Some(nested);
+        let lowered = self.lower_block(body, None);
+        self.cur.defer_nested_locals = None;
+        self.cur.in_defer -= 1;
+        let mut block = lowered?;
+        if let Some(tail) = block.tail.take() {
+            if tail.ty.is_unit() || tail.ty.is_never() {
+                block.stmts.push(TStmt::Expr(*tail));
+            } else if self.needs_drop(&tail.ty) {
+                let ty = tail.ty.clone();
+                let tmp = self.fresh("_defer_discard");
+                block.stmts.push(TStmt::Let {
+                    name: tmp.clone(),
+                    ty: ty.clone(),
+                    init: Some(*tail),
+                    owned: false,
+                });
+                block.stmts.push(TStmt::Drop {
+                    value: TExpr::new(TExprKind::Var(tmp), ty, span),
+                });
+            } else {
+                block.stmts.push(TStmt::Expr(*tail));
+            }
+        }
+        let id = self.cur.defers.len();
+        self.cur.defers.push(block);
+        self.emit(TStmt::Defer { id });
+        Ok(())
     }
 
     /// Lower a block used as an expression. The block gets its own C scope so
@@ -4067,12 +4127,36 @@ impl Checker {
             } => self.lower_if(cond, then_branch, else_branch.as_deref(), expected, expr.span),
             ExprKind::Block(block) => self.lower_block_expr(block, expected, expr.span),
             ExprKind::While { cond, body } => {
+                // Lower the condition into its own buffer so any temporaries
+                // it needs are re-evaluated on every iteration.
+                self.push_buf();
                 let c = self.lower_expr(cond, Some(&Ty::Bool))?;
                 self.expect_ty(&c.ty, &Ty::Bool, cond.span)?;
+                self.flush_pending_moves();
+                self.release_temp_loans();
+                let cond_stmts = self.pop_buf();
                 self.cur.loop_depth += 1;
                 let b = self.lower_block(body, None)?;
                 self.cur.loop_depth -= 1;
-                self.emit(TStmt::While { cond: c, body: b });
+                if cond_stmts.is_empty() {
+                    self.emit(TStmt::While { cond: c, body: b });
+                } else {
+                    let mut loop_stmts = cond_stmts;
+                    loop_stmts.push(TStmt::If {
+                        cond: c,
+                        then_branch: b,
+                        else_branch: Some(TBlock {
+                            stmts: vec![TStmt::Break(None)],
+                            tail: None,
+                        }),
+                    });
+                    self.emit(TStmt::Loop {
+                        body: TBlock {
+                            stmts: loop_stmts,
+                            tail: None,
+                        },
+                    });
+                }
                 Ok(TExpr::new(TExprKind::Unit, Ty::Unit, expr.span))
             }
             ExprKind::Loop { body } => {
@@ -4163,6 +4247,9 @@ impl Checker {
             ExprKind::Try(inner) => self.lower_try(inner, expr.span),
             ExprKind::Await(_) => self.err("`await` is not supported yet", expr.span),
             ExprKind::Return(value) => {
+                if self.cur.in_defer > 0 {
+                    return self.err("`return` is not allowed inside a deferred action", expr.span);
+                }
                 let ret = self.cur.ret_ty.clone();
                 let v = match value {
                     Some(e) => {
@@ -4212,6 +4299,9 @@ impl Checker {
                 Ok(TExpr::new(TExprKind::Unit, Ty::Never, expr.span))
             }
             ExprKind::Break(value) => {
+                if self.cur.in_defer > 0 {
+                    return self.err("`break` is not allowed inside a deferred action", expr.span);
+                }
                 if self.cur.loop_depth == 0 {
                     return self.err("`break` outside of a loop", expr.span);
                 }
@@ -4222,6 +4312,12 @@ impl Checker {
                 Ok(TExpr::new(TExprKind::Unit, Ty::Never, expr.span))
             }
             ExprKind::Continue => {
+                if self.cur.in_defer > 0 {
+                    return self.err(
+                        "`continue` is not allowed inside a deferred action",
+                        expr.span,
+                    );
+                }
                 if self.cur.loop_depth == 0 {
                     return self.err("`continue` outside of a loop", expr.span);
                 }
@@ -4878,6 +4974,17 @@ impl Checker {
                 }
             }
             if let Some(local) = found {
+                if let Some(nested) = &self.cur.defer_nested_locals {
+                    if nested.contains(&local.c_name) {
+                        return self.err(
+                            format!(
+                                "deferred action cannot reference `{}` declared in a nested block",
+                                name
+                            ),
+                            span,
+                        );
+                    }
+                }
                 if local.moved {
                     return self.err(format!("use of moved value `{}`", name), span);
                 }
@@ -5562,33 +5669,79 @@ impl Checker {
         };
         self.cur.ret_ty = annotated_ret.clone().unwrap_or(Ty::Unit);
 
-        let body_expr = self.lower_expr(body, annotated_ret.as_ref())?;
-        let body_expr = match &annotated_ret {
-            Some(rt) => self.coerce_expr(body_expr, rt, body.span)?,
-            None => body_expr,
-        };
-        let final_ret = match annotated_ret {
-            Some(rt) => rt,
-            None => {
-                if body_expr.ty.is_never() {
-                    Ty::Unit
-                } else {
-                    body_expr.ty.clone()
+        let mut stmts;
+        let final_ret;
+        if let ExprKind::Block(block) = &body.kind {
+            // Keep closure-body locals in the function's top-level C scope so
+            // deferred actions can refer to them at closure exit.
+            self.cur.exit_scope_max = self.cur.scopes.len();
+            let mut tb = self.lower_block(block, annotated_ret.as_ref())?;
+            match annotated_ret.clone() {
+                Some(rt) => {
+                    if let Some(tail) = tb.tail.take() {
+                        let coerced = self.coerce_expr(*tail, &rt, block.span)?;
+                        if rt == Ty::Unit || coerced.ty.is_never() {
+                            tb.stmts.push(TStmt::Expr(coerced));
+                        } else {
+                            tb.stmts.push(TStmt::Return(Some(coerced)));
+                        }
+                    } else if rt != Ty::Unit && !block_diverges(&tb) {
+                        return self.err(
+                            format!("closure may not return a value of type `{}`", rt),
+                            block.span,
+                        );
+                    }
+                    final_ret = rt;
+                }
+                None => {
+                    if let Some(tail) = tb.tail.take() {
+                        let t = *tail;
+                        if t.ty.is_never() || t.ty.is_unit() {
+                            tb.stmts.push(TStmt::Expr(t));
+                            final_ret = Ty::Unit;
+                        } else {
+                            let ty = t.ty.clone();
+                            tb.stmts.push(TStmt::Return(Some(t)));
+                            final_ret = ty;
+                        }
+                    } else {
+                        final_ret = Ty::Unit;
+                    }
                 }
             }
-        };
-        let stmts = self.pop_buf();
+            stmts = tb.stmts;
+        } else {
+            self.cur.exit_scope_max = self.cur.scopes.len().saturating_sub(1);
+            let body_expr = self.lower_expr(body, annotated_ret.as_ref())?;
+            let body_expr = match &annotated_ret {
+                Some(rt) => self.coerce_expr(body_expr, rt, body.span)?,
+                None => body_expr,
+            };
+            final_ret = match annotated_ret {
+                Some(rt) => rt,
+                None => {
+                    if body_expr.ty.is_never() {
+                        Ty::Unit
+                    } else {
+                        body_expr.ty.clone()
+                    }
+                }
+            };
+            stmts = self.pop_buf();
+            if final_ret == Ty::Unit || body_expr.ty.is_never() {
+                stmts.push(TStmt::Expr(body_expr));
+            } else {
+                stmts.push(TStmt::Return(Some(body_expr)));
+            }
+        }
+        let defers = std::mem::take(&mut self.cur.defers);
         let fn_name = self.cur.fn_c_name.clone();
         let closure_unit = self.unit_for_module(&self.cur.module);
         self.cur = saved;
-        let mut stmts = stmts;
-        let mut body_block = TBlock { stmts: Vec::new(), tail: None };
-        if final_ret == Ty::Unit || body_expr.ty.is_never() {
-            stmts.push(TStmt::Expr(body_expr));
-        } else {
-            stmts.push(TStmt::Return(Some(body_expr)));
-        }
-        body_block.stmts = stmts;
+        let body_block = TBlock {
+            stmts,
+            tail: None,
+        };
         self.program.fns.push(TFn {
             name: fn_name.clone(),
             source_name: "<closure>".into(),
@@ -5600,6 +5753,7 @@ impl Checker {
             exported: false,
             volatile: false,
             unit: closure_unit,
+            defers,
         });
         Ok(TExpr::new(
             TExprKind::Var(fn_name),
@@ -7769,6 +7923,9 @@ impl Checker {
     }
 
     fn lower_try(&mut self, inner: &Expr, span: Span) -> Result<TExpr> {
+        if self.cur.in_defer > 0 {
+            return self.err("`?` is not allowed inside a deferred action", span);
+        }
         let e = self.lower_expr(inner, None)?;
         self.consume_value(&e)?;
         let Ty::Adt { base, args } = e.ty.clone() else {
@@ -8702,6 +8859,9 @@ impl Checker {
             }
             types.push(f.ret.clone());
             collect_block_types(&f.body, &mut types);
+            for d in &f.defers {
+                collect_block_types(d, &mut types);
+            }
         }
         for g in &self.program.globals {
             types.push(g.ty.clone());
@@ -9147,6 +9307,12 @@ fn macro_subst_block(block: &Block, env: &HashMap<String, Expr>, call: Span) -> 
                 stmts.push(Stmt::Expr {
                     expr: macro_subst_expr(expr, &local, call),
                     semi: *semi,
+                });
+            }
+            Stmt::Defer { body, .. } => {
+                stmts.push(Stmt::Defer {
+                    body: macro_subst_block(body, &local, call),
+                    span: call,
                 });
             }
             Stmt::Item(item) => {
@@ -9969,6 +10135,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
             TStmt::Drop { value } => collect_expr_types(value, out),
+            TStmt::Defer { .. } => {}
             TStmt::Expr(e) => collect_expr_types(e, out),
             TStmt::If {
                 cond,

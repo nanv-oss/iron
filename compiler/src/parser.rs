@@ -1117,6 +1117,8 @@ impl Parser {
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             if self.at(&TokenKind::KwLet) {
                 stmts.push(self.parse_let(Vec::new())?);
+            } else if self.at(&TokenKind::KwDefer) {
+                stmts.push(self.parse_defer()?);
             } else if self.at(&TokenKind::Hash) {
                 // Attributes before a `let` belong to the binding; otherwise
                 // they are part of a nested item declaration.
@@ -1156,6 +1158,34 @@ impl Parser {
             stmts,
             span: start.join(end),
         })
+    }
+
+    fn parse_defer(&mut self) -> Result<Stmt> {
+        let start = self.expect(&TokenKind::KwDefer)?.span;
+        let body = if self.at(&TokenKind::LBrace) {
+            let block = self.parse_block()?;
+            self.eat(&TokenKind::Semi);
+            block
+        } else {
+            let expr = self.parse_expr()?;
+            let semi = self.eat(&TokenKind::Semi);
+            if !semi && !self.at(&TokenKind::RBrace) && !is_block_like(&expr) {
+                return Err(Diagnostic::error(
+                    "expected `;` after deferred expression",
+                    expr.span,
+                ));
+            }
+            let mut span = start.join(expr.span);
+            if let Some(end) = self.tokens.get(self.pos.wrapping_sub(1)).map(|t| t.span) {
+                span = span.join(end);
+            }
+            Block {
+                stmts: vec![Stmt::Expr { expr, semi: true }],
+                span,
+            }
+        };
+        let span = start.join(body.span);
+        Ok(Stmt::Defer { body, span })
     }
 
     fn item_starts(&self) -> bool {

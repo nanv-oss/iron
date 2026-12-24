@@ -564,6 +564,33 @@ iteration. `&Vec<T>` and `&[T; N]` coerce to `&[T]` in arguments and returns.
 - `for` over ranges, `Vec`, arrays, slices, and references to collections.
 - `match` expressions/statements.
 
+### Deferred cleanup (`defer`)
+
+`defer` registers a statement or expression to run when the enclosing function or closure
+exits. Deferred actions run in reverse (LIFO) order, before automatic local drops, both on
+normal fallthrough and on every `return`:
+
+```rust
+fn with_resource() -> i32 {
+    let name = String::from("demo");
+    defer println!("closing {}", name);
+    defer { println!("second cleanup"); }
+    if name.len() > 0 {
+        return 7;             // prints "second cleanup", then "closing demo"
+    }
+    0
+}
+```
+
+- Both `defer { ... }` and `defer expr;` are accepted; block-like expressions such as
+  `defer unsafe { ... }` may omit the trailing semicolon.
+- A deferred action runs only if its `defer` statement was reached at runtime. Deferred
+  actions in loops are registered by statement site (a site runs at most once at exit).
+- Function/closure parameters and locals in the body's top-level scope are visible to
+  deferred actions; locals declared in nested blocks are out of scope and rejected.
+- `return`, `break`, `continue`, `?` and nested `defer` are not allowed inside a deferred
+  action.
+
 Operator precedence, highest to lowest:
 
 1. paths, calls, indexing, field/method access, `?`, `.await`
@@ -828,6 +855,8 @@ Drops emit in reverse declaration order for each lexical scope:
 
 - **Blocks**: function bodies, `if`/`else` branches, match arm bodies, loop bodies, nested
   blocks — locals declared in a block are dropped at its end.
+- **Deferred actions**: `defer` bodies run in reverse registration order at function or
+  closure exit and on `return`, before automatic drops of local variables.
 - **Loop iterations**: each loop body is its own drop scope; body locals are freed every
   iteration.
 - **`break` / `continue`**: drop locals of all scopes exited up to and including the loop
@@ -1665,6 +1694,8 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   owned-field struct update, generated drop glue, drops on
   scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
   runtime tracking with double-free detection, leak-check e2e tests and all examples clean.
+- Control flow: `defer` actions run in LIFO order at function/closure exit (including early
+  returns), with deferred actions in functions and closures.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
   `...` functions, `extern "C" fn` exports (`#[no_mangle]` disables mangling only), `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.

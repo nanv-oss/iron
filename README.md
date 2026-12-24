@@ -33,9 +33,10 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
 ## Highlights
 
 - **Front end**: Rust-style syntax — `let`/`let mut`, `fn`, `struct`, `enum`, `impl`, traits,
-  generics, `match`, `?`, `mod`/`use`, closures (non-capturing), `class` sugar, and
-  user-defined expression macros (`macro name(params) { body }`, called as `name!(args)`,
-  hygienic with respect to caller locals).
+  generics, `match`, `?`, `mod`/`use`, closures (non-capturing), `defer` actions that run in
+  LIFO order at function/closure exit, `class` sugar, and user-defined expression macros
+  (`macro name(params) { body }`, called as `name!(args)`, hygienic with respect to caller
+  locals).
 - **Type system**: primitives, `String`/`&str`, `Vec<T>`, `HashMap<K, V>`, arrays, slices,
   tuples, references, raw pointers, function pointers, `Option`/`Result`, monomorphized
   generics, trait bounds, default methods and `dyn Trait` vtables, dynamic `any`.
@@ -157,9 +158,11 @@ fn main() {
 The checker rejects use-after-move, moves while borrowed, conflicting borrows, and moving owned
 values out of fields or references. Moved-from locals are zeroed after the consuming statement
 and skipped by automatic drops; every lexical scope, loop iteration, `return`, `break`,
-`continue` and match arm emits drops in reverse declaration order. Custom destructors use
-`impl Drop for T { fn drop(&mut self) { ... } }` (run before fields are dropped), and
-`drop(value)` / `std::mem::drop(value)` destroys a value immediately for deterministic
+`continue` and match arm emits drops in reverse declaration order. `defer { ... }` /
+`defer expr;` actions run in LIFO order at function or closure exit (including returns) before
+automatic drops. Custom destructors use `impl Drop for T { fn drop(&mut self) { ... } }`
+(run before fields are dropped), and `drop(value)` / `std::mem::drop(value)` destroys a value
+immediately for deterministic
 resource release. Discarded owning results and borrowed temporaries are freed automatically.
 See [The Iron Book](IRONBOOK.md#3-ownership-memory-safety-and-leak-checking) for the exact
 rules and current limits (lexical borrows, no panic unwinding, NLL/lifetimes not implemented).

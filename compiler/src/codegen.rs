@@ -56,6 +56,8 @@ struct Codegen<'a> {
     droppable: HashSet<String>,
     /// Locals with a runtime drop flag (`_alive_<name>`) for conditional moves.
     alive_vars: HashSet<String>,
+    /// Deferred action bodies of the function currently being emitted.
+    cur_defers: Vec<TBlock>,
 }
 
 impl<'a> Codegen<'a> {
@@ -87,6 +89,7 @@ impl<'a> Codegen<'a> {
             loop_drop_depths: Vec::new(),
             droppable: HashSet::new(),
             alive_vars: HashSet::new(),
+            cur_defers: Vec::new(),
         }
     }
 
@@ -250,6 +253,9 @@ impl<'a> Codegen<'a> {
             }
             raw.push(f.ret.clone());
             collect_block_tys(&f.body, &mut raw);
+            for d in &f.defers {
+                collect_block_tys(d, &mut raw);
+            }
         }
         for e in &self.program.externs {
             for p in &e.params {
@@ -791,8 +797,13 @@ impl<'a> Codegen<'a> {
         self.loop_drop_depths.clear();
         self.droppable.clear();
         self.alive_vars.clear();
+        self.cur_defers = f.defers.clone();
         self.drop_scopes.push(Vec::new());
         let mut body = String::new();
+        for id in 0..f.defers.len() {
+            self.indent(&mut body, 1);
+            let _ = writeln!(body, "bool {} = false;", defer_flag_name(id));
+        }
         for p in &f.params {
             if self.type_needs_drop(&p.ty) {
                 self.drop_scopes[0].push((p.name.clone(), p.ty.clone()));
@@ -803,9 +814,16 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        self.emit_block(&f.body, &mut body, 1, &f.ret, false)?;
+        // The function body is the function's top-level C scope (no extra
+        // braces), so deferred actions can see body locals at exit.
+        self.drop_scopes.push(Vec::new());
+        self.emit_block_contents(&f.body, &mut body, 1)?;
+        self.emit_all_defers(&mut body, 1)?;
+        self.emit_scope_drops(1, &mut body, 1)?;
+        self.drop_scopes.pop();
         self.emit_scope_drops(0, &mut body, 1)?;
         self.drop_scopes.pop();
+        self.cur_defers.clear();
         out.push_str(&body);
         let _ = writeln!(out, "}}\n");
         Ok(())
@@ -888,6 +906,21 @@ impl<'a> Codegen<'a> {
     fn emit_all_drops(&mut self, out: &mut String, indent: usize) -> Result<()> {
         for depth in (0..self.drop_scopes.len()).rev() {
             self.emit_scope_drops(depth, out, indent)?;
+        }
+        Ok(())
+    }
+
+    fn emit_all_defers(&mut self, out: &mut String, indent: usize) -> Result<()> {
+        for id in (0..self.cur_defers.len()).rev() {
+            let flag = defer_flag_name(id);
+            let body = self.cur_defers[id].clone();
+            self.indent(out, indent);
+            let _ = writeln!(out, "if ({}) {{", flag);
+            self.indent(out, indent + 1);
+            let _ = writeln!(out, "{} = false;", flag);
+            self.emit_block(&body, out, indent + 1, &Ty::Unit, false)?;
+            self.indent(out, indent);
+            let _ = writeln!(out, "}}");
         }
         Ok(())
     }
@@ -1070,6 +1103,10 @@ impl<'a> Codegen<'a> {
                     self.indent(out, indent);
                     let _ = writeln!(out, "{} = false;", alive_name(name));
                 }
+            }
+            TStmt::Defer { id } => {
+                self.indent(out, indent);
+                let _ = writeln!(out, "{} = true;", defer_flag_name(*id));
             }
             TStmt::Drop { value } => {
                 if self.type_needs_drop(&value.ty) {
@@ -1292,10 +1329,12 @@ impl<'a> Codegen<'a> {
                         if v.ty.is_never() {
                             self.indent(out, indent);
                             let _ = writeln!(out, "{};", e);
+                            self.emit_all_defers(out, indent)?;
                             self.emit_all_drops(out, indent)?;
                         } else if v.ty.is_unit() {
                             self.indent(out, indent);
                             let _ = writeln!(out, "{};", e);
+                            self.emit_all_defers(out, indent)?;
                             self.emit_all_drops(out, indent)?;
                             self.indent(out, indent);
                             let _ = writeln!(out, "return;");
@@ -1304,12 +1343,14 @@ impl<'a> Codegen<'a> {
                             let tmp = format!("_retval_{}", self.tmp_id);
                             self.indent(out, indent);
                             let _ = writeln!(out, "{} {} = {};", self.c_ty(&v.ty), tmp, e);
+                            self.emit_all_defers(out, indent)?;
                             self.emit_all_drops(out, indent)?;
                             self.indent(out, indent);
                             let _ = writeln!(out, "return {};", tmp);
                         }
                     }
                     None => {
+                        self.emit_all_defers(out, indent)?;
                         self.emit_all_drops(out, indent)?;
                         self.indent(out, indent);
                         let _ = writeln!(out, "return;");
@@ -3165,6 +3206,10 @@ fn alive_name(name: &str) -> String {
     format!("_alive_{}", name)
 }
 
+fn defer_flag_name(id: usize) -> String {
+    format!("_iron_defer_{}_flag", id)
+}
+
 fn root_place_var(e: &TExpr) -> Option<String> {
     match &e.kind {
         TExprKind::Var(n) => Some(n.clone()),
@@ -3251,6 +3296,7 @@ fn collect_block_tys(block: &TBlock, out: &mut Vec<Ty>) {
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
             TStmt::Drop { value } => collect_expr_tys(value, out),
+            TStmt::Defer { .. } => {}
             TStmt::Expr(e) => collect_expr_tys(e, out),
             TStmt::If {
                 cond,

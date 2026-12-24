@@ -200,7 +200,7 @@
       "patterns": [
         {
           "name": "keyword.control.iron",
-          "match": "\\b(if|else|match|while|loop|for|in|return|break|continue|await|move|as|where)\\b"
+          "match": "\\b(if|else|match|while|loop|for|in|return|break|continue|defer|await|move|as|where)\\b"
         },
         {
           "name": "keyword.other.iron",

@@ -102,6 +102,9 @@ pub struct TFn {
     /// Source unit (file) this function originated from.
     #[serde(default)]
     pub unit: String,
+    /// Deferred action bodies executed at function/closure exit in LIFO order.
+    #[serde(default)]
+    pub defers: Vec<TBlock>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,6 +169,10 @@ pub enum TStmt {
     /// Run the destructor for a place/value immediately (`drop(x)`).
     Drop {
         value: TExpr,
+    },
+    /// Activate a deferred action registered on the enclosing function.
+    Defer {
+        id: usize,
     },
     Expr(TExpr),
     If {

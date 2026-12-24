@@ -639,6 +639,7 @@ fn keyword(name: &str) -> Option<TokenKind> {
         "return" => KwReturn,
         "break" => KwBreak,
         "continue" => KwContinue,
+        "defer" => KwDefer,
         "as" => KwAs,
         "self" => KwSelf,
         "Self" => KwSelfTy,

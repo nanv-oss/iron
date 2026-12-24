@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Synthetic unit that carries program-wide metadata (links, trait tables,
 /// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v2";
+const CACHE_MAGIC: &str = "iron-ir-v3";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {
@@ -324,6 +324,9 @@ fn eliminate_dead_code(program: &mut Program, preserve_tests: bool) {
                 }
                 refs.ty(&f.ret);
                 refs.block(&f.body);
+                for d in &f.defers {
+                    refs.block(d);
+                }
                 for n in &refs.names {
                     if fn_names.contains(n) && live_fns.insert(n.clone()) {
                         changed = true;
@@ -586,6 +589,7 @@ impl Refs {
                 self.ty(ty);
             }
             TStmt::Drop { value } => self.expr(value),
+            TStmt::Defer { .. } => {}
             TStmt::Expr(e) => self.expr(e),
             TStmt::If {
                 cond,
@@ -884,11 +888,23 @@ impl Refs {
 fn eliminate_redundant(program: &mut Program) {
     for f in &mut program.fns {
         simplify_block(&mut f.body);
+        for d in &mut f.defers {
+            simplify_block(d);
+        }
         let mut keep = HashSet::new();
         let mut used = HashSet::new();
         collect_local_usage(&f.body, &mut keep, &mut used, true);
+        for d in &f.defers {
+            collect_local_usage(d, &mut keep, &mut used, true);
+        }
         remove_dead_locals(&mut f.body, &keep, &used);
+        for d in &mut f.defers {
+            remove_dead_locals(d, &keep, &used);
+        }
         strip_keep_stmts(&mut f.body);
+        for d in &mut f.defers {
+            strip_keep_stmts(d);
+        }
     }
     for g in &mut program.globals {
         // Global initializers are expressions; nothing local to simplify there.
@@ -1654,6 +1670,9 @@ fn recompute_vec_types(program: &mut Program) {
         }
         types.push(f.ret.clone());
         collect_block_types(&f.body, &mut types);
+        for d in &f.defers {
+            collect_block_types(d, &mut types);
+        }
     }
     for g in &program.globals {
         types.push(g.ty.clone());
@@ -1708,6 +1727,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
             TStmt::Drop { value } => collect_expr_types(value, out),
+            TStmt::Defer { .. } => {}
             TStmt::Expr(e) => collect_expr_types(e, out),
             TStmt::If {
                 cond,

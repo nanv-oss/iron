@@ -403,6 +403,12 @@ pub enum Stmt {
         expr: Expr,
         semi: bool,
     },
+    /// A deferred action executed at enclosing function/closure exit in LIFO
+    /// order.
+    Defer {
+        body: Block,
+        span: Span,
+    },
     Item(Item),
 }
 
