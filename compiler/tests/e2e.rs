@@ -1146,6 +1146,28 @@ fn main() {
 }
 
 #[test]
+fn c_interop_variadic_functions() {
+    expect_run(
+        "c_varargs",
+        &[(
+            "root.fe",
+            r#"
+#[include(<stdio.h>)]
+
+extern "C" {
+    fn printf(format: *const c_char, ...) -> c_int;
+}
+
+fn main() {
+    unsafe { printf(c"varargs %d %lld\n", 7, 9 as i64); }
+}
+"#,
+        )],
+        "varargs 7 9",
+    );
+}
+
+#[test]
 fn user_defined_macros_run() {
     expect_run(
         "user_macros",
@@ -1199,6 +1221,93 @@ fn main() {
 "#,
         )],
         "16 16 10 7 9 11 3 [1, 2, 3]",
+    );
+}
+
+#[test]
+fn builds_static_and_shared_libraries() {
+    if !c_compiler_available() {
+        eprintln!("skipping `builds_static_and_shared_libraries`: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "libraries",
+        &[(
+            "mathlib.fe",
+            r#"
+#[c_export]
+fn iron_add(a: c_int, b: c_int) -> c_int {
+    a + b
+}
+"#,
+        )],
+    );
+    for kind in ["static", "shared"] {
+        let output = ironc(&dir, &["mathlib.fe", "--library", kind]);
+        assert!(
+            output.status.success(),
+            "library `{}` failed\nstdout:\n{}\nstderr:\n{}",
+            kind,
+            stdout(&output),
+            stderr(&output)
+        );
+        let path = match kind {
+            "static" => {
+                if cfg!(windows) {
+                    dir.join("mathlib.lib")
+                } else {
+                    dir.join("libmathlib.a")
+                }
+            }
+            _ => {
+                if cfg!(windows) {
+                    dir.join("mathlib.dll")
+                } else if cfg!(target_os = "macos") {
+                    dir.join("libmathlib.dylib")
+                } else {
+                    dir.join("libmathlib.so")
+                }
+            }
+        };
+        assert!(path.is_file(), "missing {}", path.display());
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn user_defined_macros_are_hygienic() {
+    expect_error(
+        "macro_hygiene",
+        &[(
+            "root.fe",
+            r#"macro capture() {
+    hidden
+}
+
+fn main() {
+    let hidden = 42;
+    let _ = capture!();
+}
+"#,
+        )],
+        "hidden",
+    );
+    expect_run(
+        "macro_hygiene_args",
+        &[(
+            "root.fe",
+            r#"macro inc(x) {
+    x + 1
+}
+
+fn main() {
+    let hidden = 41;
+    println!("{}", inc!(hidden));
+}
+"#,
+        )],
+        "42",
     );
 }
 

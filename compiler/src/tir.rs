@@ -113,6 +113,9 @@ pub struct TExtern {
     pub name: String,
     pub params: Vec<TParam>,
     pub ret: Ty,
+    /// C variadic declaration (`...`).
+    #[serde(default)]
+    pub variadic: bool,
     #[serde(default)]
     pub unit: String,
 }

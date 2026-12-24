@@ -12,6 +12,7 @@
 //!   folding, unused pure local bindings), again preserving `#[volatile]`
 //!   locals.
 
+use crate::ast::{BinOp, UnOp};
 use crate::tir::*;
 use crate::types::Ty;
 use serde::{Deserialize, Serialize};
@@ -1013,6 +1014,13 @@ fn simplify_stmt(stmt: &mut TStmt) {
 }
 
 fn simplify_expr(expr: &mut TExpr) {
+    simplify_expr_children(expr);
+    if let Some(kind) = fold_constant(expr) {
+        expr.kind = kind;
+    }
+}
+
+fn simplify_expr_children(expr: &mut TExpr) {
     match &mut expr.kind {
         TExprKind::Unary { expr, .. } => simplify_expr(expr),
         TExprKind::Binary { lhs, rhs, .. } => {
@@ -1133,6 +1141,150 @@ fn simplify_expr(expr: &mut TExpr) {
         | TExprKind::VecFirst { vec, .. }
         | TExprKind::VecLast { vec, .. } => simplify_expr(vec),
         _ => {}
+    }
+}
+
+fn int_const(e: &TExpr) -> Option<i128> {
+    match e.kind {
+        TExprKind::Int(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn bool_const(e: &TExpr) -> Option<bool> {
+    match e.kind {
+        TExprKind::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn char_const(e: &TExpr) -> Option<char> {
+    match e.kind {
+        TExprKind::Char(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn fits_ty(ty: &Ty, value: i128) -> bool {
+    match ty {
+        Ty::Int(it) => {
+            let bits = it.bit_width();
+            if it.is_signed() {
+                if bits >= 128 {
+                    true
+                } else {
+                    let min = -(1i128 << (bits - 1));
+                    let max = (1i128 << (bits - 1)) - 1;
+                    value >= min && value <= max
+                }
+            } else if value < 0 {
+                false
+            } else if bits >= 128 {
+                true
+            } else {
+                value < (1i128 << bits)
+            }
+        }
+        Ty::Char => (0..=0x10FFFF).contains(&value),
+        _ => false,
+    }
+}
+
+/// Fold constant integer/boolean/char unary and binary expressions. Results
+/// are only folded when they are exactly representable in the expression's
+/// declared type, so C overflow and truncation semantics are preserved.
+fn fold_constant(expr: &TExpr) -> Option<TExprKind> {
+    match &expr.kind {
+        TExprKind::Unary { op, expr: inner } => match op {
+            UnOp::Neg => {
+                let v = int_const(inner)?.checked_neg()?;
+                if fits_ty(&expr.ty, v) {
+                    Some(TExprKind::Int(v))
+                } else {
+                    None
+                }
+            }
+            UnOp::Not => Some(TExprKind::Bool(!bool_const(inner)?)),
+            UnOp::BitNot => None,
+        },
+        TExprKind::Binary { op, lhs, rhs } => {
+            if let (Some(a), Some(b)) = (bool_const(lhs), bool_const(rhs)) {
+                return match op {
+                    BinOp::And => Some(TExprKind::Bool(a && b)),
+                    BinOp::Or => Some(TExprKind::Bool(a || b)),
+                    BinOp::Eq => Some(TExprKind::Bool(a == b)),
+                    BinOp::Ne => Some(TExprKind::Bool(a != b)),
+                    _ => None,
+                };
+            }
+            if let (Some(a), Some(b)) = (char_const(lhs), char_const(rhs)) {
+                return match op {
+                    BinOp::Eq => Some(TExprKind::Bool(a == b)),
+                    BinOp::Ne => Some(TExprKind::Bool(a != b)),
+                    BinOp::Lt => Some(TExprKind::Bool(a < b)),
+                    BinOp::Le => Some(TExprKind::Bool(a <= b)),
+                    BinOp::Gt => Some(TExprKind::Bool(a > b)),
+                    BinOp::Ge => Some(TExprKind::Bool(a >= b)),
+                    _ => None,
+                };
+            }
+            let (a, b) = (int_const(lhs)?, int_const(rhs)?);
+            let operand_ty = if matches!(expr.ty, Ty::Int(_)) {
+                &expr.ty
+            } else {
+                &lhs.ty
+            };
+            if !matches!(operand_ty, Ty::Int(_)) {
+                return None;
+            }
+            let fold_arith = |v: i128| {
+                if fits_ty(operand_ty, v) {
+                    Some(TExprKind::Int(v))
+                } else {
+                    None
+                }
+            };
+            match op {
+                BinOp::Add => fold_arith(a.checked_add(b)?),
+                BinOp::Sub => fold_arith(a.checked_sub(b)?),
+                BinOp::Mul => fold_arith(a.checked_mul(b)?),
+                BinOp::Div => {
+                    if b == 0 || (a == i128::MIN && b == -1) {
+                        return None;
+                    }
+                    fold_arith(a / b)
+                }
+                BinOp::Rem => {
+                    if b == 0 || (a == i128::MIN && b == -1) {
+                        return None;
+                    }
+                    fold_arith(a % b)
+                }
+                BinOp::BitAnd => fold_arith(a & b),
+                BinOp::BitOr => fold_arith(a | b),
+                BinOp::BitXor => fold_arith(a ^ b),
+                BinOp::Shl => {
+                    if !(0..128).contains(&b) {
+                        return None;
+                    }
+                    fold_arith(a.checked_shl(b as u32)?)
+                }
+                BinOp::Shr => {
+                    if a < 0 || !(0..128).contains(&b) {
+                        return None;
+                    }
+                    fold_arith(a >> b)
+                }
+                BinOp::Eq => Some(TExprKind::Bool(a == b)),
+                BinOp::Ne => Some(TExprKind::Bool(a != b)),
+                BinOp::Lt => Some(TExprKind::Bool(a < b)),
+                BinOp::Le => Some(TExprKind::Bool(a <= b)),
+                BinOp::Gt => Some(TExprKind::Bool(a > b)),
+                BinOp::Ge => Some(TExprKind::Bool(a >= b)),
+                BinOp::And | BinOp::Or => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1864,6 +2016,36 @@ mod tests {
         optimize(&mut program, false);
         let main = program.fns.iter().find(|f| f.source_name == "main").unwrap();
         assert!(matches!(main.body.stmts.first(), Some(TStmt::Block(_))));
+    }
+
+    #[test]
+    fn folds_constant_arithmetic_and_comparisons() {
+        let mut program = check_source(
+            "fn main() -> i32 {\n\
+                 let x = (2 + 3) * 4;\n\
+                 if 5 < 4 { return 0; }\n\
+                 return x;\n\
+             }\n",
+        );
+        optimize(&mut program, false);
+        let main = program.fns.iter().find(|f| f.source_name == "main").unwrap();
+        let first_let = main
+            .body
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                TStmt::Let { init: Some(e), .. } => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(first_let.kind, TExprKind::Int(20)), "{:?}", first_let.kind);
+        // The constant-false conditional is removed entirely.
+        assert!(!main
+            .body
+            .stmts
+            .iter()
+            .any(|s| matches!(s, TStmt::If { .. })), "{:?}", main.body.stmts);
+        assert!(matches!(main.body.stmts.last(), Some(TStmt::Return(Some(_)))));
     }
 
     #[test]

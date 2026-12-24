@@ -34,7 +34,8 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
 
 - **Front end**: Rust-style syntax — `let`/`let mut`, `fn`, `struct`, `enum`, `impl`, traits,
   generics, `match`, `?`, `mod`/`use`, closures (non-capturing), `class` sugar, and
-  user-defined expression macros (`macro name(params) { body }`, called as `name!(args)`).
+  user-defined expression macros (`macro name(params) { body }`, called as `name!(args)`,
+  hygienic with respect to caller locals).
 - **Type system**: primitives, `String`/`&str`, `Vec<T>`, `HashMap<K, V>`, arrays, slices,
   tuples, references, raw pointers, function pointers, `Option`/`Result`, monomorphized
   generics, trait bounds, default methods and `dyn Trait` vtables, dynamic `any`.
@@ -44,9 +45,11 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   of discarded owning values and borrowed temporaries. A `--leak-check` build mode tracks
   allocations and verifies zero leaks in the test suite.
 - **C interop**: `#[include(<header.h>)]` to include C headers, C type aliases (`c_int`, ...),
-  `c"..."` C string literals, `extern "C"` declarations, `#[c_export]` / `#[no_mangle]` /
-  `extern "C" fn` exports, `--emit-obj` to link Iron objects into C programs, `-l`/`-L` and
-  `#[link("...")]` for native libraries.
+  `c"..."` C string literals, `extern "C"` declarations including variadic `...` functions,
+  `#[c_export]` / `#[no_mangle]` / `extern "C" fn` exports, `--emit-obj` to link Iron objects
+  into C programs, `--library static|shared` to build static archives or shared libraries
+  (with the runtime included; Windows shared builds also install the import library),
+  `-l`/`-L` and `#[link("...")]` for native libraries.
 - **Module search paths**: `-M` / `--module-path`, `IRON_PATH`, and an implicit `modules/`
   directory next to the root file, in addition to the declaring file's directory.
 - **Incremental builds & optimization**: each source file's TIR is cached under
@@ -54,8 +57,8 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   entirely. Per-file IR is merged and optimized before C codegen with **dead-code
   elimination** (unreferenced functions, structs/enums, globals and trait tables, with
   `#[volatile]` / `#[keep]` roots) and **redundant-code elimination** (statements after
-  terminators, constant `if`/`while` branches, unused pure locals while preserving `volatile`
-  locals).
+  terminators, constant `if`/`while` branches, constant integer/boolean/char expression
+  folding, unused pure locals while preserving `volatile` locals).
 - **Attributes**: `#[test]`, `#[include]`, `#[link]`, `#[c_export]`, `#[no_mangle]`, and
   `#[volatile]` / `#[keep]` to preserve otherwise unused functions, types, or local bindings.
 - **Performance**: monomorphization, C backend with release LTO (`/O2 /GL /LTCG` or
@@ -116,7 +119,8 @@ The complete documentation is **[The Iron Book](IRONBOOK.md)** — a single docu
   pattern matching, `Option`/`Result`/`?`, generics, traits and `dyn`, collections, control
   flow, `any`, attributes including `#[volatile]`/`#[keep]`)
 - Ownership, memory safety, drop schedule and leak checking
-- C interoperability (headers, C types, `c"..."`, exports, `--emit-obj`, library linking)
+- C interoperability (headers, C types, `c"..."`, variadic extern declarations, exports,
+  `--emit-obj`, `--library static|shared`, native library linking)
 - Standard library
 - Tooling: `ironc` CLI progress tree and cache artifacts, the analyzer server protocol,
   `ironlint`, test runner, benchmarks and the VS Code extension
@@ -206,13 +210,25 @@ fn main() {
 - `c"..."` is a NUL-terminated `*const c_char`; `"..."` is a borrowed `&str` (not NUL-terminated).
 - `#[c_export]`, `#[no_mangle]` and `extern "C" fn` export a function with its source name and
   external linkage.
+- Variadic C declarations: `extern "C" { fn printf(format: *const c_char, ...) -> c_int; }`.
+  Extra arguments must be `Copy` scalars or pointers; pass `c"..."` for C strings.
 - Build a linkable object for C callers: `ironc examples/c_export.fe --emit-obj -o iron_export.obj`
   (see `tests/c_interop/caller.c`). Link `runtime/src/*.c` too if the object uses runtime
   helpers.
+- Build a self-contained library with `--library static` or `--library shared`:
+
+  ```bash
+  ironc mathlib.fe --library static   # Unix: libmathlib.a;  Windows: mathlib.lib
+  ironc mathlib.fe --library shared   # Unix: libmathlib.so; Windows: mathlib.dll (+ mathlib.lib)
+  ```
+
+  The runtime is compiled into the library, exported `#[c_export]` functions are kept by
+  dead-code elimination, and Windows shared builds install a matching import `.lib` next to
+  the DLL.
 - Link native libraries with `-l name`, `-L dir` or `#[link("name")]`.
 
-See [The Iron Book](IRONBOOK.md#4-c-interoperability) for details and limitations (no varargs, no C macros,
-no shared-library output mode yet).
+See [The Iron Book](IRONBOOK.md#4-c-interoperability) for details and limitations (no C macros,
+direct header struct import, or generated C headers yet).
 
 ## Module search paths
 
@@ -290,6 +306,7 @@ ironc test <root.fe>
 | `--run` | Build and run; propagate exit code |
 | `--release` / `--debug` | Optimized (`/O2 /GL /LTCG`, `-O3 -flto`) or debug build |
 | `--emit-c`, `--emit-ir`, `--emit-obj` | Keep generated C, write typed IR, emit relocatable object |
+| `--library <KIND>` | Build a `static` archive or `shared` library (no `main`; runtime included) |
 | `--leak-check` | Runtime allocation tracking, leak/double-free report |
 | `-M, --module-path <DIR>` | Add module search directory (repeatable) |
 | `-l, --link-lib <NAME>`, `-L, --link-path <DIR>` | Native link inputs |
@@ -331,13 +348,14 @@ cargo test -p ironc
 ```
 
 - Unit tests: lexer, parser, module loader, linter rules, IR split/merge, cache roundtrip,
-  dead-code elimination, `#[volatile]` preservation and redundant-code elimination.
+  dead-code elimination, `#[volatile]` preservation, redundant-code elimination and constant
+  folding.
 - End-to-end tests: write Iron projects to temp dirs, compile, execute, and assert output;
-  include leak-check, module paths, C interop, closures, `dyn` traits, `any`, classes,
-  `HashMap`, threads, std filesystem, user-defined macros, test runner, analyzer
-  diagnostics/IntelliSense/Go to Definition and compile-fail cases (use after move, borrow
-  conflicts, missing trait bounds, non-exhaustive match, private imports, macro arity and
-  recursion errors).
+  include leak-check, module paths, C interop (including variadic calls and static/shared
+  library builds), closures, `dyn` traits, `any`, classes, `HashMap`, threads, std filesystem,
+  user-defined macros (including hygiene), test runner, analyzer diagnostics/IntelliSense/Go to
+  Definition and compile-fail cases (use after move, borrow conflicts, missing trait bounds,
+  non-exhaustive match, private imports, macro arity and recursion errors).
 
 The language's own test runner:
 
@@ -373,5 +391,5 @@ See [The Iron Book](IRONBOOK.md#8-project-status-limits-and-roadmap)
 for the complete list. The headline items: panics abort without unwinding (no destructor
 unwinding), no capturing closures, no async/await, lexical (non-NLL) borrow checking, no
 token-tree/derive/attribute macros (user-defined expression macros are supported; see
-[The Iron Book](IRONBOOK.md#217-user-defined-macros)), no package manager/formatter/LSP, and no
-shared-library output mode (use `--emit-obj` with your linker).
+[The Iron Book](IRONBOOK.md#217-user-defined-macros)), no package manager/formatter/LSP, and
+no generated C headers for exported APIs.

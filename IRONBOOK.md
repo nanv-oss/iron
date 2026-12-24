@@ -683,8 +683,10 @@ Semantics:
   macro; only references in the macro body are substituted.
 - Module-level names in the body resolve in the macro's defining module, including private
   functions, types, constants, imports and nested macros; `self::`/`super::` are relative to
-  that module. Caller locals are still in lexical scope while the body is lowered, so pass
-  caller values as parameters rather than relying on accidental capture.
+  that module. Macro bodies are hygienic with respect to caller locals: a free identifier in
+  the body cannot see a local from the call site, so caller values must be passed as
+  arguments. (Argument expressions are lowered in the caller's own scope and can of course
+  reference caller locals.)
 - The body is checked at each call site. Diagnostics and editor spans for body-originated
   code point at the invocation; argument expressions keep their own spans.
 - Direct or mutual recursive expansion is rejected (`recursive macro expansion`), and
@@ -958,6 +960,26 @@ fn main() {
 }
 ```
 
+C variadic declarations use `...` after at least one named parameter:
+
+```rust
+#[include(<stdio.h>)]
+
+extern "C" {
+    fn printf(format: *const c_char, ...) -> c_int;
+}
+
+fn main() {
+    unsafe { printf(c"answer = %d\n", 42); }
+}
+```
+
+Extra variadic arguments must be `Copy` scalar or pointer values (`c_int`, integers, floats,
+raw pointers, `c"..."`); pass `c"..."` for C strings and explicitly borrow or convert owning
+Iron values. Fixed-arity calls keep full type checking and coercion. Variadic declarations are
+supported for `extern` functions; variadic definitions and `ironc`-defined variadic functions
+are rejected.
+
 - Parameter types are required. Parameters may be omitted only if unused? No — each parameter
   needs a name and a type.
 - Extern functions have no body and are resolved by the C linker.
@@ -1048,8 +1070,31 @@ cc caller.c iron_export.o -o caller
 The object contains only your Iron code. If exported functions use runtime helpers
 (`println!`, `String`, `Vec`, ...) or other translation units, link the runtime sources
 (`runtime/src/*.c`, include `runtime/include`) as well. Self-contained functions like
-arithmetic need no runtime. Shared/static library output modes are not implemented yet; use
-`--emit-obj` with your linker.
+arithmetic need no runtime.
+
+### Static and shared libraries
+
+Use `--library static` or `--library shared` to build a library without an Iron `main`
+wrapper. The runtime sources are compiled into the library so exported functions can use
+runtime helpers; `#[c_export]` / `#[no_mangle]` / `extern "C" fn` exports are kept by
+dead-code elimination and exported from shared libraries on Windows via `dllexport`.
+
+```bash
+ironc mathlib.fe --library static     # Unix: libmathlib.a;  Windows: mathlib.lib
+ironc mathlib.fe --library shared     # Unix: libmathlib.so; Windows: mathlib.dll (+ mathlib.lib import lib)
+```
+
+Default output names are `lib<stem>.a` / `lib<stem>.so` (macOS `.dylib`) on Unix and
+`<stem>.lib` / `<stem>.dll` on Windows. On Windows a shared-library build also installs the
+import library as `<output stem>.lib` next to the DLL, so C callers can link against it:
+
+```bat
+cl caller.c mathlib.lib /Fe:caller.exe
+caller.exe
+```
+
+The build still writes generated C under `build/<mode>/generated/` and reuses per-file IR and
+native artifacts incrementally.
 
 ## 4.5 Linking native libraries
 
@@ -1069,14 +1114,16 @@ ironc root.fe -l sqlite3 -L path/to/lib --run
 
 ## 4.6 Limits
 
-- No variadic C functions (`printf`-style); wrap them in fixed-arity C helpers.
+- Variadic C functions (`printf`-style) are supported for `extern` declarations, but extra
+  variadic arguments must be `Copy` scalars or pointers; owning Iron values and formatted
+  `&str` values are not passed through C varargs automatically (use `c"..."`).
 - C function-like macros are not callable from Iron; wrap in a C helper.
 - C structs/unions cannot be imported directly from headers; declare a layout-compatible Iron
-  struct and pass pointers.
+  struct and pass pointers. Generated C headers for exported APIs are not emitted yet.
 - `bool` maps to C `bool`; do not mix with C `int` booleans.
 - String ownership does not cross automatically (`IronStr`/`IronString` are runtime types).
   Use `c"..."` for constants and raw pointers for C-allocated buffers.
-- No C++ interop, no exported globals, no shared-library output mode yet.
+- No C++ interop and no exported globals.
 
 ---
 
@@ -1134,6 +1181,7 @@ ironc --analyze-server
 | `--emit-c` | Print the path of the generated C file |
 | `--emit-ir` | Write the optimized typed IR (`build/<mode>/generated/<stem>.tir`) |
 | `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
+| `--library <KIND>` | Build a `static` or `shared` library (no `main`; runtime included; Windows shared also installs an import `.lib`) |
 | `--leak-check` | Build runtime with allocation tracking; report leaks/double frees at exit |
 | `-M, --module-path <DIR>` | Add a `mod name;` search directory (repeatable) |
 | `-l, --link-lib <NAME>` | Link a native library (repeatable) |
@@ -1144,9 +1192,10 @@ ironc --analyze-server
 | `--verbose` | Print extra build metadata after the progress tree |
 | `--version`, `--help` | Version / usage |
 
-`--flag=value` forms are accepted for `--module-path`, `--link-lib`, `--link-path`.
-Environment: `IRON_CC` (C compiler command), `IRON_RUNTIME` (custom runtime dir), `IRON_PATH`
-(module search paths), `IRON_LEAK_VERBOSE=1` (print leak-check success).
+`--flag=value` forms are accepted for `--module-path`, `--link-lib`, `--link-path`, and
+`--library`. Environment: `IRON_CC` (C compiler command), `IRON_AR` (archiver used for
+`--library static` with a cc-style toolchain, default `ar`), `IRON_RUNTIME` (custom runtime
+dir), `IRON_PATH` (module search paths), `IRON_LEAK_VERBOSE=1` (print leak-check success).
 
 Every build prints a progress tree showing the runtime, module resolution, per-file compile
 steps (`cache hit` / `cache miss`), code generation, native compilation and installation:
@@ -1179,10 +1228,13 @@ Building test.fe
       ir/<hash>.ir                (per-file cached IR units)
     generated/<stem>__generated.c
     generated/<stem>__generated.exe / .obj   (copied to the output path)
+    generated/lib<stem>__generated.a / .so / <stem>.dll   (library builds)
     generated/<stem>.tir          (with --emit-ir, after optimization)
     objects/                      (MSVC object files)
-    compile.bat                   (MSVC build script)
+    library_objects/              (objects/import libs for --library builds)
+    compile.bat / compile_library.bat  (MSVC build scripts)
   <stem>.exe / <stem>             (executable, or -o path)
+  lib<stem>.a / lib<stem>.so / <stem>.lib / <stem>.dll (libraries, or -o path)
 ```
 
 Per-file IR units are written as files change and merged with cached units of unchanged files
@@ -1425,9 +1477,9 @@ typical run on Windows 11, Intel i5-9600KF, MSVC 19.52 x64:
 `ironc --check` on the multi-module example takes about 49 ms per process invocation
 (release). Performance features include monomorphization, release LTO, an inlined fast path for
 `Vec::push` growth, pointer-based `Vec` indexing helpers, per-key-type hash/equality helpers,
-per-file IR caching for incremental builds, dead-code and redundant-code elimination before
-code generation, and removing dead unit statements. Benchmarks are indicative single-machine
-measurements.
+per-file IR caching for incremental builds, dead-code and redundant-code elimination
+(including constant expression folding) before code generation, and removing dead unit
+statements. Benchmarks are indicative single-machine measurements.
 
 ## 6.6 VS Code extension
 
@@ -1573,9 +1625,10 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
     reachability from `main`, `#[test]` functions (in test builds), exported/no-mangle
     functions and `#[volatile]` / `#[keep]` items;
   - **redundant-code elimination**: statements after a terminator are dropped, constant
-    `if`/`while` conditions are folded, empty unit expressions are removed, and unused pure
-    local bindings are removed unless named by `#[volatile]` / `#[keep]` or owning values
-    with possible destructors.
+    `if`/`while` conditions and constant integer/boolean/char unary and binary expressions are
+    folded (only when the result is exactly representable in its type), empty unit
+    expressions are removed, and unused pure local bindings are removed unless named by
+    `#[volatile]` / `#[keep]` or owning values with possible destructors.
 - **C backend**: emits includes (`#[include]` headers), type definitions in dependency order
   (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
   hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
@@ -1601,11 +1654,12 @@ gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), fingerprints runtime
 files against `build/<mode>/.iron-cache/manifest.txt`, loads cached per-file IR units or runs
 the checker, merges and optimizes the IR, optionally emits optimized TIR, generates C, invokes
 the C toolchain (MSVC located via `vswhere` with a generated `compile.bat` calling
-`vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object to its
-final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps and
-per-file cache hits/misses. `#[link]`/`-l`/`-L` are forwarded. `--emit-obj` compiles generated
-C only to an object (no `main`, no runtime). `--analyze-server` starts the analyzer server
-loop.
+`vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object/library
+to its final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps
+and per-file cache hits/misses. `#[link]`/`-l`/`-L` are forwarded. `--emit-obj` compiles
+generated C only to an object (no `main`, no runtime). `--library static|shared` builds an
+archive or shared library with the runtime compiled in (`cl /LD`/`lib` on MSVC, `cc -shared`
+and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 
 ---
 
@@ -1624,16 +1678,19 @@ loop.
   owned-field struct update, generated drop glue, drops on
   scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
   runtime tracking with double-free detection, leak-check e2e tests and all examples clean.
-- C interop: `#[include]`, C type aliases, `c"..."`, extern declarations, `#[c_export]` /
-  `#[no_mangle]` / `extern "C" fn`, `--emit-obj` verified with a C caller, library linking.
+- C interop: `#[include]`, C type aliases, `c"..."`, extern declarations including variadic
+  `...` functions, `#[c_export]` / `#[no_mangle]` / `extern "C" fn`, `--emit-obj` verified
+  with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
   (hover/completion/signature/definition model + patched completion), VS Code extension with
   live diagnostics, IntelliSense, Go to Definition (`F12`/`Ctrl+click`), snippets and
   commands.
 - User-defined expression macros: `[pub] macro name(params) { body }`, invoked as
   `name!(args)`/`module::name!(args)`, imported with `use`, checked and monomorphized per call
-  site, with recursion/nesting guards, module-scoped name resolution, hover/completion/
-  go-to-definition support and linter checks.
+  site, hygienic with respect to caller locals, with recursion/nesting guards, module-scoped
+  name resolution, hover/completion/go-to-definition support and linter checks.
+- Optimizer: constant folding for integer/boolean/char expressions in addition to branch,
+  unreachable-statement and unused-local elimination.
 - Incremental compilation and optimization: per-file TIR cache with source/config
   fingerprints, IR merge before codegen, dead-code elimination for unreferenced
   functions/types/globals/traits with `#[volatile]` / `#[keep]` roots, redundant-code
@@ -1649,22 +1706,22 @@ loop.
    values, and owned patterns cannot move fields out of `Drop` types.
 2. `i128`/`u128` not supported by the MSVC backend; Iron-level optimization is limited to
    dead-code elimination, redundant-code elimination (unreachable statements, constant branch
-   folding, unused pure locals) and codegen fast paths; there is no Iron-level loop optimizer
-   or inliner before the C compiler's LTO.
+   and expression folding, unused pure locals) and codegen fast paths; there is no Iron-level
+   loop optimizer or inliner before the C compiler's LTO.
 3. Incremental builds cache per-file IR and skip the checker when no inputs changed, but type
    checking is still whole-program whenever a source file changes. No package manager,
-   formatter, semantic LSP (the VS Code extension uses the analyzer server directly), or
-   shared/static library output.
-4. C interop lacks varargs, C macro invocation, direct header struct import, C++ interop.
+   formatter, or semantic LSP (the VS Code extension uses the analyzer server directly).
+4. C interop lacks C macro invocation, direct header struct import, C++ interop, and generated
+   C headers; variadic extern calls accept only Copy scalar/pointer extra arguments.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
 7. `std` is small: prelude, fs, io, env, time, process, thread; no networking/HTTP/JSON/async.
 8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
-   `macro_rules!`, derives or attribute macros; parameters evaluate once per use; free names in
-   a macro body can still see caller locals in scope; recursive expansion is rejected and
-   nesting is capped at 8 active expansions. Built-in/prelude `std` modules have no source
-   file, so Go to Definition is unavailable for them.
+   `macro_rules!`, derives or attribute macros; parameters evaluate once per use; macro
+   bodies are hygienic with respect to caller locals (pass values as arguments); recursive
+   expansion is rejected and nesting is capped at 8 active expansions. Built-in/prelude `std`
+   modules have no source file, so Go to Definition is unavailable for them.
 
 ## Roadmap
 
@@ -1672,7 +1729,7 @@ loop.
    unwinding destructors on panic.
 2. NLL-style and field-precise borrow checking, reference lifetimes.
 3. Capturing closures and async runtime.
-4. `--library shared|static`, generated C headers, varargs wrappers.
+4. Generated C headers for exported APIs and richer C interop helpers.
 5. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
    analyzer features (rename, find references, semantic tokens) and a standard LSP adapter over
    the analyzer server.

@@ -13,6 +13,32 @@ use std::process::{Command, Stdio};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryKind {
+    Static,
+    Shared,
+}
+
+impl LibraryKind {
+    fn name(self) -> &'static str {
+        match self {
+            LibraryKind::Static => "static",
+            LibraryKind::Shared => "shared",
+        }
+    }
+}
+
+fn parse_library_kind(value: &str) -> Result<LibraryKind, String> {
+    match value {
+        "static" => Ok(LibraryKind::Static),
+        "shared" => Ok(LibraryKind::Shared),
+        other => Err(format!(
+            "unknown library kind `{}` (expected `static` or `shared`)",
+            other
+        )),
+    }
+}
+
 #[derive(Default, Clone)]
 struct Options {
     root: Option<PathBuf>,
@@ -26,6 +52,7 @@ struct Options {
     clean: bool,
     test_mode: bool,
     emit_obj: bool,
+    library: Option<LibraryKind>,
     target: Option<String>,
     module_paths: Vec<PathBuf>,
     link_libs: Vec<String>,
@@ -78,6 +105,17 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             "--emit-c" => options.emit_c = true,
             "--emit-ir" => options.emit_ir = true,
             "--emit-obj" => options.emit_obj = true,
+            "--library" | "--lib" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("`--library` requires `static` or `shared`")?;
+                options.library = Some(parse_library_kind(value)?);
+            }
+            other if other.starts_with("--library=") => {
+                let value = &other["--library=".len()..];
+                options.library = Some(parse_library_kind(value)?);
+            }
             "--leak-check" => options.leak_check = true,
             "--check" => options.check_only = true,
             "--run" => options.run = true,
@@ -148,6 +186,15 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         }
         i += 1;
     }
+    if options.emit_obj && options.library.is_some() {
+        return Err("`--emit-obj` cannot be combined with `--library`".to_string());
+    }
+    if options.test_mode && options.library.is_some() {
+        return Err("`ironc test` cannot be combined with `--library`".to_string());
+    }
+    if options.run && options.library.is_some() {
+        return Err("`--run` cannot be used with `--library`".to_string());
+    }
     Ok(Some(options))
 }
 
@@ -165,6 +212,7 @@ fn print_usage() {
          \x20       --emit-c          Keep and report the generated C file\n\
          \x20       --emit-ir         Write the typed IR to the build directory\n\
          \x20       --emit-obj        Compile to a relocatable object instead of an executable\n\
+         \x20       --library <KIND>  Build a static or shared library instead of an executable\n\
          \x20       --run             Compile and run the executable\n\
          \x20       --release         Optimized build\n\
          \x20       --debug           Debug build (default)\n\
@@ -313,7 +361,11 @@ fn config_hash(options: &Options, mode: &str, stem: &str, runtime: &Path) -> Str
     text.push('\n');
     text.push_str(if options.test_mode { "test" } else { "build" });
     text.push('\n');
-    text.push_str(if options.emit_obj { "obj" } else { "exe" });
+    match options.library {
+        Some(LibraryKind::Static) => text.push_str("static-lib"),
+        Some(LibraryKind::Shared) => text.push_str("shared-lib"),
+        None => text.push_str(if options.emit_obj { "obj" } else { "exe" }),
+    }
     text.push('\n');
     text.push_str(if options.leak_check { "leak" } else { "noleak" });
     text.push('\n');
@@ -681,7 +733,8 @@ fn build(options: Options) -> Result<i32, String> {
         );
         fs::create_dir_all(&generated_dir)
             .map_err(|e| format!("error: could not create build directory: {}", e))?;
-        let c_source = codegen::generate(&program, options.test_mode, options.emit_obj)
+        let no_main = options.emit_obj || options.library.is_some();
+        let c_source = codegen::generate(&program, options.test_mode, no_main)
             .map_err(|d| d.render_context())?;
         let c_hash = ir::hash_bytes(c_source.as_bytes());
         let changed_against_manifest = old_cache.file_changed(&c_manifest_key, &c_hash);
@@ -708,6 +761,96 @@ fn build(options: Options) -> Result<i32, String> {
     }
 
     let c_display = rel_display(&c_path, &root_dir);
+    if let Some(kind) = options.library {
+        let built_lib = generated_dir.join(library_built_name(&stem, kind));
+        let final_lib = options
+            .output
+            .clone()
+            .unwrap_or_else(|| root_dir.join(library_output_name(&stem, kind)));
+        let needs_build = c_changed || runtime_changed || config_changed || !built_lib.exists();
+        if needs_build {
+            ui.step(
+                src_prefix,
+                false,
+                StepState::Done,
+                &format!(
+                    "Compile \"{}\" ({} library)",
+                    c_display,
+                    kind.name()
+                ),
+            );
+            compile_library(
+                &c_path,
+                &built_lib,
+                &build_dir,
+                &runtime,
+                &options,
+                &program.links,
+                kind,
+            )?;
+        } else {
+            ui.step(
+                src_prefix,
+                false,
+                StepState::Cached,
+                &format!("Compile \"{}\" (cache hit)", c_display),
+            );
+        }
+        ui.finish(src_prefix, true);
+        ui.section("", "Install binaries", true);
+        let copied = install_file(&built_lib, &final_lib)?;
+        let display_to = final_lib
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| final_lib.display().to_string());
+        ui.step(
+            "    ",
+            false,
+            if copied { StepState::Done } else { StepState::Cached },
+            &format!(
+                "Copy {} -> {}",
+                rel_display(&built_lib, &root_dir),
+                display_to
+            ),
+        );
+        if cfg!(windows) && kind == LibraryKind::Shared {
+            let import_src = build_dir
+                .join("library_objects")
+                .join(format!("{}__generated.lib", stem));
+            if import_src.is_file() {
+                let import_dst = final_lib.with_extension("lib");
+                let copied_import = install_file(&import_src, &import_dst)?;
+                let import_name = import_dst
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| import_dst.display().to_string());
+                ui.step(
+                    "    ",
+                    false,
+                    if copied_import {
+                        StepState::Done
+                    } else {
+                        StepState::Cached
+                    },
+                    &format!(
+                        "Copy {} -> {}",
+                        rel_display(&import_src, &root_dir),
+                        import_name
+                    ),
+                );
+            }
+        }
+        ui.finish("    ", true);
+        new_cache.save(&cache_path)?;
+        if options.verbose {
+            println!();
+            println!("Target: {}", options.target.as_deref().unwrap_or("native"));
+            println!("Mode: {}", mode);
+            println!("Backend: C17");
+            println!("Library: {} ({})", kind.name(), final_lib.display());
+        }
+        return Ok(0);
+    }
     if options.emit_obj {
         let obj_suffix = if cfg!(windows) { "obj" } else { "o" };
         let built_obj = generated_dir.join(format!("{}__generated.{}", stem, obj_suffix));
@@ -966,6 +1109,316 @@ fn find_runtime_dir() -> Result<PathBuf, String> {
     Err("error: could not locate the Iron runtime (`ironrt`); set IRON_RUNTIME".to_string())
 }
 
+fn library_built_name(stem: &str, kind: LibraryKind) -> String {
+    match kind {
+        LibraryKind::Static => {
+            if cfg!(windows) {
+                format!("{}__generated.lib", stem)
+            } else {
+                format!("lib{}__generated.a", stem)
+            }
+        }
+        LibraryKind::Shared => {
+            if cfg!(windows) {
+                // Keep the DLL basename equal to the final output name so the
+                // generated import library references the installed DLL.
+                format!("{}.dll", stem)
+            } else if cfg!(target_os = "macos") {
+                format!("lib{}__generated.dylib", stem)
+            } else {
+                format!("lib{}__generated.so", stem)
+            }
+        }
+    }
+}
+
+fn library_output_name(stem: &str, kind: LibraryKind) -> String {
+    match kind {
+        LibraryKind::Static => {
+            if cfg!(windows) {
+                format!("{}.lib", stem)
+            } else {
+                format!("lib{}.a", stem)
+            }
+        }
+        LibraryKind::Shared => {
+            if cfg!(windows) {
+                format!("{}.dll", stem)
+            } else if cfg!(target_os = "macos") {
+                format!("lib{}.dylib", stem)
+            } else {
+                format!("lib{}.so", stem)
+            }
+        }
+    }
+}
+
+fn compile_library(
+    c_path: &Path,
+    out_path: &Path,
+    build_dir: &Path,
+    runtime: &Path,
+    options: &Options,
+    links: &[String],
+    kind: LibraryKind,
+) -> Result<(), String> {
+    if let Ok(cc) = std::env::var("IRON_CC") {
+        return compile_library_cc(
+            &cc, c_path, out_path, build_dir, runtime, options, links, kind,
+        );
+    }
+    if cfg!(windows) {
+        let msvc = find_msvc()?;
+        return compile_library_msvc(
+            &msvc, c_path, out_path, build_dir, runtime, options, links, kind,
+        );
+    }
+    for cc in ["cc", "clang", "gcc"] {
+        if which(cc) {
+            return compile_library_cc(
+                cc, c_path, out_path, build_dir, runtime, options, links, kind,
+            );
+        }
+    }
+    Err("error: no C compiler found; install clang/gcc or set IRON_CC".to_string())
+}
+
+fn compile_library_cc(
+    cc: &str,
+    c_path: &Path,
+    out_path: &Path,
+    build_dir: &Path,
+    runtime: &Path,
+    options: &Options,
+    links: &[String],
+    kind: LibraryKind,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("error: could not create `{}`: {}", parent.display(), e))?;
+        }
+    }
+    let objects = build_dir.join("library_objects");
+    fs::create_dir_all(&objects)
+        .map_err(|e| format!("error: could not create library object directory: {}", e))?;
+    let mut sources = vec![c_path.to_path_buf()];
+    let mut runtime_srcs = runtime_sources(runtime)?;
+    runtime_srcs.sort();
+    sources.extend(runtime_srcs);
+    let mut objects_out = Vec::new();
+    for src in &sources {
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "source".to_string());
+        let obj = objects.join(format!("{}.o", stem));
+        let mut cmd = Command::new(cc);
+        cmd.arg("-std=c17");
+        cmd.arg(if options.release { "-O3" } else { "-O0" });
+        cmd.arg("-Wall");
+        cmd.arg("-fPIC");
+        if options.leak_check {
+            cmd.arg("-DIRON_TRACK_ALLOC");
+        }
+        cmd.arg("-I").arg(runtime.join("include"));
+        cmd.arg("-c").arg(src).arg("-o").arg(&obj);
+        let status = cmd
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| format!("error: could not invoke `{}`: {}", cc, e))?;
+        if !success(&status) {
+            return Err("error: the C compiler failed".to_string());
+        }
+        objects_out.push(obj);
+    }
+    match kind {
+        LibraryKind::Static => {
+            let _ = fs::remove_file(out_path);
+            let ar = std::env::var("IRON_AR").unwrap_or_else(|_| "ar".to_string());
+            let mut cmd = Command::new(&ar);
+            cmd.arg("rcs").arg(out_path);
+            for obj in &objects_out {
+                cmd.arg(obj);
+            }
+            let status = cmd
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("error: could not invoke `{}`: {}", ar, e))?;
+            if !success(&status) {
+                return Err("error: the archiver failed".to_string());
+            }
+        }
+        LibraryKind::Shared => {
+            let mut cmd = Command::new(cc);
+            if cfg!(target_os = "macos") {
+                cmd.arg("-dynamiclib");
+            } else {
+                cmd.arg("-shared");
+            }
+            cmd.arg("-o").arg(out_path);
+            for obj in &objects_out {
+                cmd.arg(obj);
+            }
+            for dir in &options.link_paths {
+                cmd.arg("-L").arg(dir);
+            }
+            for lib in links.iter().chain(options.link_libs.iter()) {
+                cmd.arg(format!("-l{}", lib));
+            }
+            if !cfg!(windows) {
+                cmd.arg("-lm");
+            }
+            let status = cmd
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("error: could not invoke `{}`: {}", cc, e))?;
+            if !success(&status) {
+                return Err("error: the C compiler failed".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_library_msvc(
+    msvc: &Msvc,
+    c_path: &Path,
+    out_path: &Path,
+    build_dir: &Path,
+    runtime: &Path,
+    options: &Options,
+    links: &[String],
+    kind: LibraryKind,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("error: could not create `{}`: {}", parent.display(), e))?;
+        }
+    }
+    let objects = build_dir.join("library_objects");
+    fs::create_dir_all(&objects)
+        .map_err(|e| format!("error: could not create library object directory: {}", e))?;
+    let mut runtime_srcs = runtime_sources(runtime)?;
+    runtime_srcs.sort();
+    let mut cl: Vec<String> = vec![
+        quote(&msvc.cl.to_string_lossy()),
+        "/nologo".into(),
+        "/std:c17".into(),
+        "/utf-8".into(),
+        "/W3".into(),
+        if options.release { "/O2".into() } else { "/Od".into() },
+        format!("/I{}", quote(&runtime.join("include").to_string_lossy())),
+    ];
+    if options.leak_check {
+        cl.push("/DIRON_TRACK_ALLOC".into());
+    }
+    match kind {
+        LibraryKind::Static => {
+            cl.push("/c".into());
+            cl.push(quote(&c_path.to_string_lossy()));
+            for src in &runtime_srcs {
+                cl.push(quote(&src.to_string_lossy()));
+            }
+            cl.push(format!("/Fo:{}\\", quote(&objects.to_string_lossy())));
+            let mut obj_paths = vec![objects.join(format!(
+                "{}.obj",
+                c_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "generated".to_string())
+            ))];
+            for src in &runtime_srcs {
+                obj_paths.push(objects.join(format!(
+                    "{}.obj",
+                    src.file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "source".to_string())
+                )));
+            }
+            let mut lib_cmd = format!("lib /nologo /OUT:{}", quote(&out_path.to_string_lossy()));
+            for obj in &obj_paths {
+                lib_cmd.push(' ');
+                lib_cmd.push_str(&quote(&obj.to_string_lossy()));
+            }
+            let script = format!(
+                "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b 1\r\n{}\r\nif errorlevel 1 exit /b 1\r\n{}\r\n",
+                msvc.vcvars.display(),
+                cl.join(" "),
+                lib_cmd
+            );
+            let bat = build_dir.join("compile_library.bat");
+            fs::write(&bat, script)
+                .map_err(|e| format!("error: could not write compiler script: {}", e))?;
+            let status = Command::new("cmd")
+                .args(["/C", &bat.to_string_lossy()])
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("error: could not invoke MSVC: {}", e))?;
+            if success(&status) {
+                Ok(())
+            } else {
+                Err("error: the C compiler failed".to_string())
+            }
+        }
+        LibraryKind::Shared => {
+            cl.push("/LD".into());
+            cl.push("/DIRON_BUILD_SHARED".into());
+            cl.push(quote(&c_path.to_string_lossy()));
+            for src in &runtime_srcs {
+                cl.push(quote(&src.to_string_lossy()));
+            }
+            for lib in links.iter().chain(options.link_libs.iter()) {
+                if lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") {
+                    cl.push(quote(lib));
+                } else {
+                    cl.push(format!("{}.lib", lib));
+                }
+            }
+            cl.push(format!("/Fe:{}", quote(&out_path.to_string_lossy())));
+            cl.push(format!("/Fo:{}\\", quote(&objects.to_string_lossy())));
+            cl.push("/link".into());
+            cl.push(format!("/OUT:{}", quote(&out_path.to_string_lossy())));
+            for dir in &options.link_paths {
+                cl.push(format!("/LIBPATH:{}", quote(&dir.to_string_lossy())));
+            }
+            cl.push(format!(
+                "/IMPLIB:{}",
+                quote(
+                    &objects
+                        .join(format!(
+                            "{}.lib",
+                            c_path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "generated".to_string())
+                        ))
+                        .to_string_lossy()
+                )
+            ));
+            let script = format!(
+                "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b 1\r\n{}\r\nif errorlevel 1 exit /b 1\r\n",
+                msvc.vcvars.display(),
+                cl.join(" ")
+            );
+            let bat = build_dir.join("compile_library.bat");
+            fs::write(&bat, script)
+                .map_err(|e| format!("error: could not write compiler script: {}", e))?;
+            let status = Command::new("cmd")
+                .args(["/C", &bat.to_string_lossy()])
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("error: could not invoke MSVC: {}", e))?;
+            if success(&status) {
+                Ok(())
+            } else {
+                Err("error: the C compiler failed".to_string())
+            }
+        }
+    }
+}
+
 fn compile_object(
     c_path: &Path,
     obj_path: &Path,
@@ -1222,9 +1675,14 @@ fn compile_with_msvc(
     }
     cl.push(format!("/Fe:{}", quote(&exe_path.to_string_lossy())));
     cl.push(format!("/Fo:{}\\", quote(&objects.to_string_lossy())));
-    if options.release {
+    if options.release || !options.link_paths.is_empty() {
         cl.push("/link".into());
-        cl.push("/LTCG".into());
+        for dir in &options.link_paths {
+            cl.push(format!("/LIBPATH:{}", quote(&dir.to_string_lossy())));
+        }
+        if options.release {
+            cl.push("/LTCG".into());
+        }
     }
     let bat = build_dir.join("compile.bat");
     let script = format!(

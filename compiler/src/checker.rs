@@ -163,6 +163,10 @@ struct MacroBase {
 struct MacroArgFrame {
     caller_module: Vec<String>,
     args: HashMap<String, Expr>,
+    /// First local scope belonging to the macro body. Unqualified local lookup
+    /// stops at this floor so macro bodies cannot capture caller locals;
+    /// argument placeholders temporarily lower with the caller's scope floor.
+    scope_floor: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +230,7 @@ struct FnSig {
     generics: Vec<String>,
     params: Vec<ParamSig>,
     ret: Ty,
+    variadic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1989,6 +1994,18 @@ impl Checker {
                 });
             }
         }
+        if decl.variadic && decl.body.is_some() {
+            return Err(Diagnostic::error(
+                "variadic functions are only supported for `extern` declarations",
+                decl.name.span,
+            ));
+        }
+        if decl.variadic && params.is_empty() {
+            return Err(Diagnostic::error(
+                "variadic functions require at least one named parameter",
+                decl.name.span,
+            ));
+        }
         let ret = match &decl.ret {
             Some(t) => self.resolve_type_in(t, &subst, module, self_ty)?,
             None => Ty::Unit,
@@ -1997,6 +2014,7 @@ impl Checker {
             generics,
             params,
             ret,
+            variadic: decl.variadic,
         })
     }
 
@@ -3110,13 +3128,21 @@ impl Checker {
             .any(|frame| frame.args.contains_key(name))
     }
 
-    fn lookup_macro_arg(&self, name: &str) -> Option<(Expr, Vec<String>)> {
-        for frame in self.macro_args.iter().rev() {
+    fn lookup_macro_arg(&self, name: &str) -> Option<(Expr, usize)> {
+        for (idx, frame) in self.macro_args.iter().enumerate().rev() {
             if let Some(expr) = frame.args.get(name) {
-                return Some((expr.clone(), frame.caller_module.clone()));
+                return Some((expr.clone(), idx));
             }
         }
         None
+    }
+
+    fn active_scope_floor(&self) -> usize {
+        self.macro_args
+            .iter()
+            .map(|f| f.scope_floor)
+            .max()
+            .unwrap_or(0)
     }
 
     fn record_def_in(
@@ -4810,14 +4836,35 @@ impl Checker {
     ) -> Result<TExpr> {
         if path.segments.len() == 1 && !path.leading_colons {
             let name = path.segments[0].name.clone();
-            if let Some((arg_expr, caller_module)) = self.lookup_macro_arg(&name) {
-                let saved = std::mem::replace(&mut self.cur.module, caller_module);
+            if let Some((arg_expr, frame_idx)) = self.lookup_macro_arg(&name) {
+                let (caller_module, saved_floor) = {
+                    let frame = &mut self.macro_args[frame_idx];
+                    (
+                        frame.caller_module.clone(),
+                        std::mem::replace(&mut frame.scope_floor, 0),
+                    )
+                };
+                let saved_module = std::mem::replace(&mut self.cur.module, caller_module);
+                // Hide the macro body's local scopes while lowering the
+                // caller-supplied argument expression, then restore them.
+                let hidden_scopes = self.cur.scopes.split_off(saved_floor);
+                let hidden_spans = self
+                    .cur
+                    .scope_spans
+                    .split_off(saved_floor.min(self.cur.scope_spans.len()));
                 let result = self.lower_expr(&arg_expr, expected);
-                self.cur.module = saved;
+                self.cur.scopes.extend(hidden_scopes);
+                self.cur.scope_spans.extend(hidden_spans);
+                self.macro_args[frame_idx].scope_floor = saved_floor;
+                self.cur.module = saved_module;
                 return result;
             }
             let mut found: Option<LocalVar> = None;
+            let floor = self.active_scope_floor();
             for (idx, scope) in self.cur.scopes.iter().enumerate().rev() {
+                if idx < floor {
+                    break;
+                }
                 if let Some(var) = scope.get(&name) {
                     if let Some(boundary) = self.cur.capture_boundary {
                         if idx < boundary {
@@ -5583,11 +5630,14 @@ impl Checker {
         self.ensure_generics_resolved(&sig.generics, &subst, span)?;
         let final_ret = sig.ret.substitute(&subst);
         self.ensure_type(&final_ret)?;
-        let params_text: Vec<String> = sig
+        let mut params_text: Vec<String> = sig
             .params
             .iter()
             .map(|p| format!("{}: {}", p.name, p.ty.substitute(&subst)))
             .collect();
+        if sig.variadic {
+            params_text.push("...".to_string());
+        }
         self.record_hover(
             callee_span,
             "function",
@@ -5655,6 +5705,7 @@ impl Checker {
                     })
                     .collect(),
                 ret: sig.ret.substitute(subst),
+                variadic: base.decl.variadic,
                 unit: self.unit_for_module(&base.module),
             });
         }
@@ -5938,6 +5989,7 @@ impl Checker {
             generics: sig.generics.clone(),
             params: sig.params.iter().skip(if receiver.is_some() { 1 } else { 0 }).cloned().collect(),
             ret: sig.ret.clone(),
+            variadic: false,
         };
         let mut arg_exprs =
             self.lower_sig_args(&sig_without_receiver, args, &mut subst, expected, span)?;
@@ -6709,6 +6761,7 @@ impl Checker {
         let params = sig.params.clone();
         // Positional and named argument mapping.
         let mut slots: Vec<Option<&CallArg>> = vec![None; params.len()];
+        let mut extra: Vec<&CallArg> = Vec::new();
         let mut positional = 0usize;
         for arg in args {
             if let Some(name) = &arg.name {
@@ -6730,6 +6783,10 @@ impl Checker {
                     positional += 1;
                 }
                 if positional >= slots.len() {
+                    if sig.variadic {
+                        extra.push(arg);
+                        continue;
+                    }
                     return self.err("too many arguments", arg.value.span);
                 }
                 slots[positional] = Some(arg);
@@ -6796,6 +6853,22 @@ impl Checker {
                     }
                 },
             }
+        }
+        for arg in extra {
+            if arg.name.is_some() {
+                return self.err(
+                    "named arguments cannot be passed to variadic parameters",
+                    arg.value.span,
+                );
+            }
+            let e = self.lower_expr(&arg.value, None)?;
+            if !self.is_copy_ty(&e.ty) {
+                return self.err(
+                    "variadic arguments must be Copy scalar or pointer values; pass `c\"...\"` for C strings and borrow owning values explicitly",
+                    arg.value.span,
+                );
+            }
+            out.push(e);
         }
         let _ = expected_ret;
         Ok(out)
@@ -7188,9 +7261,12 @@ impl Checker {
         // expressions stay untouched until a placeholder is lowered in the
         // caller's module context.
         let expanded = macro_subst_block(&base.body, &env, span);
+        let scope_floor = self.cur.scopes.len();
+        self.push_scope_span(span);
         self.macro_args.push(MacroArgFrame {
             caller_module: caller_module.clone(),
             args: frame_args,
+            scope_floor,
         });
         let prev_module = std::mem::replace(&mut self.cur.module, base.module.clone());
         let prev_semantic =
@@ -7201,6 +7277,7 @@ impl Checker {
         self.cur.module = prev_module;
         self.cur.semantic_module = prev_semantic;
         self.macro_args.pop();
+        self.pop_scope();
         let TBlock { stmts, tail } = result?;
         for stmt in stmts {
             self.emit(stmt);

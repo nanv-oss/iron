@@ -407,7 +407,7 @@ impl Parser {
         let name = self.expect_ident()?;
         let mut generics = self.parse_generics()?;
         self.expect(&TokenKind::LParen)?;
-        let params = self.parse_params()?;
+        let (params, variadic) = self.parse_params()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
@@ -427,6 +427,7 @@ impl Parser {
             ret,
             body,
             abi: None,
+            variadic,
         })
     }
 
@@ -449,9 +450,14 @@ impl Parser {
         })
     }
 
-    fn parse_params(&mut self) -> Result<Vec<Param>> {
+    fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         let mut params = Vec::new();
+        let mut variadic = false;
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
+            if self.eat(&TokenKind::Ellipsis) {
+                variadic = true;
+                break;
+            }
             if let Some(receiver) = self.parse_receiver()? {
                 let span = self.peek_span();
                 params.push(Param {
@@ -485,7 +491,7 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(params)
+        Ok((params, variadic))
     }
 
     /// Detect `self`, `mut self`, `&self`, `&mut self`, `&'a self`.

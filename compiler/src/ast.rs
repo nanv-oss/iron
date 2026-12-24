@@ -460,6 +460,8 @@ pub struct FnDecl {
     pub body: Option<Block>,
     /// `Some("C")` for functions declared with `extern "C"`.
     pub abi: Option<String>,
+    /// `true` for C variadic declarations (`extern "C" { fn f(x: i32, ...); }`).
+    pub variadic: bool,
 }
 
 #[derive(Debug, Clone)]

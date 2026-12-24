@@ -74,6 +74,9 @@ impl Lexer {
                     if self.peek() == Some('=') {
                         self.bump();
                         Ok(DotDotEq)
+                    } else if self.peek() == Some('.') {
+                        self.bump();
+                        Ok(Ellipsis)
                     } else {
                         Ok(DotDot)
                     }

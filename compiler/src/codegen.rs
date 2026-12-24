@@ -124,14 +124,18 @@ impl<'a> Codegen<'a> {
 
         // Extern prototypes.
         for ext in &self.program.externs {
-            let params = if ext.params.is_empty() {
+            let mut parts: Vec<String> = ext
+                .params
+                .iter()
+                .map(|p| format!("{} {}", self.c_ty(&p.ty), p.name))
+                .collect();
+            if ext.variadic {
+                parts.push("...".to_string());
+            }
+            let params = if parts.is_empty() {
                 "void".to_string()
             } else {
-                ext.params
-                    .iter()
-                    .map(|p| format!("{} {}", self.c_ty(&p.ty), p.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                parts.join(", ")
             };
             let _ = writeln!(
                 prelude,
@@ -161,10 +165,12 @@ impl<'a> Codegen<'a> {
                     .join(", ")
             };
             let storage = if f.no_mangle { "" } else { "static " };
+            let export = if f.no_mangle { "IRON_SHARED_EXPORT " } else { "" };
             let _ = writeln!(
                 fn_protos,
-                "{}{} {}({});",
+                "{}{}{} {}({});",
                 storage,
+                export,
                 self.c_ret_ty(&f.ret),
                 f.name,
                 params
@@ -194,6 +200,11 @@ impl<'a> Codegen<'a> {
         out.push_str("#include <stdio.h>\n");
         out.push_str("#include <string.h>\n");
         out.push_str("#include <math.h>\n");
+        out.push_str("#if defined(_WIN32) && defined(IRON_BUILD_SHARED)\n");
+        out.push_str("#define IRON_SHARED_EXPORT __declspec(dllexport)\n");
+        out.push_str("#else\n");
+        out.push_str("#define IRON_SHARED_EXPORT\n");
+        out.push_str("#endif\n");
         for header in &self.program.includes {
             let trimmed = header.trim();
             if trimmed.starts_with('<') && trimmed.ends_with('>') {
@@ -776,10 +787,12 @@ impl<'a> Codegen<'a> {
                 .join(", ")
         };
         let storage = if f.no_mangle { "" } else { "static " };
+        let export = if f.no_mangle { "IRON_SHARED_EXPORT " } else { "" };
         let _ = writeln!(
             out,
-            "{}{} {}({}) {{",
+            "{}{}{} {}({}) {{",
             storage,
+            export,
             self.c_ret_ty(&f.ret),
             f.name,
             params
