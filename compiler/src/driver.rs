@@ -471,13 +471,6 @@ fn build(options: Options) -> Result<i32, String> {
         StepState::Cached
     };
     ui.step("│   ", false, runtime_state, "Compile");
-    let rt_obj_name = "ironrt.o";
-    ui.step(
-        "│   ",
-        false,
-        runtime_state,
-        &format!("Link ({})", rt_obj_name),
-    );
     ui.finish("│   ", true);
 
     // --- Compile Iron Sources ---

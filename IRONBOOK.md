@@ -1155,7 +1155,6 @@ steps (`cache hit` / `cache miss`), code generation, native compilation and inst
 Building test.fe
 ├─ Compile Runtime
 │   ├─ [Cached] Compile
-│   ├─ [Cached] Link (ironrt.o)
 │   └─ Finished!
 ├─ Compile Iron Sources
 │   ├─ [Done] Resolve modules
