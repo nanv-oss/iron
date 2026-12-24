@@ -80,8 +80,9 @@ fn main() {
 ironc hello.fe --run
 ```
 
-`ironc` resolves modules, type-checks, lowers to C, writes
-`build/debug/generated/hello__generated.c`, invokes the C compiler and runs the executable.
+`ironc` resolves modules, type-checks, lowers each file to cached TIR, merges and optimizes the
+IR, writes `build/debug/generated/hello__generated.c`, invokes the C compiler and runs the
+executable. The build prints a progress tree with per-file cache hits/misses.
 
 ## A larger taste
 
@@ -116,7 +117,7 @@ fn main() {
 ## Repository map
 
 ```
-compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, codegen, linter, analyzer)
+compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, IR cache/optimizer, codegen, linter, analyzer)
 runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
 std/                standard library written in Iron (prelude, fs, io, env, time, process, thread)
 editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
@@ -629,6 +630,12 @@ println!("{:?}", value);  // Bool(true)
 | `#[no_mangle]` | Same linkage effect; also usable with `extern "C" fn` |
 | `#[derive(...)]` | Parsed; derive generation is not implemented |
 | `#[repr(C)]`, `#[repr(packed)]` | Parsed; structs already use C layout, packing is not implemented |
+| `#[volatile]` / `#[keep]` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
+
+Unreferenced functions, structs/enums and pure local `let` bindings are removed from the
+optimized IR before code generation (see [Chapter 7](#7-compiler-architecture)). Mark a
+function, struct/enum, or local binding `#[volatile]` (or its alias `#[keep]`) to keep it as a
+reachability root or prevent an unused local from being eliminated.
 
 `unsafe { ... }` blocks are parsed and lowered; they do not currently change checking.
 
@@ -1125,7 +1132,7 @@ ironc --analyze-server
 | `--release` | Optimized build (`/O2 /GL` + `/LTCG` on MSVC; `-O3 -flto` on gcc/clang) |
 | `--debug` | Unoptimized build with debug info (default) |
 | `--emit-c` | Print the path of the generated C file |
-| `--emit-ir` | Write the typed IR (`<stem>.tir`) to the build directory |
+| `--emit-ir` | Write the optimized typed IR (`build/<mode>/generated/<stem>.tir`) |
 | `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
 | `--leak-check` | Build runtime with allocation tracking; report leaks/double frees at exit |
 | `-M, --module-path <DIR>` | Add a `mod name;` search directory (repeatable) |
@@ -1134,26 +1141,55 @@ ironc --analyze-server
 | `--target <TRIPLE>` | Accepted for compatibility; native host compilation only |
 | `--jobs <N>` | Accepted for compatibility; compilation is single-process |
 | `--clean` | Remove `build/<mode>/` before building |
-| `--verbose` | Print stages and build metadata |
+| `--verbose` | Print extra build metadata after the progress tree |
 | `--version`, `--help` | Version / usage |
 
 `--flag=value` forms are accepted for `--module-path`, `--link-lib`, `--link-path`.
 Environment: `IRON_CC` (C compiler command), `IRON_RUNTIME` (custom runtime dir), `IRON_PATH`
 (module search paths), `IRON_LEAK_VERBOSE=1` (print leak-check success).
 
+Every build prints a progress tree showing the runtime, module resolution, per-file compile
+steps (`cache hit` / `cache miss`), code generation, native compilation and installation:
+
+```
+Building test.fe
+├─ Compile Runtime
+│   ├─ [Cached] Compile
+│   ├─ [Cached] Link (ironrt.o)
+│   └─ Finished!
+├─ Compile Iron Sources
+│   ├─ [Done] Resolve modules
+│   ├─ [Done] Assemble graph
+│   ├─ [Done] Compile "test.fe" (cache miss)
+│   ├─ [Cached] Compile "(std)/prelude.fe" (cache hit)
+│   ├─ [Done] Generating code (build/debug/generated/test__generated.c)
+│   ├─ [Done] Compile "build/debug/generated/test__generated.c"
+│   └─ Finished!
+└─ Install binaries
+    ├─ [Done] Copy build/debug/generated/test__generated.exe -> test.exe
+    └─ Finished!
+```
+
 ### Build artifacts
 
 ```
 <project>/
   build/<debug|release>/
+    .iron-cache/
+      manifest.txt                (source/runtime/config fingerprints)
+      ir/<hash>.ir                (per-file cached IR units)
     generated/<stem>__generated.c
-    generated/<stem>.tir          (with --emit-ir)
+    generated/<stem>__generated.exe / .obj   (copied to the output path)
+    generated/<stem>.tir          (with --emit-ir, after optimization)
     objects/                      (MSVC object files)
     compile.bat                   (MSVC build script)
   <stem>.exe / <stem>             (executable, or -o path)
 ```
 
-The `__generated` suffix prevents generated C from colliding with runtime source file names.
+Per-file IR units are written as files change and merged with cached units of unchanged files
+on subsequent builds. If no source, runtime or configuration fingerprint changed, the build
+reuses the cached IR and generated C and only copies/link-checks the output. The
+`__generated` suffix prevents generated C from colliding with runtime source file names.
 
 ## 6.2 The analyzer server and IntelliSense protocol
 
@@ -1389,8 +1425,10 @@ typical run on Windows 11, Intel i5-9600KF, MSVC 19.52 x64:
 
 `ironc --check` on the multi-module example takes about 49 ms per process invocation
 (release). Performance features include monomorphization, release LTO, an inlined fast path for
-`Vec::push` growth, pointer-based `Vec` indexing helpers, per-key-type hash/equality helpers
-and removing dead unit statements. Benchmarks are indicative single-machine measurements.
+`Vec::push` growth, pointer-based `Vec` indexing helpers, per-key-type hash/equality helpers,
+per-file IR caching for incremental builds, dead-code and redundant-code elimination before
+code generation, and removing dead unit statements. Benchmarks are indicative single-machine
+measurements.
 
 ## 6.6 VS Code extension
 
@@ -1487,8 +1525,14 @@ checker           (checker.rs, types.rs, intel.rs)
    |   declarations, imports, type resolution, instantiation/monomorphization,
    |   body checking, patterns, moves/loans, lowering to TIR, semantic info
    v
-TIR               (tir.rs)
+TIR               (tir.rs)  per-file units tagged with their source file
    |
+   v
+IR cache + merge  (ir.rs)   <- build/<mode>/.iron-cache/ir/*.ir (source + config hashed)
+   |   split per file, reuse unchanged cached units, merge into one Program
+   v
+IR optimizer      (ir.rs)   -> dead-code elimination + redundant-code elimination
+   |                            (#[volatile] / #[keep] roots and kept locals are preserved)
    v
 C code generator  (codegen.rs) -> types, drop glue, vtables, collection helpers, functions
    |
@@ -1516,8 +1560,23 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   type members, enum variants, definition bindings). `check_detailed` returns partial semantic
   info even on error.
 - **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, Assign, If, While, Loop,
-  ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}`. Built-in operations
-  have dedicated `TExpr` variants.
+  ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}` plus an internal
+  `Keep` marker for `#[volatile]` locals that is removed after optimization. Built-in
+  operations have dedicated `TExpr` variants. Every function, struct/enum, extern and global
+  records its originating source unit, and the IR is serializable for per-file caching.
+- **IR cache and optimizer** (`ir.rs`): splits TIR into per-file units stored as
+  `build/<mode>/.iron-cache/ir/<hash>.ir` keyed by source and configuration fingerprints,
+  reuses cached units with matching IR hashes, and merges units back into a `Program` before
+  code generation. If all inputs and configuration are unchanged, the checker is skipped and
+  cached IR is merged and optimized directly. The optimizer performs:
+  - **dead-code elimination**: unreachable functions, structs/enums (including their trait
+    tables and drop methods), globals and unused trait definitions are removed based on
+    reachability from `main`, `#[test]` functions (in test builds), exported/no-mangle
+    functions and `#[volatile]` / `#[keep]` items;
+  - **redundant-code elimination**: statements after a terminator are dropped, constant
+    `if`/`while` conditions are folded, empty unit expressions are removed, and unused pure
+    local bindings are removed unless named by `#[volatile]` / `#[keep]` or owning values
+    with possible destructors.
 - **C backend**: emits includes (`#[include]` headers), type definitions in dependency order
   (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
   hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
@@ -1539,11 +1598,15 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
 ### Driver
 
 `driver.rs` parses options, canonicalizes paths (stripping Windows verbatim prefixes),
-gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), runs checks, optionally emits TIR,
-generates C, and invokes the C toolchain: MSVC located via `vswhere` with a generated
-`compile.bat` calling `vcvars64.bat`, or `cc`/`clang`/`gcc` (or `IRON_CC`). `#[link]`/`-l`/`-L`
-are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, no runtime).
-`--analyze-server` starts the analyzer server loop.
+gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), fingerprints runtime and source
+files against `build/<mode>/.iron-cache/manifest.txt`, loads cached per-file IR units or runs
+the checker, merges and optimizes the IR, optionally emits optimized TIR, generates C, invokes
+the C toolchain (MSVC located via `vswhere` with a generated `compile.bat` calling
+`vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object to its
+final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps and
+per-file cache hits/misses. `#[link]`/`-l`/`-L` are forwarded. `--emit-obj` compiles generated
+C only to an object (no `main`, no runtime). `--analyze-server` starts the analyzer server
+loop.
 
 ---
 
@@ -1572,6 +1635,11 @@ are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, n
   `name!(args)`/`module::name!(args)`, imported with `use`, checked and monomorphized per call
   site, with recursion/nesting guards, module-scoped name resolution, hover/completion/
   go-to-definition support and linter checks.
+- Incremental compilation and optimization: per-file TIR cache with source/config
+  fingerprints, IR merge before codegen, dead-code elimination for unreferenced
+  functions/types/globals/traits with `#[volatile]` / `#[keep]` roots, redundant-code
+  elimination (unreachable statements, constant branches, unused pure locals), and a
+  progress tree showing cache hits/misses.
 - Docs: this book.
 
 ## Known limitations
@@ -1580,10 +1648,14 @@ are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, n
    point; borrow checking is lexical with root-variable precision; lifetimes are parsed but
    ignored; capturing closures and `async`/`await` are unsupported; guards cannot move owned
    values, and owned patterns cannot move fields out of `Drop` types.
-2. `i128`/`u128` not supported by the MSVC backend; no Iron-level optimizer passes beyond C
-   compiler LTO and codegen fast paths.
-3. No incremental compilation, package manager, formatter, semantic LSP (the VS Code extension
-   uses the analyzer server directly), or shared/static library output.
+2. `i128`/`u128` not supported by the MSVC backend; Iron-level optimization is limited to
+   dead-code elimination, redundant-code elimination (unreachable statements, constant branch
+   folding, unused pure locals) and codegen fast paths; there is no Iron-level loop optimizer
+   or inliner before the C compiler's LTO.
+3. Incremental builds cache per-file IR and skip the checker when no inputs changed, but type
+   checking is still whole-program whenever a source file changes. No package manager,
+   formatter, semantic LSP (the VS Code extension uses the analyzer server directly), or
+   shared/static library output.
 4. C interop lacks varargs, C macro invocation, direct header struct import, C++ interop.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.

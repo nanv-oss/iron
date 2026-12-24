@@ -906,6 +906,9 @@ fn simplify_block(block: &mut TBlock) {
     for stmt in &mut block.stmts {
         simplify_stmt(stmt);
     }
+    block
+        .stmts
+        .retain(|stmt| !matches!(stmt, TStmt::Expr(e) if matches!(e.kind, TExprKind::Unit)));
     truncate_after_terminator(block);
 }
 

@@ -49,13 +49,24 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   `#[link("...")]` for native libraries.
 - **Module search paths**: `-M` / `--module-path`, `IRON_PATH`, and an implicit `modules/`
   directory next to the root file, in addition to the declaring file's directory.
+- **Incremental builds & optimization**: each source file's TIR is cached under
+  `build/<mode>/.iron-cache/ir/` and reused by fingerprint; unchanged builds skip the checker
+  entirely. Per-file IR is merged and optimized before C codegen with **dead-code
+  elimination** (unreferenced functions, structs/enums, globals and trait tables, with
+  `#[volatile]` / `#[keep]` roots) and **redundant-code elimination** (statements after
+  terminators, constant `if`/`while` branches, unused pure locals while preserving `volatile`
+  locals).
+- **Attributes**: `#[test]`, `#[include]`, `#[link]`, `#[c_export]`, `#[no_mangle]`, and
+  `#[volatile]` / `#[keep]` to preserve otherwise unused functions, types, or local bindings.
 - **Performance**: monomorphization, C backend with release LTO (`/O2 /GL /LTCG` or
-  `-O3 -flto`), inlined fast paths for `Vec` growth, and generated hashing/equality per key
-  type. Roughly at parity with equivalent C on the benchmark suite.
-- **Tooling**: `ironc` CLI (check, run, emit C/IR/object, leak check), `ironlint` static
-  analysis (human and JSON output), a built-in test runner (`ironc test`), and a VS Code
-  extension with syntax highlighting, live diagnostics, IntelliSense (hover, completion,
-  signature help, Go to Definition via `F12`/`Ctrl+click`), snippets and build/run commands.
+  `-O3 -flto`), inlined fast paths for `Vec` growth, generated hashing/equality per key
+  type, and IR optimization passes before codegen. Roughly at parity with equivalent C on
+  the benchmark suite.
+- **Tooling**: `ironc` CLI with a Zig-style progress tree and per-file cache hit/miss status
+  (check, run, emit C/IR/object, leak check), `ironlint` static analysis (human and JSON
+  output), a built-in test runner (`ironc test`), and a VS Code extension with syntax
+  highlighting, live diagnostics, IntelliSense (hover, completion, signature help, Go to
+  Definition via `F12`/`Ctrl+click`), snippets and build/run commands.
 
 ## Repository layout
 
@@ -73,6 +84,7 @@ compiler/
     module.rs      root-file module loading and search paths
     checker.rs     name/type/ownership analysis -> TIR
     tir.rs         typed, monomorphic IR
+    ir.rs          per-file IR cache, unit merge, DCE and redundant-code elimination
     types.rs       semantic type representation
     codegen.rs     TIR -> C11/C17, drop glue, vtables, collection helpers
     analyzer.rs    persistent JSON-lines analyzer server for editors (analyze/complete/definition)
@@ -102,13 +114,14 @@ The complete documentation is **[The Iron Book](IRONBOOK.md)** — a single docu
 - Getting started, project layout and module search paths
 - The full language reference (syntax, types, strings, functions, structs/classes, enums and
   pattern matching, `Option`/`Result`/`?`, generics, traits and `dyn`, collections, control
-  flow, `any`, attributes)
+  flow, `any`, attributes including `#[volatile]`/`#[keep]`)
 - Ownership, memory safety, drop schedule and leak checking
 - C interoperability (headers, C types, `c"..."`, exports, `--emit-obj`, library linking)
 - Standard library
-- Tooling: `ironc` CLI, the analyzer server protocol, `ironlint`, test runner, benchmarks and
-  the VS Code extension
-- Compiler architecture, status, limits and roadmap
+- Tooling: `ironc` CLI progress tree and cache artifacts, the analyzer server protocol,
+  `ironlint`, test runner, benchmarks and the VS Code extension
+- Compiler architecture (per-file IR cache, IR merge, dead-code and redundant-code
+  elimination), status, limits and roadmap
 
 ## Memory safety and ownership
 
@@ -280,9 +293,12 @@ ironc test <root.fe>
 | `--leak-check` | Runtime allocation tracking, leak/double-free report |
 | `-M, --module-path <DIR>` | Add module search directory (repeatable) |
 | `-l, --link-lib <NAME>`, `-L, --link-path <DIR>` | Native link inputs |
-| `--clean`, `--verbose`, `--version`, `--help` | Housekeeping |
+| `--clean`, `--verbose`, `--version`, `--help` | Housekeeping (`--verbose` adds build metadata) |
 
-Artifacts go under `build/<debug|release>/{generated,objects}/`. See
+Builds print a tree showing runtime compilation, module resolution, per-file `cache hit` /
+`cache miss` status, code generation, native compilation and installation. Artifacts go under
+`build/<debug|release>/{.iron-cache/ir,generated,objects}/`; per-file IR units are cached in
+`.iron-cache/ir/` and fingerprinted through `.iron-cache/manifest.txt`. See
 [The Iron Book](IRONBOOK.md#6-tooling) for the full reference.
 
 ## Benchmarks
@@ -314,7 +330,8 @@ measurements, not a statistical benchmark.
 cargo test -p ironc
 ```
 
-- Unit tests: lexer, parser, module loader, linter rules.
+- Unit tests: lexer, parser, module loader, linter rules, IR split/merge, cache roundtrip,
+  dead-code elimination, `#[volatile]` preservation and redundant-code elimination.
 - End-to-end tests: write Iron projects to temp dirs, compile, execute, and assert output;
   include leak-check, module paths, C interop, closures, `dyn` traits, `any`, classes,
   `HashMap`, threads, std filesystem, user-defined macros, test runner, analyzer
