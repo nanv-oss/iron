@@ -1,0 +1,1555 @@
+# The Iron Book
+
+**The complete documentation for the Iron programming language, its compiler `ironc`, its
+runtime, standard library and tooling.**
+
+Iron is a statically typed, Rust-inspired general-purpose language with optional dynamic
+typing. It compiles through portable C11/C17 to native machine code, with no garbage collector
+required for ordinary values.
+
+> Rust's syntax and safety. Python's ergonomics. Zig's control. C's portability.
+
+---
+
+## Table of contents
+
+1. [Getting started](#1-getting-started)
+2. [Language reference](#2-language-reference)
+   - [2.1 Source files, modules and search paths](#21-source-files-modules-and-search-paths)
+   - [2.2 Lexical structure and literals](#22-lexical-structure-and-literals)
+   - [2.3 Variables, constants and mutability](#23-variables-constants-and-mutability)
+   - [2.4 Types](#24-types)
+   - [2.5 Strings](#25-strings)
+   - [2.6 Functions, named arguments and closures](#26-functions-named-arguments-and-closures)
+   - [2.7 Structs, methods and classes](#27-structs-methods-and-classes)
+   - [2.8 Enums and pattern matching](#28-enums-and-pattern-matching)
+   - [2.9 Option, Result and `?`](#29-option-result-and-)
+   - [2.10 Generics](#210-generics)
+   - [2.11 Traits and dynamic dispatch](#211-traits-and-dynamic-dispatch)
+   - [2.12 Collections: Vec, HashMap, arrays and slices](#212-collections-vec-hashmap-arrays-and-slices)
+   - [2.13 Control flow and operators](#213-control-flow-and-operators)
+   - [2.14 Formatting and assertions](#214-formatting-and-assertions)
+   - [2.15 Dynamic typing with `any`](#215-dynamic-typing-with-any)
+   - [2.16 Attributes](#216-attributes)
+   - [2.17 User-defined macros](#217-user-defined-macros)
+3. [Ownership, memory safety and leak checking](#3-ownership-memory-safety-and-leak-checking)
+4. [C interoperability](#4-c-interoperability)
+5. [Standard library](#5-standard-library)
+6. [Tooling](#6-tooling)
+   - [6.1 `ironc` command line](#61-ironc-command-line)
+   - [6.2 The analyzer server and IntelliSense protocol](#62-the-analyzer-server-and-intellisense-protocol)
+   - [6.3 `ironlint`](#63-ironlint)
+   - [6.4 Test runner](#64-test-runner)
+   - [6.5 Benchmarks](#65-benchmarks)
+   - [6.6 VS Code extension](#66-vs-code-extension)
+7. [Compiler architecture](#7-compiler-architecture)
+8. [Project status, limits and roadmap](#8-project-status-limits-and-roadmap)
+
+---
+
+# 1. Getting started
+
+## Requirements
+
+- Rust (stable) and Cargo to build the compiler.
+- A native C compiler: MSVC on Windows (auto-detected via `vswhere`), or `cc` / `clang` / `gcc`
+  (or set `IRON_CC`).
+- No third-party Rust crates or npm packages are used.
+
+## Build
+
+```bash
+cargo build --release -p ironc
+```
+
+This produces two binaries in `target/release`:
+
+- `ironc` (or `ironc.exe`) — the compiler, driver and analyzer server.
+- `ironlint` (or `ironlint.exe`) — the standalone linter.
+
+## Hello, Iron
+
+`hello.fe`:
+
+```rust
+fn main() {
+    println!("Hello, Iron!");
+}
+```
+
+```bash
+ironc hello.fe --run
+```
+
+`ironc` resolves modules, type-checks, lowers to C, writes
+`build/debug/generated/hello__generated.c`, invokes the C compiler and runs the executable.
+
+## A larger taste
+
+```rust
+struct User {
+    name: String,
+    age: u32,
+}
+
+impl User {
+    fn new(name: &str, age: u32) -> Self {
+        Self { name: String::from(name), age }
+    }
+
+    fn greet(&self) -> String {
+        format!("Hello, {}!", self.name)
+    }
+
+    fn birthday(&mut self) {
+        self.age += 1;
+    }
+}
+
+fn main() {
+    let mut user = User::new("Alice", 25);
+    user.birthday();
+    println!("{} ({})", user.greet(), user.age);
+    // `user` and its `name` String are freed automatically here.
+}
+```
+
+## Repository map
+
+```
+compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, codegen, linter, analyzer)
+runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
+std/                standard library written in Iron (prelude, fs, io, env, time, process, thread)
+editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
+examples/           runnable example programs
+benchmarks/         matched Iron and C benchmarks + run.ps1
+tests/              pass/, compile_fail/, module_path/, c_interop/
+```
+
+---
+
+# 2. Language reference
+
+## 2.1 Source files, modules and search paths
+
+- Source files use `.fe`. Compilation starts at a root file (usually `root.fe`).
+- `fn main()` is the entry point. It may return `()`, an integer, `bool`, or `Result<(), E>`
+  (an `Err` result prints a message to stderr and exits with 1).
+- Modules are declared and imported with `mod` and `use`:
+
+```rust
+mod models;
+mod inline { pub fn helper() -> i32 { 1 } }
+
+use models::user::User;
+use models::{user::User, product::Product};
+use network::client::Client as HttpClient;
+use utils::*;
+```
+
+- `pub`, `pub(crate)` and private visibility are enforced for items and modules. Private items
+  are visible in their defining module and descendants only.
+- `std` is a reserved module name; `std::prelude` is imported into every module.
+
+### How `mod name;` finds files
+
+For a module declared in a file:
+
+| Declaring file | Base directory for child modules |
+| --- | --- |
+| `root.fe` | directory of `root.fe` |
+| `foo/mod.fe` | `foo/` |
+| `foo.fe` | `foo/` (a subdirectory named after its stem) |
+
+For each candidate directory the compiler tries `name.fe` and `name/mod.fe`. Candidate
+directories are searched in this order:
+
+1. the declaring module's base directory,
+2. each `--module-path` / `-M` directory, in the order given,
+3. each entry of the `IRON_PATH` environment variable (platform path separator),
+4. a `modules/` directory next to the root file, if it exists.
+
+Local modules win over search paths. Missing modules produce an error listing every path
+that was searched. Circular `mod` includes and duplicate module declarations are errors.
+
+```bash
+ironc app/root.fe --module-path shared --module-path vendor/lib --run
+IRON_PATH="shared;vendor/lib" ironc app/root.fe --run      # Windows
+IRON_PATH="shared:vendor/lib" ironc app/root.fe --run      # Unix
+```
+
+## 2.2 Lexical structure and literals
+
+Comments: `// line`, `/// doc`, `/* block /* nested */ */`.
+
+```rust
+42                 // integer (i32 when unconstrained)
+0xFF 0b1010 0o755 1_000_000
+42u64 7i8          // integer suffixes
+3.14 1e9 2.0f32    // floats (f64 when unconstrained)
+true false
+'x' '\n' '\u{1F600}'   // char: Unicode scalar value
+"hello\n{}"        // &str (borrowed string slice)
+c"hello"           // NUL-terminated C string (*const c_char)
+```
+
+Statements end with `;`. A block's final expression without a semicolon is its value:
+
+```rust
+let result = {
+    let a = 10;
+    let b = 20;
+    a + b
+};
+```
+
+Block-like expressions (`if`, `match`, `loop`, `while`, `for`, blocks) can be statements
+without a trailing semicolon.
+
+## 2.3 Variables, constants and mutability
+
+```rust
+let name = "Iron";          // immutable, type inferred
+let mut count: i32 = 0;     // mutable, annotated
+count += 1;
+let count = "shadowed";     // shadowing creates a new binding
+
+const MAX: usize = 1024;    // compile-time constant
+const GREETING: &str = "hi";
+```
+
+Bindings are immutable by default. Constants support literals, arithmetic, comparisons,
+boolean operators, casts, other constants, and can be used as array lengths. `let` without an
+initializer requires a type annotation (`let x: i32;`) and must be assigned before use.
+
+## 2.4 Types
+
+| Category | Types |
+| --- | --- |
+| Signed integers | `i8`, `i16`, `i32`, `i64`, `i128`, `isize` |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` |
+| Floats | `f32`, `f64` |
+| Other primitives | `bool`, `char`, `str`, `String`, `void`/`()`, `any` |
+| C aliases | `c_char`, `c_schar`, `c_uchar`, `c_short`, `c_ushort`, `c_int`, `c_uint`, `c_long`, `c_ulong`, `c_longlong`, `c_ulonglong`, `c_float`, `c_double`, `c_size_t`, `c_ssize_t`, `c_void` |
+
+`i128`/`u128` exist in the front end but the default MSVC backend cannot emit 128-bit
+arithmetic. `c_long`/`c_ulong` are 32-bit on Windows and 64-bit on Unix, matching the host C
+ABI. `c_void` is used behind pointers.
+
+Compound types:
+
+```rust
+let point: (i32, i32) = (1, 2);          // tuple; access with point.0 / point.1
+let fixed: [i32; 4] = [1, 2, 3, 4];      // array, compile-time length
+let zeros = [0; 16];                      // repeated array
+let slice: &[i32] = &fixed;               // slice view
+let r: &i32 = &value;                     // shared reference
+let m: &mut i32 = &mut value;             // mutable reference
+let p: *const u8 = ...;                   // raw pointer
+let f: fn(i32) -> i32 = ...;              // function pointer
+let d: &dyn Drawable = &circle;           // trait object
+let v: Vec<String> = Vec::new();
+let h: HashMap<String, i32> = HashMap::new();
+let a: any = 42;                          // dynamic value
+
+type UserId = u64;                        // type alias
+type Callback = fn(i32) -> i32;
+```
+
+### Integer and float inference
+
+- Unannotated integer literals default to `i32`; unannotated float literals to `f64`.
+- Literals take their type from annotations, parameters, returns, struct fields and call
+  arguments.
+- Mixed-width numeric operands promote to the wider operand type via an explicit cast in
+  generated C. Mixing signed and unsigned of the same rank requires an explicit `as` cast.
+- `as` casts between numeric types, `bool`/`char` and integers, and raw pointers.
+- Integer literals are range-checked against their type.
+
+## 2.5 Strings
+
+- `&str` (written `str` in type position, usually `&str`) is a borrowed view
+  `{ const char* data; size_t len; }`. It is not guaranteed NUL-terminated.
+- `String` is an owned, growable, NUL-terminated UTF-8 buffer.
+
+```rust
+let borrowed: &str = "hello";
+let shared: &String = &String::from("hi");   // coerces to &str in calls/returns
+let mut s = String::from("Iron");
+s.push_str(" language");     // &str
+s.push('!');                 // char
+s.len(); s.is_empty();
+s.as_str();                  // &str view
+s.starts_with("Iron"); s.ends_with("!"); s.contains("lang");
+s.trim();                    // &str (leading/trailing whitespace removed)
+s.to_uppercase(); s.to_lowercase();  // owned String
+s.clone(); s.to_string();    // deep copy
+s.clear();
+```
+
+`String` and `&str` compare with `==` / `!=` across both types.
+
+## 2.6 Functions, named arguments and closures
+
+```rust
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn connect(host: &str, port: u16 = 8080) -> i32 { 0 }
+
+connect(host: "localhost", port: 3000);   // named arguments
+connect("localhost");                      // default value evaluated at the call site
+```
+
+- Parameters are immutable bindings and require type annotations.
+- Functions without `-> T` return `()`.
+- `return` exits early; the trailing expression is the implicit return value.
+
+Closures and function values:
+
+```rust
+let add = |a: i32, b: i32| -> i32 { a + b };
+let square = |x: i32| x * x;          // return type inferred
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+apply(square, 5);
+apply(add_one, 10);                   // named functions coerce to fn pointers
+```
+
+Closures must be non-capturing (capturing closures are rejected with an error) and parameter
+types must be annotated when they cannot be inferred from context. Closures compile to C
+function pointers.
+
+## 2.7 Structs, methods and classes
+
+```rust
+struct User {
+    name: String,
+    age: u32,
+}
+
+impl User {
+    fn new(name: String, age: u32) -> Self { Self { name, age } }
+    fn greet(&self) -> String { format!("Hello, {}!", self.name) }
+    fn birthday(&mut self) { self.age += 1; }
+}
+
+let mut u = User::new(String::from("Alice"), 25);
+u.birthday();
+```
+
+- `impl` blocks hold methods (`&self`, `&mut self`, `self`) and associated functions.
+- `Self { ... }` constructs the implementing type; field shorthand `Self { x, y }` works.
+- Field access and method calls auto-dereference references (`&T`, `&String`, ...).
+- Struct update syntax `User { name: ..., ..old }` copies remaining fields; it is only allowed
+  when those fields are `Copy`.
+- Tuple structs: `struct Pair(i32, i32);` constructed with `Pair(1, 2)`; fields via `.0`, `.1`.
+- Unit structs (`struct Marker;`) are constructed by naming them.
+
+### Classes
+
+`class` is an ergonomic alternative that lowers to a struct plus an inherent impl block:
+
+```rust
+class Counter {
+    value: i32,
+
+    fn new() -> Self { Self { value: 0 } }
+    fn add(&mut self, n: i32) { self.value += n; }
+    fn get(&self) -> i32 { self.value }
+}
+```
+
+Classes have no inheritance; traits provide interfaces.
+
+## 2.8 Enums and pattern matching
+
+```rust
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { width: f64, height: f64 },
+}
+
+fn area(shape: Shape) -> f64 {
+    match shape {
+        Shape::Empty => 0.0,
+        Shape::Circle(r) => 3.14159 * r * r,
+        Shape::Rect { width, height } => width * height,
+    }
+}
+```
+
+Pattern forms:
+
+- literals: `0`, `"ok"`, `true`, `'a'`
+- ranges: `1..=9`, `'a'..='z'`, `0..10`
+- wildcard `_`, bindings `x`, `mut x`
+- enum variants: unit, tuple, named fields
+- struct patterns `Point { x, y }`, `Point { x, .. }`
+- tuple patterns `(a, b)`
+- or-patterns `1 | 2 | 3`, `Color::Red | Color::Blue`
+- guards: `n if n < 0 => ...`
+
+`match` must be exhaustive: every enum variant, both booleans, integers need `_`. Exhaustive
+matching on an enum frees unbound owning fields automatically (see Chapter 3).
+
+`if let` and `while let` desugar to `match`/`loop`:
+
+```rust
+if let Some(value) = maybe {
+    println!("{}", value);
+}
+while let Some(n) = numbers.get(i) {
+    i += 1;
+}
+```
+
+Matching an owned value moves it into the match (and cleans it up afterwards). Matching a
+reference (`match &value` or `match self`) borrows: bindings in such a match must be `Copy`,
+and the borrowed value is not dropped.
+
+## 2.9 Option, Result and `?`
+
+`Option<T>` and `Result<T, E>` are ordinary generic enums in `std::prelude`:
+
+```rust
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+```
+
+Methods implemented in the prelude (in Iron):
+
+- `Option`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `map`, `or`
+- `Result`: `is_ok`, `is_err`, `unwrap`, `unwrap_err`, `unwrap_or`, `expect`, `ok`, `err`,
+  `map`, `map_err`
+
+The `?` operator propagates `None` or `Err(e)` from the current function. The function must
+return the same `Option`/`Result` shape and the same error type (no automatic error
+conversion yet).
+
+```rust
+fn half(n: i32) -> Result<i32, String> {
+    if n % 2 != 0 {
+        return Err(String::from("odd"));
+    }
+    Ok(n / 2)
+}
+
+fn quarter(n: i32) -> Result<i32, String> {
+    let h = half(n)?;
+    half(h)
+}
+```
+
+## 2.10 Generics
+
+```rust
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn new(first: A, second: B) -> Self { Self { first, second } }
+    fn swap(self) -> Pair<B, A> {
+        Pair { first: self.second, second: self.first }
+    }
+}
+
+fn identity<T>(value: T) -> T { value }
+```
+
+- Generic functions, methods, structs and enums are monomorphized: each concrete
+  instantiation becomes a specialized C function/type.
+- Type arguments are inferred from arguments, expected types and the return context.
+- `Vec::new()` and `HashMap::new()` need an expected type (variable annotation, parameter,
+  return type or field type).
+- Const generics are not implemented; array lengths use `const` expressions.
+
+## 2.11 Traits and dynamic dispatch
+
+```rust
+trait Drawable {
+    fn draw(&self);
+    fn name(&self) -> String {
+        String::from("shape")          // default method
+    }
+}
+
+impl Drawable for Circle {
+    fn draw(&self) { println!("circle"); }
+}
+
+fn render<T: Drawable>(shape: &T) { shape.draw(); }   // static dispatch
+fn show(shape: &dyn Drawable) { shape.draw(); }       // vtable dispatch
+```
+
+- Generic bounds (`<T: Drawable + Clone>`) and `where` clauses are checked against impls.
+- A `&Concrete` coerces to `&dyn Trait` through a generated vtable with thunks.
+- Recursive trait-method calls on `self` inside default methods are supported.
+- Built-in marker/derive traits recognized in bounds: `Send`, `Sync`, `Copy`, `Clone`,
+  `Debug`, `Display`, `Default`, `PartialEq`, `Eq`, `Hash`, `Drop`, `Sized`. (They act as
+  bounds; they do not generate methods.)
+- Trait objects do not support associated types or generic methods; a by-value `self` method
+  makes a trait non-object-safe.
+
+## 2.12 Collections: Vec, HashMap, arrays and slices
+
+### `Vec<T>`
+
+```rust
+let mut v: Vec<i32> = Vec::new();
+v.push(1);
+let w = vec![1, 2, 3];
+let s = "abc";
+let chars = vec!['a', 'b'];
+let names = vec![String::from("a"), String::from("b")];
+```
+
+Methods: `push`, `pop`, `get`, `first`, `last`, `insert`, `remove`, `truncate`, `reserve`,
+`clear`, `len`, `is_empty`, `as_slice`; indexing `v[i]` with bounds checking.
+
+- `get`, `first`, `last` return `Option<T>` copies and require `T: Copy`.
+- `pop` and `remove` transfer ownership out and work with owning element types.
+- `vec![a, b, c]` takes ownership of its elements.
+- Iterating `for x in &vec` yields `&T`; `for x in vec` requires `T: Copy`.
+
+### `HashMap<K, V>`
+
+```rust
+let mut counts: HashMap<String, i32> = HashMap::new();
+counts.insert(String::from("a"), 1);
+counts.get(String::from("a"));        // Option<V> (V must be Copy)
+counts.contains_key(String::from("a"));
+counts.remove(String::from("a"));     // Option<V>
+counts.len(); counts.is_empty(); counts.clear();
+```
+
+- Open addressing with linear probing; grows at 75% load.
+- Hashing and equality helpers are generated per concrete key type (integers, floats, bool,
+  char, strings, tuples, arrays, `Vec`, `HashMap`, structs, enums, `any`).
+- Keys and values with destructors are dropped correctly on replace, remove and map drop.
+- Keys are passed by value for lookups (`get`/`contains_key`/`remove`); owned temporary key
+  arguments are freed automatically.
+
+### Arrays, slices and iteration
+
+```rust
+for i in 0..10 { }           // exclusive range
+for i in 0..=10 { }          // inclusive range
+for n in &vec { }            // &T items
+for n in slice { }           // &T items
+for n in vec { }             // T items (T: Copy)
+for n in array { }           // T items (T: Copy)
+for n in &array { }          // &T items
+```
+
+Arrays have `len()` and `as_slice()`. Slices have `len()`, `is_empty()`, indexing and `for`
+iteration. `&Vec<T>` and `&[T; N]` coerce to `&[T]` in arguments and returns.
+
+## 2.13 Control flow and operators
+
+- `if` / `else if` / `else` as statements or value-producing expressions (branches must agree
+  in type; numeric widths promote).
+- `if let`, `while let`.
+- `while` loops, `loop` with `break`/`continue` (loop values via `break value` are not
+  supported yet).
+- `for` over ranges, `Vec`, arrays, slices, and references to collections.
+- `match` expressions/statements.
+
+Operator precedence, highest to lowest:
+
+1. paths, calls, indexing, field/method access, `?`, `.await`
+2. unary `- ! ~ * & &mut`
+3. `as`
+4. `* / %`
+5. `+ -`
+6. `<< >>`
+7. `&`
+8. `^`
+9. `|`
+10. `== != < <= > >=`
+11. `&&`
+12. `||`
+13. `.. ..=` ranges
+14. assignment `= += -= *= /= %= &= |= ^= <<= >>=`
+
+## 2.14 Formatting and assertions
+
+- `println!`, `print!`, `eprintln!`, `eprint!`, `format!` accept `{}` (display) and `{:?}`
+  (debug). `{{` and `}}` escape braces. The first argument must be a string literal.
+- Display supports integers, floats, `bool`, `char`, `&str`, `String`, and references to them.
+- Debug additionally supports structs, enums, tuples, `Vec<T>`, `any`.
+- `assert!`, `assert_eq!`, `assert_ne!` panic on failure; `panic!` accepts a plain string or a
+  format string and has type `!` (`Never`).
+- Formatting borrows its arguments; owned temporaries used as format arguments are freed.
+
+## 2.15 Dynamic typing with `any`
+
+```rust
+fn describe(value: any) -> String {
+    match value {
+        any::Int(n) => format!("int {}", n),
+        any::Float(f) => format!("float {}", f),
+        any::Bool(b) => format!("bool {}", b),
+        any::Char(c) => format!("char {}", c),
+        any::Str(s) => format!("str {}", s),
+        any::String(s) => format!("string {}", s),
+        _ => String::from("unknown"),
+    }
+}
+
+let mut value: any = 100;
+value = "hello";          // assigning a different runtime type is allowed
+value = true;
+println!("{:?}", value);  // Bool(true)
+```
+
+- `any` is a tagged union: `Int(i64)`, `Float(f64)`, `Bool(bool)`, `Char(char)`, `Str(&str)`,
+  `String(String)`.
+- `any` is linear: passing by value moves it; assigning reinitializes it. Use `&any` to
+  inspect without moving. An `any` holding a `String` frees it on drop.
+- `{:?}` formats dynamic values; `{}` does not accept `any`.
+- Statically typed code does not pay for tagging.
+
+## 2.16 Attributes
+
+| Attribute | Meaning |
+| --- | --- |
+| `#[test]` | Marks a test function for `ironc test` |
+| `#[include("header.h")]` / `#[include(<header.h>)]` | Adds `#include` to the generated C |
+| `#[link("lib")]` | Links a native library (same as `-l`) |
+| `#[c_export]` | Exports a function with external C linkage and its source name |
+| `#[no_mangle]` | Same linkage effect; also usable with `extern "C" fn` |
+| `#[derive(...)]` | Parsed; derive generation is not implemented |
+| `#[repr(C)]`, `#[repr(packed)]` | Parsed; structs already use C layout, packing is not implemented |
+
+`unsafe { ... }` blocks are parsed and lowered; they do not currently change checking.
+
+## 2.17 User-defined macros
+
+User-defined macros are expression macros with named parameters:
+
+```rust
+macro square(x) {
+    x * x
+}
+
+macro max(a, b) {
+    if a > b { a } else { b }
+}
+
+fn main() {
+    let n = square!(3 + 1);   // 16
+    println!("{}", max!(n, 10));
+}
+```
+
+Syntax:
+
+- Definition (module item): `[pub] macro name(param1, param2, ...) { body }`. The body is a
+  block: it may contain `let` bindings, statements, control flow and a trailing expression
+  (or no trailing expression for `()`).
+- Invocation (expression): `name!(arg1, arg2, ...)`, `module::name!(...)` or an imported
+  macro name; `(...)`, `[...]` and `{...}` delimiters are accepted, like built-in macros.
+- `macro` is a reserved keyword. Macro names follow `snake_case` (also checked by `ironlint`).
+- Macros live in module scopes: `pub macro` can be imported with `use` or called through a
+  module path (`math::plus_one!(x)`), while private macros are only visible in their module
+  and descendants.
+
+Semantics:
+
+- Arguments are AST expressions, not tokens. A parameter reference in the body is replaced by
+  the argument expression and lowered in the caller's context, so types and expected-type
+  inference flow naturally (`let total: i64 = id!(1);` infers `1` as `i64`).
+- Substitution is call-by-name: a parameter used twice evaluates its argument twice, and an
+  unused parameter does not evaluate it. Bind an argument to a local inside the body if it
+  must be evaluated once (`let v = x; ...`).
+- Local bindings inside the body (`let`, pattern arm bindings, loop variables, closure
+  parameters) shadow parameters lexically. Argument expressions are never rewritten by the
+  macro; only references in the macro body are substituted.
+- Module-level names in the body resolve in the macro's defining module, including private
+  functions, types, constants, imports and nested macros; `self::`/`super::` are relative to
+  that module. Caller locals are still in lexical scope while the body is lowered, so pass
+  caller values as parameters rather than relying on accidental capture.
+- The body is checked at each call site. Diagnostics and editor spans for body-originated
+  code point at the invocation; argument expressions keep their own spans.
+- Direct or mutual recursive expansion is rejected (`recursive macro expansion`), and
+  non-recursive nesting is limited to 8 active macro expansions. Arity and duplicate
+  parameter names are checked at definition/use time.
+- Built-in macros (`println!`, `format!`, `vec!`, `assert!`, ...) are still available, and a
+  user-defined macro with the same name in scope shadows the built-in.
+
+Example with a helper defined in another module:
+
+```rust
+// math.fe
+fn inc(x: i32) -> i32 { x + 1 }
+
+pub macro plus_one(x) {
+    inc(x)          // resolves in math.fe, even though the macro is called elsewhere
+}
+
+// root.fe
+mod math;
+
+fn main() {
+    println!("{}", math::plus_one!(41)); // 42
+}
+```
+
+Macros are expression-level in this version: there are no token-tree/pattern-matching
+`macro_rules!` macros, derive macros, attribute macros or macro-generating items.
+
+---
+
+# 3. Ownership, memory safety and leak checking
+
+Iron has no garbage collector. Owning values are moved, not aliased, and destroyed
+deterministically.
+
+## 3.1 What owns memory
+
+A type is **owning** (needs a destructor) if it is, or contains:
+
+| Type | Resource | Drop action |
+| --- | --- | --- |
+| `String` | heap buffer | free buffer and clear fields |
+| `Vec<T>` | heap array | drop every live element, free the array |
+| `HashMap<K, V>` | entry table | drop occupied keys/values, free table |
+| `any` | may own a `String` | free the string payload if the tag is `String` |
+| tuple / array | elements | drop each element |
+| struct | fields | drop fields in order |
+| enum | active variant | switch on tag, drop active variant fields |
+
+Everything else (`i*`, `u*`, `f*`, `bool`, `char`, `&str`, references, raw pointers, fn
+pointers, `&dyn Trait`, and structs/enums composed only of these) is `Copy`.
+
+## 3.2 Moves
+
+Using a non-`Copy` value in an owning position **moves** it:
+
+- `let b = a;`
+- passing `a` to a function/method parameter (or by-value receiver)
+- returning `a` (explicitly or as tail expression)
+- assigning `a` to an existing variable (the old value is dropped first)
+- constructing a struct/enum/tuple/array with `a`, `vec![a]`, `v.push(a)`, `map.insert(k, v)`
+- the scrutinee of `match a { ... }` (matching `&a`/`self` borrows instead)
+- destructuring `let (x, y) = pair;`
+
+For a local variable, a move:
+
+1. marks it moved — later uses are the error `use of moved value`;
+2. is rejected while the value is borrowed (`cannot move ... while it is borrowed`);
+3. emits a reset of the source storage to all-zero bytes after the consuming statement. The
+   destination owns the resource; the source's drop is a no-op. Resetting happens after the
+   destination is evaluated, so `return s;` returns the owned value and then resets `s`
+   before function-exit drops run.
+
+Reassignment (`x = new_value;`) reinitializes a moved variable.
+
+### Rejected moves
+
+Moving an owning value out of a place is rejected to prevent aliasing:
+
+```rust
+let name = user.name;          // error: cannot move an owned value out of a field or reference
+fn take(&self) {
+    let v = self.vec;          // error
+}
+```
+
+Use `clone()` (for `String`), bind the whole value, or destructure the whole value
+(`let User { name, age } = user;` copies fields out and resets `user`). Lookup APIs returning
+copies require `Copy` (`Vec::get/first/last`, `HashMap::get`, by-value `for`).
+
+### Borrowed arguments
+
+APIs that only borrow do not move a local passed directly, and keep owned *temporary*
+arguments in hidden droppable locals:
+
+- `println!("{}", make_string())` — the temporary is stored and freed at scope exit.
+- `map.get(String::from("key"))`, `contains_key`, `remove` — temporary keys are freed; stored
+  keys are dropped on replace/remove/map drop.
+- `let a: any = String::from("x");` — transfers the owned `String` into the `any`.
+
+## 3.3 Drop schedule
+
+Drops emit in reverse declaration order for each lexical scope:
+
+- **Blocks**: function bodies, `if`/`else` branches, match arm bodies, loop bodies, nested
+  blocks — locals declared in a block are dropped at its end.
+- **Loop iterations**: each loop body is its own drop scope; body locals are freed every
+  iteration.
+- **`break` / `continue`**: drop locals of all scopes exited up to and including the loop
+  body, then jump.
+- **`return`**: evaluate the return value into a temporary, drop all active scopes (inner
+  blocks, loops, parameters and body locals), then return the temporary.
+- **`match`**: an owned scrutinee is copied into a hidden subject. Arm bindings move fields out
+  and zero the source slot; bindings are dropped at arm end; after the arms, the subject is
+  dropped, freeing fields not bound by the pattern.
+- **Assignment** `x = value`: the old value of an owning variable/field/index is dropped before
+  storing the new one.
+- **Parameters**: owning parameters are dropped at function exit (unless moved out).
+- **Results in `main`**: a returned `Result` is dropped by the wrapper after inspection.
+
+Destructors are generated on demand as functions named `iron_glue_drop_<type>`.
+
+## 3.4 Borrow checking
+
+The checker tracks loans on local variables:
+
+- `&x` creates a shared loan; `&mut x` creates a mutable loan.
+- A mutable loan conflicts with any other loan or use of `x`.
+- A shared loan conflicts with `&mut x`, moves and assignments, but allows reads and further
+  shared borrows.
+- Loans stored in a `let` binding (directly or inside aggregates/results) live until the end
+  of the enclosing scope and end when that binding's scope ends.
+- Temporary borrows (function arguments, receivers, conditions) end with the statement/call.
+
+```rust
+let mut v = 1;
+let r = &v;
+let m = &mut v;   // error: cannot borrow `v` as mutable because it is already borrowed as immutable
+println!("{} {}", r, m);
+
+let mut v = 1;
+{
+    let r = &v;
+    println!("{}", r);
+}
+v = 2;            // fine
+```
+
+## 3.5 Leak checking
+
+```bash
+ironc root.fe --run --leak-check
+IRON_LEAK_VERBOSE=1 ironc root.fe --run --leak-check   # print success too
+```
+
+With `--leak-check` the runtime is compiled with `IRON_TRACK_ALLOC`:
+
+- every allocation stores a header with size and a magic value,
+- `iron_free` validates the magic (double/invalid free panics immediately),
+- an `atexit` handler prints `ironrt: leak check failed: N allocation(s), M byte(s) still live`
+  to stderr if anything is live.
+
+The end-to-end test suite includes a leak-check test (strings, nested
+`HashMap<String, Vec<String>>`, enums with owned payloads, loops, reassignment, formatting
+temporaries) asserting zero live allocations. All examples pass the leak check. Without
+`--leak-check`, allocations have no header or tracking overhead.
+
+## 3.6 Limits
+
+- Custom `Drop` impls are not executed yet; `Drop` is a recognized bound only.
+- Guards cannot bind non-`Copy` values or move owned values.
+- `match` on a borrowed value requires `Copy` bindings.
+- Struct update syntax only copies remaining `Copy` fields.
+- Discarded owning return values (e.g. ignoring the `Option` returned by `HashMap::insert`
+  when the value owns memory, or ignoring a function returning `String`) are not freed. Bind
+  the result or use `Copy` types.
+- Borrow checking is lexical and conservative; there is no NLL-style early release and only
+  root-variable precision. `&mut dyn Trait` mutability is not tracked precisely.
+- Returning references to locals is not prevented by lifetime analysis; lifetime annotations
+  are parsed and ignored.
+- `any` is linear (not `Copy`); pass `&any` to inspect.
+- Closures cannot capture; capturing closures are rejected.
+- Panics abort without unwinding (no destructors run on panic).
+
+---
+
+# 4. C interoperability
+
+Iron compiles to C, so calling C and being called from C is direct.
+
+## 4.1 Including C headers
+
+```rust
+#[include(<stdlib.h>)]
+#[include(<string.h>)]
+#[include("project/vendor.h")]
+```
+
+`#[include(...)]` on any item emits `#include` in the generated C; angle-bracket and quoted
+forms are supported and duplicates are emitted once. Headers make C declarations and types
+visible to the generated C. Structs declared in Iron use C layout (fields in declaration
+order) and can be passed by pointer to C code expecting a layout-compatible struct.
+
+## 4.2 Declaring and calling C functions
+
+```rust
+extern "C" {
+    fn abs(value: c_int) -> c_int;
+    fn puts(message: *const c_char) -> c_int;
+    fn strlen(text: *const c_char) -> c_size_t;
+    fn qsort(
+        base: *mut c_void,
+        count: c_size_t,
+        size: c_size_t,
+        compare: fn(*const c_void, *const c_void) -> c_int,
+    );
+}
+
+fn main() {
+    let n = unsafe { abs(-7) };
+    println!("{}", n);
+}
+```
+
+- Parameter types are required. Parameters may be omitted only if unused? No — each parameter
+  needs a name and a type.
+- Extern functions have no body and are resolved by the C linker.
+- `unsafe { ... }` is the conventional boundary marker; it is accepted without changing
+  checking.
+
+C type aliases: `c_char`/`c_schar` → `int8_t`, `c_uchar` → `uint8_t`, `c_short`/`c_ushort` →
+16-bit, `c_int`/`c_uint` → 32-bit, `c_long`/`c_ulong` → host `long` (32-bit Windows, 64-bit
+Unix), `c_longlong`/`c_ulonglong` → 64-bit, `c_float`/`c_double`, `c_size_t` → `size_t`,
+`c_ssize_t` → `ptrdiff_t`, `c_void` only behind pointers. `*const T` → `const T*`, `*mut T` →
+`T*`, `&T`/`&mut T` → `T*`.
+
+## 4.3 C string literals
+
+`c"..."` is a NUL-terminated static C string of type `*const c_char`:
+
+```rust
+let len = unsafe { strlen(c"hello") };
+unsafe { puts(c"Hello from Iron"); }
+```
+
+`"..."` remains a borrowed `&str` (`IronStr`) and is not NUL-terminated in general.
+
+## 4.4 Exporting Iron functions
+
+Mark exported functions with `#[c_export]`, `#[no_mangle]`, or `extern "C" fn`:
+
+```rust
+#[c_export]
+fn iron_add(a: c_int, b: c_int) -> c_int {
+    a + b
+}
+
+#[no_mangle]
+fn iron_clamp(value: c_int, lo: c_int, hi: c_int) -> c_int {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+extern "C" fn iron_square(n: c_longlong) -> c_longlong {
+    n * n
+}
+```
+
+Exported functions keep their source name, get external linkage (no `static`), and are
+callable from Iron normally. Generic functions cannot be exported. Use C-compatible parameter
+and return types.
+
+Build a relocatable object for C callers (no Iron `main` wrapper):
+
+```bash
+ironc examples/c_export.fe --emit-obj -o iron_export.obj
+```
+
+C caller (`tests/c_interop/caller.c`):
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+int32_t iron_add(int32_t a, int32_t b);
+int64_t iron_square(int64_t n);
+int64_t iron_sum_to(int32_t n);
+
+int main(void) {
+    printf("%d\n", iron_add(2, 3));
+    printf("%lld\n", (long long)iron_square(9));
+    printf("%lld\n", (long long)iron_sum_to(100));
+    return 0;
+}
+```
+
+MSVC (developer command prompt):
+
+```bat
+ironc examples/c_export.fe --emit-obj -o iron_export.obj
+cl caller.c iron_export.obj /Fe:caller.exe
+caller.exe
+```
+
+GCC/Clang:
+
+```bash
+ironc examples/c_export.fe --emit-obj -o iron_export.o
+cc caller.c iron_export.o -o caller
+./caller
+```
+
+The object contains only your Iron code. If exported functions use runtime helpers
+(`println!`, `String`, `Vec`, ...) or other translation units, link the runtime sources
+(`runtime/src/*.c`, include `runtime/include`) as well. Self-contained functions like
+arithmetic need no runtime. Shared/static library output modes are not implemented yet; use
+`--emit-obj` with your linker.
+
+## 4.5 Linking native libraries
+
+```rust
+#[link("user32")]        // library attribute
+fn main() { /* ... */ }
+```
+
+```bash
+ironc root.fe -l sqlite3 -L path/to/lib --run
+```
+
+- `-l, --link-lib <NAME>` passes `-lNAME` to gcc/clang and `NAME.lib` (or the exact file for
+  `.lib`/`.a`/`.so`) to MSVC.
+- `-L, --link-path <DIR>` adds a library search directory.
+- `#[link("name")]` attributes merge with `-l` flags.
+
+## 4.6 Limits
+
+- No variadic C functions (`printf`-style); wrap them in fixed-arity C helpers.
+- C function-like macros are not callable from Iron; wrap in a C helper.
+- C structs/unions cannot be imported directly from headers; declare a layout-compatible Iron
+  struct and pass pointers.
+- `bool` maps to C `bool`; do not mix with C `int` booleans.
+- String ownership does not cross automatically (`IronStr`/`IronString` are runtime types).
+  Use `c"..."` for constants and raw pointers for C-allocated buffers.
+- No C++ interop, no exported globals, no shared-library output mode yet.
+
+---
+
+# 5. Standard library
+
+The standard library is written in Iron (`std/`) and embedded in the compiler. `std::prelude`
+is imported into every module.
+
+| Module | Contents |
+| --- | --- |
+| `std::prelude` | `Option<T>`, `Result<T, E>` and their methods |
+| `std::fs` | `read_to_string(path) -> Result<String, String>`, `write(path, contents) -> Result<(), String>`, `exists(path) -> bool`, `create_dir(path)`, `remove_file(path)` |
+| `std::io` | `read_line() -> String` (reads stdin without the trailing newline) |
+| `std::env` | `args() -> Vec<String>`, `var(name: &str) -> Option<String>` |
+| `std::time` | `now_millis() -> i64` (Unix epoch ms), `sleep_millis(ms: u64)` |
+| `std::process` | `exit(code: i32)` |
+| `std::thread` | `thread::JoinHandle` (`join(&self)`), `spawn(f: fn()) -> JoinHandle` |
+
+Example:
+
+```rust
+use std::fs;
+
+fn main() -> Result<(), String> {
+    fs::write("data.txt", "iron")?;
+    let text = fs::read_to_string("data.txt")?;
+    println!("read = {}", text);
+    fs::remove_file("data.txt")?;
+    Ok(())
+}
+```
+
+Networking, HTTP, JSON, crypto, async, regex, logging, CLI and database modules are not
+implemented yet.
+
+---
+
+# 6. Tooling
+
+## 6.1 `ironc` command line
+
+```
+ironc <root.fe> [OPTIONS]
+ironc test <root.fe> [OPTIONS]
+ironc --analyze-server
+```
+
+| Option | Description |
+| --- | --- |
+| `-o, --output <PATH>` | Output executable (or object with `--emit-obj`) |
+| `--check` | Modules + type/ownership checks only; no C generation or linking |
+| `--run` | Build, then execute from the project directory and propagate the exit code |
+| `--release` | Optimized build (`/O2 /GL` + `/LTCG` on MSVC; `-O3 -flto` on gcc/clang) |
+| `--debug` | Unoptimized build with debug info (default) |
+| `--emit-c` | Print the path of the generated C file |
+| `--emit-ir` | Write the typed IR (`<stem>.tir`) to the build directory |
+| `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
+| `--leak-check` | Build runtime with allocation tracking; report leaks/double frees at exit |
+| `-M, --module-path <DIR>` | Add a `mod name;` search directory (repeatable) |
+| `-l, --link-lib <NAME>` | Link a native library (repeatable) |
+| `-L, --link-path <DIR>` | Native library search directory (repeatable) |
+| `--target <TRIPLE>` | Accepted for compatibility; native host compilation only |
+| `--jobs <N>` | Accepted for compatibility; compilation is single-process |
+| `--clean` | Remove `build/<mode>/` before building |
+| `--verbose` | Print stages and build metadata |
+| `--version`, `--help` | Version / usage |
+
+`--flag=value` forms are accepted for `--module-path`, `--link-lib`, `--link-path`.
+Environment: `IRON_CC` (C compiler command), `IRON_RUNTIME` (custom runtime dir), `IRON_PATH`
+(module search paths), `IRON_LEAK_VERBOSE=1` (print leak-check success).
+
+### Build artifacts
+
+```
+<project>/
+  build/<debug|release>/
+    generated/<stem>__generated.c
+    generated/<stem>.tir          (with --emit-ir)
+    objects/                      (MSVC object files)
+    compile.bat                   (MSVC build script)
+  <stem>.exe / <stem>             (executable, or -o path)
+```
+
+The `__generated` suffix prevents generated C from colliding with runtime source file names.
+
+## 6.2 The analyzer server and IntelliSense protocol
+
+`ironc --analyze-server` is a persistent process that speaks newline-delimited JSON on
+stdin/stdout. The VS Code extension starts one server and talks to it for every edit, which
+keeps analysis in the low milliseconds after startup.
+
+### `analyze`
+
+Request:
+
+```json
+{
+  "id": 1,
+  "method": "analyze",
+  "root": "D:/app/root.fe",
+  "file": "D:/app/models/user.fe",
+  "text": "<current buffer text>",
+  "overrides": { "D:/app/models/user.fe": "<current buffer text>" }
+}
+```
+
+- `root` is the project entry (nearest `root.fe`); if it does not contain `file`, the server
+  analyzes `file` as its own root.
+- `overrides` maps file paths to in-memory contents for unsaved buffers; the active `text` is
+  applied to `file` automatically.
+
+Response:
+
+```json
+{
+  "id": 1,
+  "ok": true,
+  "diagnostics": [
+    {
+      "file": "D:/app/models/user.fe",
+      "line": 12, "column": 9, "endLine": 12, "endColumn": 14,
+      "severity": "error",
+      "code": "E0001",
+      "source": "ironc",
+      "message": "expected `i32`, found `str`"
+    }
+  ],
+  "model": {
+    "hovers": [
+      { "line": 12, "column": 9, "endLine": 12, "endColumn": 14,
+        "kind": "variable", "title": "user: User", "detail": "local variable" }
+    ],
+    "calls": [
+      { "line": 12, "column": 16, "endLine": 12, "endColumn": 31,
+        "openLine": 12, "openColumn": 20,
+        "name": "greet", "params": [], "ret": "String", "receiver": "&User" }
+    ],
+    "projectItems": [
+      { "label": "User", "path": "models::user::User", "kind": "struct",
+        "detail": "struct User", "documentation": "struct `models::user::User`" }
+    ],
+    "members": {
+      "User": {
+        "fields": [ { "label": "name", "detail": "name: String", "documentation": "field of `User`" } ],
+        "methods": [ { "label": "greet", "detail": "fn greet() -> String", "documentation": "inherent method on `User`" } ]
+      }
+    },
+    "defs": [
+      { "line": 12, "column": 16, "endLine": 12, "endColumn": 21,
+        "targetFile": "D:/app/models/user.fe",
+        "targetLine": 8, "targetColumn": 9, "targetEndLine": 8, "targetEndColumn": 14,
+        "name": "greet", "kind": "method" }
+    ]
+  }
+}
+```
+
+- Positions are 1-based lines and 1-based Unicode-scalar (char) columns.
+- `diagnostics` include compiler/type/ownership errors (`source: "ironc"`, one at a time) and
+  lint warnings (`source: "ironlint"` with rule codes), across project files when applicable.
+- Semantic info is collected while lowering, so `hovers`, `calls`, `members`, `defs` and
+  partial diagnostics remain available even when checking stops at an error (useful while
+  typing). `projectItems` includes user-defined macros with their call label (`name!`).
+- `defs` maps each resolved usage span in the active file (locals, parameters, fields,
+  functions, methods, types, enum variants, modules, imports, user-defined macro calls and
+  the declaration identifiers themselves) to the declaration's file and span (`targetFile`,
+  `targetLine`, `targetColumn`, ...). Entries inside inline modules inherit the enclosing file.
+
+### `complete`
+
+Request adds a cursor position (1-based line/char column):
+
+```json
+{ "id": 2, "method": "complete", "root": "...", "file": "...", "text": "...",
+  "line": 12, "column": 18, "overrides": {} }
+```
+
+Response:
+
+```json
+{ "id": 2, "items": [
+  { "label": "greet", "kind": "method", "detail": "fn greet() -> String",
+    "documentation": "inherent method on `User`" }
+] }
+```
+
+Completion kinds and behaviour:
+
+- After `.`: the server patches the cursor with a placeholder expression, re-analyzes,
+  discovers the receiver's inferred type from the semantic model, and returns its fields and
+  methods. Works for structs, enums, generic ADTs, trait objects (`dyn Trait`), `String`,
+  `str`, `Vec<T>`, `HashMap<K, V>`, arrays and slices. Built-in methods include signatures and
+  short documentation.
+- After `::`: enum variants for the named enum and items directly inside the qualifier module
+  (for example `fs::` → `std::fs` functions).
+- Otherwise: locals and parameters in scope (with declared/inferred types and mutability),
+  project functions/structs/enums/traits/type aliases/constants, user-defined macros
+  (`name!`), keywords, built-in types and built-in macros, filtered by the typed prefix.
+- General completion patches the cursor with a placeholder identifier and re-analyzes, so
+  half-typed statements such as `let z = squ` still list matching project items. If a patched
+  expression does not parse (for example an unfinished `let x = value.`), the server retries
+  with a semicolon after the placeholder.
+
+### `definition`
+
+Request (1-based line/char column of the cursor, same fields as `complete`):
+
+```json
+{ "id": 3, "method": "definition", "root": "...", "file": "D:/app/root.fe", "text": "...",
+  "line": 12, "column": 18, "overrides": {} }
+```
+
+Response — the target declaration location, or `null` when the cursor is not on a resolved
+identifier:
+
+```json
+{ "id": 3, "location": {
+    "file": "D:/app/models/user.fe",
+    "line": 8, "column": 9, "endLine": 8, "endColumn": 14
+} }
+```
+
+`definition` resolves locals and parameters, fields (access, struct literals and patterns),
+functions, methods (inherent, trait and trait-object calls), types, enum variants, constants,
+modules, resolved path segments in `use` imports, and user-defined macro calls. Clicking a
+declaration identifier resolves to itself. Cross-file locations are
+resolved against open overrides first, then the file on disk; the returned range uses the same
+1-based line/char-column convention (the VS Code client converts to UTF-16 range positions).
+Inline modules inherit their enclosing file so definitions inside them work.
+
+Hover and signature help are rendered by the client from the `analyze` model; Go to Definition
+calls the `definition` method.
+
+## 6.3 `ironlint`
+
+`ironlint` is built alongside `ironc` and needs no C toolchain.
+
+```bash
+ironlint [OPTIONS] <FILE|DIR>...
+ironlint examples
+ironlint --json src/root.fe
+ironlint --deny unused_variable --allow non_snake_case src/
+```
+
+Directories are scanned recursively for `.fe` files (skipping `build/`, `target/`, hidden
+directories). Options: `--deny <LINT>` (promote to error, exit 1), `--allow <LINT>`,
+`--json` (JSON array), `-q/--quiet`, `--version`, `--help`.
+
+| Code | Severity | Reports |
+| --- | --- | --- |
+| `unused_variable` | warning | Unused `let`/match/closure binding or parameter (names starting with `_` exempt) |
+| `unused_mut` | warning | `mut` binding never mutated (writes, `&mut`, mutating methods count as mutation) |
+| `unused_import` | warning | `use` import whose name is never referenced (globs not checked) |
+| `unused_function` | warning | Private free function never called or used as a value (`main`, `#[test]`, exported and methods exempt) |
+| `unreachable_code` | warning | Statement after `return`/`break`/`continue` in a block |
+| `non_snake_case` | warning | Functions, methods, fields, modules, macros with non-snake_case names |
+| `non_camel_case_types` | warning | Structs, enums, variants, traits, aliases, classes or generic parameters not CamelCase |
+| `non_upper_case_globals` | warning | `const` / extern `static` not SCREAMING_SNAKE_CASE |
+
+JSON output item:
+
+```json
+{ "file": "src/root.fe", "line": 4, "column": 9, "end_line": 4, "end_column": 15,
+  "severity": "warning", "code": "unused_variable", "message": "unused variable `unused`" }
+```
+
+The linter recognizes enum variants parsed as bindings (`None` is not reported as an unused
+variable), function values passed as arguments, methods inside `impl`/trait/class blocks,
+shorthand struct patterns, exported functions and `#[test]` functions. Macro definitions are
+checked for naming style and their bodies are linted (`unused_variable`, `unused_mut`,
+unreachable code, ...) with parameters treated as used. Exit codes: `0` no
+errors, `1` an error-level finding or a file that failed to parse/read, `2` usage error.
+
+## 6.4 Test runner
+
+```rust
+#[test]
+fn addition_works() {
+    assert_eq!(2 + 2, 4);
+}
+
+#[test]
+fn strings_work() {
+    let name = String::from("Iron");
+    assert_eq!(name, "Iron");
+}
+```
+
+```bash
+ironc test tests.fe
+```
+
+`ironc test` builds a dispatcher `main` and runs each `#[test]` in its own process, printing
+`PASS`/`FAIL` lines and a summary (`N passed, M failed`; exit code 1 on failure). Test
+functions take no parameters and return `()`. A panicking test does not stop the others.
+
+## 6.5 Benchmarks
+
+```powershell
+powershell -ExecutionPolicy Bypass -File benchmarks/run.ps1
+```
+
+Compiles matched C (`benchmarks/c/*.c`) and Iron (`benchmarks/iron/*.fe`) programs with the
+same optimizer (MSVC `/O2 /GL` + `/link /LTCG`; the script targets MSVC and can be adapted to
+gcc/clang), times each best-of-5, prints the ratio, and measures `ironc --check` latency. A
+typical run on Windows 11, Intel i5-9600KF, MSVC 19.52 x64:
+
+| benchmark | Iron (ms) | C (ms) | Iron/C |
+| --- | ---: | ---: | ---: |
+| fib (recursive) | 105.0 | 101.8 | 1.03 |
+| loop_sum (200M iterations) | 103.2 | 88.7 | 1.16 |
+| vec_sum (5M push + sum) | 70.1 | 69.4 | 1.01 |
+| sieve (primes below 1M) | 48.6 | 46.8 | 1.04 |
+| hashmap (1M get/insert) | 57.4 | 56.6 | 1.02 |
+| string_build (2MB appends) | 45.5 | 46.6 | 0.98 |
+| insertion_sort (10k) | 58.0 | 56.5 | 1.03 |
+
+`ironc --check` on the multi-module example takes about 49 ms per process invocation
+(release). Performance features include monomorphization, release LTO, an inlined fast path for
+`Vec::push` growth, pointer-based `Vec` indexing helpers, per-key-type hash/equality helpers
+and removing dead unit statements. Benchmarks are indicative single-machine measurements.
+
+## 6.6 VS Code extension
+
+Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar + snippets).
+
+### Features
+
+- **Syntax highlighting**: keywords, primitive/C/built-in types, user types, function
+  definitions/calls, macro definitions (`macro name`) and macro calls, attributes, comments
+  (line/doc/block), strings with `{}` placeholders, `c"..."` C strings, chars and lifetimes,
+  numbers (dec/hex/bin/oct, suffixes), operators.
+- **Near-inline diagnostics**: a persistent `ironc --analyze-server` process analyzes the
+  active buffer (plus all other open `.fe` files as in-memory overrides) on open, on save and
+  80 ms after typing stops. Compiler/type/ownership errors (`ironc`) and lint warnings
+  (`ironlint`) appear as squiggles, in the Problems panel and in the status bar item
+  (errors/warnings counts; click to analyze immediately). The output channel "Iron" logs
+  per-analysis latency.
+- **IntelliSense**:
+  - *Hover* on variables, parameters, pattern bindings, fields, functions, methods, trait
+    methods, built-in functions and built-in/user-defined macros shows the inferred
+    type/signature and context (parameter, local, field of `T`, inherent/trait method, ...).
+  - *Completion* lists locals/parameters in scope with types, project items (functions,
+    structs, enums, traits, aliases, constants, user-defined macros as `name!`), keywords,
+    built-in types and macros; after `.` it lists fields and methods of the receiver's
+    inferred type; after `::` it lists enum variants or module items.
+  - *Signature help* pops up inside calls (free functions, methods, trait-object methods,
+    built-in methods) with the active parameter tracked while typing commas.
+  - *Go to Definition* (`F12` or `Ctrl+click`) on a symbol jumps to its declaration: locals and
+    parameters, fields, functions, methods, types, enum variants, constants, modules, import
+    path segments, user-defined macro calls and declaration identifiers themselves, across
+    files and inline modules. Placing the cursor on a declaration identifier selects it.
+- **Commands** (Command Palette → "Iron" or editor context menu): **Analyze File**,
+  **Restart Analyzer Server**, **Check Program** (`ironc --check`), **Build (release)**
+  (`ironc --release`), **Build and Run** (`ironc --run`). Compiler commands run in an "Iron"
+  terminal using the nearest `root.fe` above the active file and append configured
+  `modulePaths` and `buildArgs`.
+- **Snippets**: `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
+  `for`, `println`, `class`, `extern`.
+- **Editing**: bracket matching/auto-closing, `//` and `/* */` comment toggle, indentation,
+  folding markers.
+
+### Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `iron.compilerPath` | `ironc` | `ironc` executable (also starts `ironc --analyze-server`) |
+| `iron.modulePaths` | `[]` | Extra `--module-path` directories for compiler commands |
+| `iron.lintOnOpen` | `true` | Analyze on open |
+| `iron.lintOnSave` | `true` | Analyze on save |
+| `iron.lintOnType` | `true` | Analyze while typing |
+| `iron.lintDelay` | `80` | Debounce delay in milliseconds after a change |
+| `iron.buildArgs` | `[]` | Extra arguments appended to `ironc` commands |
+
+(`ironlint` is still available as a standalone CLI; the extension gets lint findings from the
+analyzer server so there is one analysis path.)
+
+### Installing / trying it
+
+1. Build and put `ironc` on `PATH`, or point `iron.compilerPath` at it:
+
+   ```bash
+   cargo build --release -p ironc
+   ```
+
+2. Load the extension:
+   - **Development host**: open `editors/vscode` in VS Code, press `F5` ("Run Extension").
+   - **VSIX**: `npx @vscode/vsce package` in `editors/vscode`, then
+     `code --install-extension iron-language-0.1.0.vsix`.
+   - **Copy**: copy `editors/vscode` to `~/.vscode/extensions/iron-language-0.1.0/`.
+
+3. Open any `.fe` file. Hover, completion, signature help, Go to Definition (`F12` /
+   `Ctrl+click`) and diagnostics work as you type;
+   if `ironc` cannot be started the extension shows a one-time warning and `Iron: Restart
+   Analyzer Server` retries after fixing `iron.compilerPath`.
+
+---
+
+# 7. Compiler architecture
+
+```
+root.fe
+   |
+   v
+module resolver  (module.rs)   <- --module-path / IRON_PATH / modules/ / in-memory overrides
+   |
+   v
+lexer            (lexer.rs)    source -> tokens
+   |
+   v
+parser -> AST     (parser.rs, ast.rs)
+   |
+   v
+checker           (checker.rs, types.rs, intel.rs)
+   |   declarations, imports, type resolution, instantiation/monomorphization,
+   |   body checking, patterns, moves/loans, lowering to TIR, semantic info
+   v
+TIR               (tir.rs)
+   |
+   v
+C code generator  (codegen.rs) -> types, drop glue, vtables, collection helpers, functions
+   |
+   v
+native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
+```
+
+- **Lexer**: hand-written, spans with 1-based lines and character columns; nested comments,
+  numeric bases/suffixes, `c"..."` literals, lifetimes vs chars.
+- **Parser**: recursive descent with Pratt expressions; `if let`/`while let` desugar to
+  `match`/`loop`; `extern "C" {}` blocks, `extern "C" fn` definitions, `class` blocks,
+  `macro name(params) { body }` items, `#[include(<...>)]` attributes.
+- **Module resolver**: root-file model, `name.fe` / `name/mod.fe` candidates in declaring
+  dir + search paths, duplicate/circular detection, embedded `std` modules, in-memory
+  overrides for the analyzer server. Module nodes keep their source text for editor tooling.
+- **Checker**: collects declarations and visibility; resolves `use` trees with privacy checks;
+  resolves types (C aliases, trait objects, generic instantiation with placeholder-first
+  recursion handling); eagerly checks non-generic functions and instantiates generics on demand
+  via unification + trait-bound checks; checks bodies and lowers to TIR; checks patterns and
+  exhaustiveness; tracks moves (`Forget` resets after consuming statements, rejects moves out
+  of places), loans/borrows (lexical, statement-scoped temporaries), expands user-defined
+  macros at call sites (AST parameter placeholders lowered in the caller context, body names
+  resolved in the macro's module, cycle/nesting guards), and records semantic info
+  (hovers, bindings with scopes, expression types, call signatures, project items, concrete
+  type members, enum variants, definition bindings). `check_detailed` returns partial semantic
+  info even on error.
+- **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, Assign, If, While, Loop,
+  ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}`. Built-in operations
+  have dedicated `TExpr` variants.
+- **C backend**: emits includes (`#[include]` headers), type definitions in dependency order
+  (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
+  hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
+  glue `iron_glue_drop_<type>`, formatting/debug helpers, vtable thunks/tables, slice casts),
+  function bodies, `main` wrapper (or test dispatcher). Owns the drop-scope stack, loop exit
+  drops, match subject cleanup, assignment drops and `break`/`continue`/`return` unwinding.
+  Release optimizations: macOS/Linux `-O3 -flto`, MSVC `/O2 /GL` + `/LTCG`; inlined Vec push
+  capacity check, pointer-based Vec index, no dead unit statements.
+- **Runtime (`ironrt`)**: `memory.c` (allocator + vector growth + optional leak tracking under
+  `IRON_TRACK_ALLOC`), `strings.c` (IronStr/IronString, formatting, search/trim/case, debug
+  escaping), `io.c`, `panic.c`, `any.c` (tagged values + drop), `platform.c` (fs, env, time,
+  process, threads: Win32 and POSIX paths).
+- **Analyzer server** (`analyzer.rs`, `json.rs`): persistent JSON-lines process implementing
+  `analyze`, `complete` and `definition` using the compiler front end with in-memory overrides
+  and patched completion text.
+- **Linter** (`linter.rs`): AST-only rules + CLI; also called by the analyzer server for the
+  active buffer.
+
+### Driver
+
+`driver.rs` parses options, canonicalizes paths (stripping Windows verbatim prefixes),
+gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), runs checks, optionally emits TIR,
+generates C, and invokes the C toolchain: MSVC located via `vswhere` with a generated
+`compile.bat` calling `vcvars64.bat`, or `cc`/`clang`/`gcc` (or `IRON_CC`). `#[link]`/`-l`/`-L`
+are forwarded. `--emit-obj` compiles generated C only to an object (no `main`, no runtime).
+`--analyze-server` starts the analyzer server loop.
+
+---
+
+# 8. Project status, limits and roadmap
+
+## Implemented
+
+- Front end: lexer, parser, module resolver with search paths and overrides, AST, diagnostics.
+- Type system: primitives, C aliases, strings, Vec, HashMap, arrays, slices, tuples, refs, raw
+  pointers, fn pointers, Option/Result, `?`, generics with monomorphization, traits (bounds,
+  default methods, `dyn Trait` vtables), `any` (tagged, owned, matchable), `class` sugar.
+- Ownership: moves with reset, rejected partial moves, lexical borrow checking, generated drop
+  glue, drops on scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
+  runtime tracking with double-free detection, leak-check e2e test and all examples clean.
+- C interop: `#[include]`, C type aliases, `c"..."`, extern declarations, `#[c_export]` /
+  `#[no_mangle]` / `extern "C" fn`, `--emit-obj` verified with a C caller, library linking.
+- Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
+  (hover/completion/signature/definition model + patched completion), VS Code extension with
+  live diagnostics, IntelliSense, Go to Definition (`F12`/`Ctrl+click`), snippets and
+  commands.
+- User-defined expression macros: `[pub] macro name(params) { body }`, invoked as
+  `name!(args)`/`module::name!(args)`, imported with `use`, checked and monomorphized per call
+  site, with recursion/nesting guards, module-scoped name resolution, hover/completion/
+  go-to-definition support and linter checks.
+- Docs: this book.
+
+## Known limitations
+
+1. Custom `Drop` impls are not run; ignored owning return values are not freed; panics abort
+   without unwinding; borrow checking is lexical with root-variable precision; lifetimes are
+   parsed but ignored; capturing closures and `async`/`await` are unsupported; guards and
+   borrowed matches restrict owning bindings.
+2. `i128`/`u128` not supported by the MSVC backend; no Iron-level optimizer passes beyond C
+   compiler LTO and codegen fast paths.
+3. No incremental compilation, package manager, formatter, semantic LSP (the VS Code extension
+   uses the analyzer server directly), or shared/static library output.
+4. C interop lacks varargs, C macro invocation, direct header struct import, C++ interop.
+5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
+   requires `Copy` items; struct update syntax requires `Copy` remaining fields.
+6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
+7. `std` is small: prelude, fs, io, env, time, process, thread; no networking/HTTP/JSON/async.
+8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
+   `macro_rules!`, derives or attribute macros; parameters evaluate once per use; free names in
+   a macro body can still see caller locals in scope; recursive expansion is rejected and
+   nesting is capped at 8 active expansions. Built-in/prelude `std` modules have no source
+   file, so Go to Definition is unavailable for them.
+
+## Roadmap
+
+1. Custom `Drop` impls, drop flags for conditional moves and ignored owning results.
+2. NLL-style and field-precise borrow checking, reference lifetimes.
+3. Capturing closures and async runtime.
+4. `--library shared|static`, generated C headers, varargs wrappers.
+5. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
+   analyzer features (rename, find references, semantic tokens) and a standard LSP adapter over
+   the analyzer server.
+6. Larger standard library: JSON, networking, HTTP, logging, CLI.
+
+---
+
+*The Iron Book — end of document.*

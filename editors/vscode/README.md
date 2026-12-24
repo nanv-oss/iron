@@ -1,0 +1,82 @@
+# Iron Language Support for VS Code
+
+Syntax highlighting, IntelliSense, near-inline diagnostics, snippets and build commands for
+the Iron programming language (`.fe`), backed by a persistent `ironc --analyze-server`
+process.
+
+## Features
+
+- **Syntax highlighting** — keywords, primitive/C/built-in types, user types, functions, macro
+  definitions (`macro name`) and macro calls, attributes (`#[include(<...>)]`, `#[c_export]`, ...),
+  line/doc/block comments, strings with format placeholders, `c"..."` C strings, characters and
+  lifetimes, numeric literals with bases and suffixes, operators.
+- **Hover** — inferred types for variables, parameters and pattern bindings; field types;
+  function, method, trait-method, built-in and macro signatures (including user-defined
+  macros) with short documentation.
+- **Completion** — locals and parameters in scope with types, project functions/structs/enums/
+  traits/constants/user-defined macros (`name!`), keywords, built-in types, macros; after `.`
+  fields and methods of the receiver's inferred type (structs, enums, generics, `dyn Trait`,
+  `String`, `Vec`, `HashMap`, arrays, slices); after `::` enum variants and module items.
+  Completion understands half-typed code such as `let x = value.`, `Shape::` and
+  `let z = squ`.
+- **Signature help** — parameter names/types and return type inside calls, with the active
+  parameter tracked while typing commas.
+- **Go to Definition** — `F12` or `Ctrl+click` on a symbol jumps to its declaration across files
+  and inline modules: locals, parameters, fields, functions, methods, types, enum variants,
+  constants, modules, import path segments, user-defined macro calls and declarations
+  themselves.
+- **Near-inline diagnostics** — compiler errors (types, ownership, names) and linter warnings
+  update ~80 ms after typing stops, immediately on open/save, and across all open `.fe` files
+  (unsaved buffers are analyzed in memory). Shown as squiggles, in Problems, and in a status
+  bar item with error/warning counts; the "Iron" output channel logs analysis latency.
+- **Commands** (Command Palette → "Iron"):
+  - `Iron: Analyze File`
+  - `Iron: Restart Analyzer Server`
+  - `Iron: Check Program` — `ironc --check`
+  - `Iron: Build (release)` — `ironc --release`
+  - `Iron: Build and Run` — `ironc --run`
+  Commands run in an "Iron" terminal using the nearest `root.fe` above the active file and
+  append configured module paths and build args.
+- **Snippets** — `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
+  `for`, `println`, `class`, `extern`.
+- **Editing behavior** — bracket matching/auto-closing, `//` and `/* */` comment toggling,
+  indentation rules, folding markers.
+
+## Requirements
+
+- Build the compiler and make sure `ironc` is on `PATH`, or set `iron.compilerPath`:
+
+  ```bash
+  cargo build --release -p ironc
+  ```
+
+  ```json
+  {
+    "iron.compilerPath": "C:/path/to/ironc.exe",
+    "iron.modulePaths": ["C:/path/to/shared-modules"]
+  }
+  ```
+
+The extension starts `ironc --analyze-server` once and reuses it for every edit. If it cannot
+start, a one-time warning is shown; fix the path and run `Iron: Restart Analyzer Server`.
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `iron.compilerPath` | `ironc` | `ironc` executable (compiler commands and analyzer server) |
+| `iron.modulePaths` | `[]` | Directories passed as `--module-path` to `ironc` commands |
+| `iron.lintOnOpen` | `true` | Analyze on open |
+| `iron.lintOnSave` | `true` | Analyze on save |
+| `iron.lintOnType` | `true` | Analyze while typing |
+| `iron.lintDelay` | `80` | Delay in milliseconds before re-analyzing after a change |
+| `iron.buildArgs` | `[]` | Extra arguments for `ironc` commands |
+
+## Development
+
+Open this folder in VS Code and press `F5` to launch an Extension Development Host, or package
+with `npx @vscode/vsce package` and install the generated `.vsix`.
+
+There are no npm runtime dependencies; `extension.js` only uses `vscode` and Node built-ins
+(`child_process`, `path`, `fs`). The analyzer protocol is documented in `IRONBOOK.md`
+(section 6.2).

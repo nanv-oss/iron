@@ -1,0 +1,793 @@
+// Iron language support for Visual Studio Code.
+//
+// Features:
+//   - Live diagnostics from the persistent `ironc --analyze-server` process
+//     (type/ownership errors from the compiler + ironlint warnings), updated
+//     on open, on save and debounced while typing.
+//   - IntelliSense: hover (variables, functions, methods, fields), completion
+//     (locals, project items, keywords, members after `.`, enum variants after
+//     `::`), signature help, and Go to Definition (F12 / Ctrl+click).
+//   - Commands: lint/analyze, check, build (release), run, restart server.
+//   - Status bar summary of errors/warnings for the active Iron file.
+//
+// No runtime dependencies: only `vscode` and Node built-ins.
+
+const vscode = require("vscode");
+const cp = require("child_process");
+const path = require("path");
+const fs = require("fs");
+
+/** @type {vscode.DiagnosticCollection} */
+let diagnostics;
+/** @type {vscode.StatusBarItem} */
+let statusBar;
+/** @type {vscode.OutputChannel} */
+let output;
+/** @type {Map<string, NodeJS.Timeout>} */
+const timers = new Map();
+/** @type {Map<string, {hovers: any[], calls: any[]}>} */
+const models = new Map();
+/** @type {Map<string, number>} */
+const docVersions = new Map();
+/** @type {Map<number, {resolve: Function, reject: Function}>} */
+const pending = new Map();
+/** @type {Set<string>} */
+const diagnosedFiles = new Set();
+
+let server = null;
+let serverSeq = 0;
+let nextId = 1;
+let stdoutBuffer = "";
+let stderrBuffer = "";
+let serverStartErrorShown = false;
+let outputChannelReady = false;
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+function activate(context) {
+    diagnostics = vscode.languages.createDiagnosticCollection("iron");
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+    statusBar.command = "iron.lint";
+    statusBar.tooltip = "Analyze the active Iron file";
+    statusBar.show();
+    output = vscode.window.createOutputChannel("Iron");
+    context.subscriptions.push(diagnostics, statusBar, output);
+
+    context.subscriptions.push(
+        vscode.workspace.onDidOpenTextDocument((doc) => {
+            if (doc.languageId === "iron" && cfgFor(doc).get("lintOnOpen", true)) {
+                scheduleAnalyze(doc, 0);
+            }
+        }),
+        vscode.workspace.onDidSaveTextDocument((doc) => {
+            if (doc.languageId === "iron" && cfgFor(doc).get("lintOnSave", true)) {
+                scheduleAnalyze(doc, 0);
+            }
+        }),
+        vscode.workspace.onDidChangeTextDocument((event) => {
+            const doc = event.document;
+            if (doc.languageId === "iron" && cfgFor(doc).get("lintOnType", true)) {
+                scheduleAnalyze(doc, cfgFor(doc).get("lintDelay", 80));
+            }
+        }),
+        vscode.workspace.onDidCloseTextDocument((doc) => {
+            const key = doc.uri.toString();
+            if (timers.has(key)) {
+                clearTimeout(timers.get(key));
+                timers.delete(key);
+            }
+            models.delete(key);
+            docVersions.delete(key);
+            diagnostics.delete(doc.uri);
+            updateStatusBar();
+        }),
+        vscode.window.onDidChangeActiveTextEditor((editor) => {
+            if (editor && editor.document.languageId === "iron") {
+                scheduleAnalyze(editor.document, 0);
+            }
+            updateStatusBar(editor ? editor.document : undefined);
+        }),
+        vscode.workspace.onDidChangeConfiguration((event) => {
+            if (!event.affectsConfiguration("iron")) {
+                return;
+            }
+            restartServer(context);
+        }),
+        vscode.commands.registerCommand("iron.lint", () => {
+            const editor = vscode.window.activeTextEditor;
+            if (editor) {
+                analyzeNow(editor.document);
+            }
+        }),
+        vscode.commands.registerCommand("iron.restartServer", () => restartServer(context)),
+        vscode.commands.registerCommand("iron.check", () => runCompiler("check")),
+        vscode.commands.registerCommand("iron.build", () => runCompiler("build")),
+        vscode.commands.registerCommand("iron.run", () => runCompiler("run")),
+        vscode.languages.registerHoverProvider("iron", { provideHover }),
+        vscode.languages.registerCompletionItemProvider(
+            "iron",
+            { provideCompletionItems },
+            ".",
+            ":"
+        ),
+        vscode.languages.registerSignatureHelpProvider(
+            "iron",
+            { provideSignatureHelp },
+            "(",
+            ","
+        ),
+        vscode.languages.registerDefinitionProvider("iron", { provideDefinition })
+    );
+
+    startServer(context);
+    for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === "iron" && cfgFor(doc).get("lintOnOpen", true)) {
+            scheduleAnalyze(doc, 0);
+        }
+    }
+    updateStatusBar();
+}
+
+function deactivate() {
+    for (const timer of timers.values()) {
+        clearTimeout(timer);
+    }
+    timers.clear();
+    stopServer();
+}
+
+function startServer(context) {
+    if (server) {
+        return;
+    }
+    const config = vscode.workspace.getConfiguration("iron");
+    const compiler = config.get("compilerPath", "ironc");
+    try {
+        server = cp.spawn(compiler, ["--analyze-server"], {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+        });
+    } catch (error) {
+        log(`failed to start analyzer server: ${error}`);
+        return;
+    }
+    serverSeq++;
+    stdoutBuffer = "";
+    stderrBuffer = "";
+    server.stdout.setEncoding("utf8");
+    server.stderr.setEncoding("utf8");
+    server.stdout.on("data", (chunk) => {
+        stdoutBuffer += chunk;
+        let newline;
+        while ((newline = stdoutBuffer.indexOf("\n")) >= 0) {
+            const line = stdoutBuffer.slice(0, newline).trim();
+            stdoutBuffer = stdoutBuffer.slice(newline + 1);
+            if (line.length > 0) {
+                handleServerLine(line);
+            }
+        }
+    });
+    server.stderr.on("data", (chunk) => {
+        stderrBuffer += chunk;
+        log(`[server stderr] ${chunk.toString().trim()}`);
+    });
+    server.on("error", (error) => {
+        log(`analyzer server error: ${error.message || error}`);
+        if (error && error.code === "ENOENT" && !serverStartErrorShown) {
+            serverStartErrorShown = true;
+            vscode.window.showWarningMessage(
+                `Iron analyzer could not start: "${compiler}" was not found. Set "iron.compilerPath" or add ironc to PATH.`
+            );
+        }
+        stopServer();
+    });
+    server.on("exit", (code) => {
+        log(`analyzer server exited (${code})`);
+        server = null;
+        for (const entry of pending.values()) {
+            entry.reject(new Error("analyzer server stopped"));
+        }
+        pending.clear();
+    });
+}
+
+function stopServer() {
+    if (server) {
+        try {
+            server.kill();
+        } catch (_) {
+            // ignore
+        }
+    }
+    server = null;
+    for (const entry of pending.values()) {
+        entry.reject(new Error("analyzer server stopped"));
+    }
+    pending.clear();
+}
+
+function restartServer(context) {
+    stopServer();
+    diagnostics.clear();
+    diagnosedFiles.clear();
+    models.clear();
+    docVersions.clear();
+    serverStartErrorShown = false;
+    startServer(context);
+    for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === "iron") {
+            scheduleAnalyze(doc, 0);
+        }
+    }
+}
+
+function log(message) {
+    if (!output) {
+        return;
+    }
+    output.appendLine(message);
+}
+
+// ---------------------------------------------------------------------------
+// Server protocol
+// ---------------------------------------------------------------------------
+
+function handleServerLine(line) {
+    let response;
+    try {
+        response = JSON.parse(line);
+    } catch (error) {
+        log(`bad JSON from analyzer: ${line.slice(0, 200)}`);
+        return;
+    }
+    const id = response.id;
+    const entry = pending.get(id);
+    if (!entry) {
+        return;
+    }
+    pending.delete(id);
+    entry.resolve(response);
+}
+
+function sendRequest(payload) {
+    return new Promise((resolve, reject) => {
+        if (!server || !server.stdin.writable) {
+            reject(new Error("analyzer server not running"));
+            return;
+        }
+        const id = nextId++;
+        payload.id = id;
+        pending.set(id, { resolve, reject });
+        server.stdin.write(JSON.stringify(payload) + "\n", (error) => {
+            if (error) {
+                pending.delete(id);
+                reject(error);
+            }
+        });
+    });
+}
+
+function collectOverrides(activeDoc) {
+    const overrides = {};
+    for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === "iron" && doc.uri.scheme === "file") {
+            overrides[doc.uri.fsPath] = doc.getText();
+        }
+    }
+    if (activeDoc && activeDoc.uri.scheme === "file") {
+        overrides[activeDoc.uri.fsPath] = activeDoc.getText();
+    }
+    return overrides;
+}
+
+function cfgFor(doc) {
+    return vscode.workspace.getConfiguration("iron", doc ? doc.uri : undefined);
+}
+
+function findRootFile(doc) {
+    let dir = path.dirname(doc.fileName);
+    for (let i = 0; i < 6; i++) {
+        const candidate = path.join(dir, "root.fe");
+        if (fs.existsSync(candidate)) {
+            return candidate;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) {
+            break;
+        }
+        dir = parent;
+    }
+    return doc.fileName;
+}
+
+// ---------------------------------------------------------------------------
+// Position conversion (server uses 1-based lines and char columns)
+// ---------------------------------------------------------------------------
+
+function lineTexts(doc) {
+    return doc.getText().split(/\r?\n/);
+}
+
+function charColToUtf16(line, charCol) {
+    const chars = Array.from(line || "");
+    return chars.slice(0, Math.max(0, Math.min(charCol, chars.length))).join("").length;
+}
+
+function utf16ColToCharCol(line, utf16Col) {
+    const slice = (line || "").slice(0, Math.max(0, utf16Col));
+    return Array.from(slice).length;
+}
+
+function toRange(doc, line1, col1, endLine1, endCol1) {
+    const lines = lineTexts(doc);
+    const clampLine = (l) => Math.max(0, Math.min(l, lines.length - 1));
+    const sl = clampLine((line1 || 1) - 1);
+    const el = clampLine((endLine1 || line1 || 1) - 1);
+    const sc = charColToUtf16(lines[sl], (col1 || 1) - 1);
+    let ec = charColToUtf16(lines[el], (endCol1 || col1 || 1) - 1);
+    if (el === sl && ec <= sc) {
+        ec = sc + 1;
+    }
+    return new vscode.Range(sl, sc, el, ec);
+}
+
+/** Convert a 1-based (line, char column) position to a document offset. */
+function serverPosToOffset(doc, line1, charCol1) {
+    const lines = lineTexts(doc);
+    const target = (line1 || 1) - 1;
+    let offset = 0;
+    for (let i = 0; i < target && i < lines.length; i++) {
+        const raw = doc.lineAt(Math.min(i, doc.lineCount - 1)).text;
+        offset += raw.length + (doc.eol === vscode.EndOfLine.CRLF ? 2 : 1);
+    }
+    const lineIdx = Math.max(0, Math.min(target, lines.length - 1));
+    const lineStr = doc.lineAt(lineIdx).text;
+    offset += charColToUtf16(lineStr, (charCol1 || 1) - 1);
+    return Math.max(0, Math.min(offset, doc.getText().length));
+}
+
+function cursorAsServerPos(doc, position) {
+    const lineIdx = Math.max(0, Math.min(position.line, doc.lineCount - 1));
+    const lineStr = doc.lineAt(lineIdx).text;
+    return {
+        line: lineIdx + 1,
+        column: utf16ColToCharCol(lineStr, position.character) + 1,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Analysis / diagnostics
+// ---------------------------------------------------------------------------
+
+function scheduleAnalyze(doc, delay) {
+    if (!doc || doc.languageId !== "iron" || doc.uri.scheme !== "file") {
+        return;
+    }
+    const key = doc.uri.toString();
+    if (timers.has(key)) {
+        clearTimeout(timers.get(key));
+    }
+    timers.set(
+        key,
+        setTimeout(() => {
+            timers.delete(key);
+            analyzeNow(doc);
+        }, delay)
+    );
+}
+
+async function analyzeNow(doc) {
+    if (!doc || doc.languageId !== "iron" || doc.uri.scheme !== "file") {
+        return;
+    }
+    const key = doc.uri.toString();
+    const seq = (docVersions.get(key) || 0) + 1;
+    docVersions.set(key, seq);
+    const started = Date.now();
+    let response;
+    try {
+        response = await sendRequest({
+            method: "analyze",
+            root: findRootFile(doc),
+            file: doc.fileName,
+            text: doc.getText(),
+            overrides: collectOverrides(doc),
+        });
+    } catch (error) {
+        return;
+    }
+    // Drop stale responses for this document.
+    if (docVersions.get(key) !== seq) {
+        return;
+    }
+    applyAnalysisResponse(doc, response, Date.now() - started);
+}
+
+function applyAnalysisResponse(doc, response, elapsedMs) {
+    const items = response.diagnostics || [];
+    const byFile = new Map();
+    for (const item of items) {
+        const file = item.file;
+        if (!byFile.has(file)) {
+            byFile.set(file, []);
+        }
+        byFile.get(file).push(item);
+    }
+    // Update diagnostics for files mentioned in this response.
+    const seenFiles = new Set();
+    for (const [file, list] of byFile.entries()) {
+        seenFiles.add(file);
+        const uri = vscode.Uri.file(file);
+        const openDoc = vscode.workspace.textDocuments.find(
+            (d) => d.uri.scheme === "file" && path.normalize(d.uri.fsPath).toLowerCase() === path.normalize(file).toLowerCase()
+        );
+        const converted = list.map((item) => {
+            let range;
+            if (openDoc) {
+                range = toRange(openDoc, item.line, item.column, item.endLine, item.endColumn);
+            } else {
+                range = new vscode.Range(
+                    Math.max(0, (item.line || 1) - 1),
+                    Math.max(0, (item.column || 1) - 1),
+                    Math.max(0, (item.endLine || item.line || 1) - 1),
+                    Math.max(0, (item.endColumn || item.column || 1) - 1)
+                );
+            }
+            const severity =
+                item.severity === "error"
+                    ? vscode.DiagnosticSeverity.Error
+                    : vscode.DiagnosticSeverity.Warning;
+            const diagnostic = new vscode.Diagnostic(range, item.message || "error", severity);
+            diagnostic.source = item.source || "iron";
+            diagnostic.code = item.code;
+            return diagnostic;
+        });
+        diagnostics.set(uri, converted);
+        diagnosedFiles.add(uri.toString());
+    }
+    // Clear diagnostics for previously diagnosed files that are now clean,
+    // except the active document which is set explicitly below.
+    const activePath = path.normalize(doc.uri.fsPath).toLowerCase();
+    if (!seenFiles.has(doc.uri.fsPath) && !Array.from(byFile.keys()).some((f) => path.normalize(f).toLowerCase() === activePath)) {
+        diagnostics.set(doc.uri, []);
+        diagnosedFiles.add(doc.uri.toString());
+    }
+
+    const model = response.model || { hovers: [], calls: [] };
+    models.set(doc.uri.toString(), model);
+    const errors = items.filter((d) => d.severity === "error").length;
+    const warnings = items.length - errors;
+    log(`analyzed ${path.basename(doc.fileName)} in ${elapsedMs} ms: ${errors} error(s), ${warnings} warning(s)`);
+    updateStatusBar(doc, errors, warnings);
+}
+
+function updateStatusBar(doc, errors, warnings) {
+    const target =
+        doc || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document);
+    if (!target || target.languageId !== "iron") {
+        statusBar.text = "$(flame) Iron";
+        statusBar.tooltip = "Analyze the active Iron file";
+        return;
+    }
+    const list = diagnostics.get(target.uri) || [];
+    const errCount = list.filter((d) => d.severity === vscode.DiagnosticSeverity.Error).length;
+    const warnCount = list.length - errCount;
+    if (list.length === 0) {
+        statusBar.text = "$(check) Iron";
+        statusBar.tooltip = "No issues";
+    } else if (errCount > 0) {
+        statusBar.text = `$(error) Iron: ${errCount} error${errCount === 1 ? "" : "s"}, ${warnCount} warning${warnCount === 1 ? "" : "s"}`;
+        statusBar.tooltip = "Click to re-analyze";
+    } else {
+        statusBar.text = `$(warning) Iron: ${warnCount} warning${warnCount === 1 ? "" : "s"}`;
+        statusBar.tooltip = "Click to re-analyze";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hover
+// ---------------------------------------------------------------------------
+
+function findHover(model, doc, position) {
+    if (!model || !model.hovers) {
+        return null;
+    }
+    const lineIdx = position.line + 1;
+    const lineStr = doc.lineAt(position.line).text;
+    const charCol = utf16ColToCharCol(lineStr, position.character) + 1;
+    // Find the innermost hover containing the position.
+    let best = null;
+    for (const hover of model.hovers) {
+        if (lineIdx >= hover.line && lineIdx <= hover.endLine) {
+            const afterStart = lineIdx > hover.line || charCol >= hover.column;
+            const beforeEnd = lineIdx < hover.endLine || charCol <= hover.endColumn;
+            if (afterStart && beforeEnd) {
+                if (!best) {
+                    best = hover;
+                } else {
+                    const bestLen = (best.endLine - best.line) * 100000 + (best.endColumn - best.column);
+                    const len = (hover.endLine - hover.line) * 100000 + (hover.endColumn - hover.column);
+                    if (len < bestLen) {
+                        best = hover;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+function provideHover(document, position) {
+    const model = models.get(document.uri.toString());
+    const hover = findHover(model, document, position);
+    if (!hover) {
+        return null;
+    }
+    const markdown = new vscode.MarkdownString();
+    markdown.appendCodeblock(hover.title, "iron");
+    if (hover.detail) {
+        markdown.appendMarkdown("\n" + hover.detail);
+    }
+    markdown.appendMarkdown(`\n\n*${hover.kind}*`);
+    const range = toRange(
+        document,
+        hover.line,
+        hover.column,
+        hover.endLine,
+        hover.endColumn
+    );
+    return new vscode.Hover(markdown, range);
+}
+
+// ---------------------------------------------------------------------------
+// Go to definition
+// ---------------------------------------------------------------------------
+
+async function provideDefinition(document, position) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return null;
+    }
+    const pos = cursorAsServerPos(document, position);
+    let response;
+    try {
+        response = await Promise.race([
+            sendRequest({
+                method: "definition",
+                root: findRootFile(document),
+                file: document.fileName,
+                text: document.getText(),
+                line: pos.line,
+                column: pos.column,
+                overrides: collectOverrides(document),
+            }),
+            new Promise((resolve) => setTimeout(() => resolve({ location: null }), 800)),
+        ]);
+    } catch (error) {
+        return null;
+    }
+    const loc = response && response.location;
+    if (!loc || !loc.file) {
+        return null;
+    }
+    const uri = vscode.Uri.file(loc.file);
+    const openDoc = vscode.workspace.textDocuments.find(
+        (d) =>
+            d.uri.scheme === "file" &&
+            path.normalize(d.uri.fsPath).toLowerCase() ===
+                path.normalize(loc.file).toLowerCase()
+    );
+    let range;
+    if (openDoc) {
+        range = toRange(openDoc, loc.line, loc.column, loc.endLine, loc.endColumn);
+    } else {
+        let lines = [];
+        try {
+            lines = fs.readFileSync(loc.file, "utf8").split(/\r?\n/);
+        } catch (_) {
+            lines = [];
+        }
+        const colAt = (line1, col1) => {
+            const idx = Math.max(0, (line1 || 1) - 1);
+            const raw = lines[Math.min(idx, Math.max(0, lines.length - 1))] || "";
+            return charColToUtf16(raw, (col1 || 1) - 1);
+        };
+        const sl = Math.max(0, (loc.line || 1) - 1);
+        const el = Math.max(0, (loc.endLine || loc.line || 1) - 1);
+        const sc = colAt(loc.line, loc.column);
+        let ec = colAt(loc.endLine, loc.endColumn);
+        if (el === sl && ec <= sc) {
+            ec = sc + 1;
+        }
+        range = new vscode.Range(sl, sc, el, ec);
+    }
+    return new vscode.Location(uri, range);
+}
+
+// ---------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------
+
+const KIND_MAP = {
+    function: vscode.CompletionItemKind.Function,
+    method: vscode.CompletionItemKind.Method,
+    field: vscode.CompletionItemKind.Field,
+    variable: vscode.CompletionItemKind.Variable,
+    struct: vscode.CompletionItemKind.Struct,
+    enum: vscode.CompletionItemKind.Enum,
+    enumMember: vscode.CompletionItemKind.EnumMember,
+    interface: vscode.CompletionItemKind.Interface,
+    trait: vscode.CompletionItemKind.Interface,
+    type: vscode.CompletionItemKind.TypeParameter,
+    constant: vscode.CompletionItemKind.Constant,
+    keyword: vscode.CompletionItemKind.Keyword,
+    snippet: vscode.CompletionItemKind.Snippet,
+    module: vscode.CompletionItemKind.Module,
+};
+
+async function provideCompletionItems(document, position) {
+    if (document.languageId !== "iron") {
+        return [];
+    }
+    const pos = cursorAsServerPos(document, position);
+    let response;
+    try {
+        response = await Promise.race([
+            sendRequest({
+                method: "complete",
+                root: findRootFile(document),
+                file: document.fileName,
+                text: document.getText(),
+                line: pos.line,
+                column: pos.column,
+                overrides: collectOverrides(document),
+            }),
+            new Promise((resolve) => setTimeout(() => resolve({ items: [] }), 800)),
+        ]);
+    } catch (error) {
+        return [];
+    }
+    const items = response.items || [];
+    return items.map((item) => {
+        const completion = new vscode.CompletionItem(
+            item.label,
+            KIND_MAP[item.kind] || vscode.CompletionItemKind.Text
+        );
+        completion.detail = item.detail || undefined;
+        if (item.documentation) {
+            completion.documentation = new vscode.MarkdownString(item.documentation);
+        }
+        if (item.kind === "method" || item.kind === "function") {
+            completion.insertText = item.label;
+        }
+        return completion;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Signature help
+// ---------------------------------------------------------------------------
+
+/** Count top-level commas between `from` and `to` to pick the active parameter. */
+function activeParameterAt(text, from, to) {
+    let depth = 0;
+    let commas = 0;
+    let quote = null;
+    for (let i = from; i < to && i < text.length; i++) {
+        const c = text[i];
+        if (quote) {
+            if (c === "\\") {
+                i++;
+            } else if (c === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (c === '"') {
+            quote = '"';
+        } else if (c === "(" || c === "[" || c === "{") {
+            depth++;
+        } else if (c === ")" || c === "]" || c === "}") {
+            depth--;
+            if (depth < 0) {
+                return commas;
+            }
+        } else if (c === "," && depth === 0) {
+            commas++;
+        }
+    }
+    return commas;
+}
+
+function provideSignatureHelp(document, position) {
+    const model = models.get(document.uri.toString());
+    if (!model || !model.calls) {
+        return null;
+    }
+    const cursorOffset = document.offsetAt(position);
+    let best = null;
+    let bestSize = Infinity;
+    for (const call of model.calls) {
+        const start = serverPosToOffset(document, call.line, call.column);
+        const end = serverPosToOffset(document, call.endLine, call.endColumn);
+        const open = serverPosToOffset(document, call.openLine, call.openColumn);
+        const size = end - start;
+        if (cursorOffset >= open && cursorOffset <= end + 1 && size < bestSize) {
+            best = { call, open, start, end };
+            bestSize = size;
+        }
+    }
+    if (!best) {
+        return null;
+    }
+    const { call, open } = best;
+    const retSuffix = call.ret && call.ret !== "()" ? ` -> ${call.ret}` : "";
+    const label = `${call.name}(${(call.params || []).join(", ")})${retSuffix}`;
+    const parameters = (call.params || []).map((p) => {
+        const idx = label.indexOf(p);
+        return new vscode.ParameterInformation(
+            p,
+            idx >= 0 ? [idx, idx + p.length] : undefined
+        );
+    });
+    const signature = new vscode.SignatureInformation(label);
+    signature.parameters = parameters;
+    if (call.receiver) {
+        signature.documentation = new vscode.MarkdownString(
+            `receiver: \`${call.receiver}\`${call.ret ? ` · returns \`${call.ret}\`` : ""}`
+        );
+    }
+    // Commas between '(' and the cursor select the active parameter. Start
+    // scanning one character after the open paren.
+    const text = document.getText();
+    const active = activeParameterAt(text, open, cursorOffset);
+    const help = new vscode.SignatureHelp();
+    help.signatures = [signature];
+    help.activeSignature = 0;
+    help.activeParameter = Math.max(0, Math.min(active, Math.max(0, parameters.length - 1)));
+    return help;
+}
+
+// ---------------------------------------------------------------------------
+// Compiler commands
+// ---------------------------------------------------------------------------
+
+function shellQuote(value) {
+    return `"${value.replace(/"/g, '\\"')}"`;
+}
+
+function runCompiler(mode) {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.languageId !== "iron") {
+        vscode.window.showWarningMessage("Open an Iron (.fe) file first.");
+        return;
+    }
+    const doc = editor.document;
+    const config = cfgFor(doc);
+    const compiler = config.get("compilerPath", "ironc");
+    const root = findRootFile(doc);
+    const args = [];
+    if (mode === "check") {
+        args.push("--check");
+    } else if (mode === "run") {
+        args.push("--run");
+    } else {
+        args.push("--release");
+    }
+    for (const modulePath of config.get("modulePaths", [])) {
+        args.push("--module-path", shellQuote(modulePath));
+    }
+    for (const extra of config.get("buildArgs", [])) {
+        args.push(extra);
+    }
+    args.push(shellQuote(root));
+
+    const terminal =
+        vscode.window.terminals.find((t) => t.name === "Iron") ||
+        vscode.window.createTerminal("Iron");
+    terminal.show(true);
+    terminal.sendText(`${shellQuote(compiler)} ${args.join(" ")}`);
+}
+
+module.exports = { activate, deactivate };

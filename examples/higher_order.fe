@@ -1,0 +1,14 @@
+fn main() {
+    let doubled = Some(5).map(|v: i32| v * 2).unwrap();
+    println!("{}", doubled);
+
+    let none: Option<i32> = None;
+    println!("{}", none.or(Some(9)).unwrap());
+
+    let err: Result<i32, i32> = Err(3);
+    let mapped = err.map_err(|e: i32| e + 1);
+    println!("{}", mapped.unwrap_err());
+
+    let ok: Result<i32, String> = Ok(7);
+    println!("{}", ok.map(|v: i32| v + 1).unwrap());
+}

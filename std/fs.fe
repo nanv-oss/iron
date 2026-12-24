@@ -1,0 +1,46 @@
+extern "C" {
+    fn iron_fs_read_to_string(path: &str, out: &mut String) -> bool;
+    fn iron_fs_write_string(path: &str, contents: &str) -> bool;
+    fn iron_fs_exists(path: &str) -> bool;
+    fn iron_fs_create_dir(path: &str) -> bool;
+    fn iron_fs_remove_file(path: &str) -> bool;
+}
+
+/// Read a whole file as UTF-8 text.
+pub fn read_to_string(path: &str) -> Result<String, String> {
+    let mut content = String::new();
+    if iron_fs_read_to_string(path, &mut content) {
+        Result::Ok(content)
+    } else {
+        Result::Err(format!("could not read file: {}", path))
+    }
+}
+
+/// Write text to a file, replacing its contents.
+pub fn write(path: &str, contents: &str) -> Result<(), String> {
+    if iron_fs_write_string(path, contents) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not write file: {}", path))
+    }
+}
+
+pub fn exists(path: &str) -> bool {
+    iron_fs_exists(path)
+}
+
+pub fn create_dir(path: &str) -> Result<(), String> {
+    if iron_fs_create_dir(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not create directory: {}", path))
+    }
+}
+
+pub fn remove_file(path: &str) -> Result<(), String> {
+    if iron_fs_remove_file(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not remove file: {}", path))
+    }
+}

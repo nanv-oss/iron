@@ -1,0 +1,1070 @@
+//! Persistent analyzer server for editor integrations.
+//!
+//! `ironc --analyze-server` speaks newline-delimited JSON on stdin/stdout:
+//!
+//! Request:  {"id":1,"method":"analyze","root":"...","file":"...","text":"...","overrides":{...}}
+//!           {"id":2,"method":"complete","root":"...","file":"...","text":"...","line":3,"column":5,"overrides":{...}}
+//! Response: {"id":1,"diagnostics":[...],"model":{...}}
+//!           {"id":2,"items":[{"label":"...","kind":"...","detail":"...","documentation":"..."}]}
+//!
+//! `analyze` runs the full Iron front end (with in-memory overrides for unsaved
+//! editor buffers), collects diagnostics from the type/ownership checker and
+//! the linter, and returns a semantic model (hovers, call signatures, project
+//! items, members) for the requested file. `complete` produces completion items
+//! at a position, including type-directed member completion after `.`.
+
+use crate::checker;
+use crate::diag::Diagnostic;
+use crate::intel::*;
+use crate::json::{self, Builder, Json};
+use crate::linter;
+use crate::module::{self, Module, ModuleTree};
+use crate::parser;
+use crate::token::Span;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+pub fn run_server() -> i32 {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match Json::parse(trimmed) {
+            Ok(req) => handle_request(&req),
+            Err(e) => format!("{{\"id\":0,\"error\":{}}}", json::quote(&format!("bad request: {}", e))),
+        };
+        if writeln!(out, "{}", response).is_err() {
+            break;
+        }
+        let _ = out.flush();
+    }
+    0
+}
+
+fn analyze_with_placeholder(
+    req: &Json,
+    file: &Path,
+    text: &str,
+    cursor: usize,
+    suffix: &str,
+) -> Analysis {
+    let c: Vec<char> = text.chars().collect();
+    let at = cursor.min(c.len());
+    let mut patched: String = c[..at].iter().collect();
+    patched.push_str("__iron_complete");
+    patched.push_str(suffix);
+    patched.extend(c[at..].iter());
+    analyze_request(req, Some((file.to_path_buf(), patched)))
+}
+
+/// Patch an incomplete expression at the cursor with a placeholder identifier.
+/// If that does not parse (for example `let x = value.` missing a semicolon),
+/// retry with a `;` after the placeholder.
+fn analyze_patched_completion(req: &Json, file: &Path, text: &str, cursor: usize) -> Analysis {
+    let first = analyze_with_placeholder(req, file, text, cursor, "");
+    if first.active_module.is_some() {
+        return first;
+    }
+    analyze_with_placeholder(req, file, text, cursor, ";")
+}
+
+fn handle_request(req: &Json) -> String {
+    let id = req.get("id").and_then(|v| v.as_u32()).unwrap_or(0);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    match method {
+        "analyze" => {
+            let result = analyze_request(req, None);
+            build_analyze_response(id, &result)
+        }
+        "complete" => {
+            let line = req.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+            let column = req.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+            let items = completion_items(req, line, column);
+            build_items_response(id, &items)
+        }
+        "definition" => {
+            let line = req.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+            let column = req.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+            let location = definition_location(req, line, column);
+            build_definition_response(id, location)
+        }
+        other => format!(
+            "{{\"id\":{},\"error\":{}}}",
+            id,
+            json::quote(&format!("unknown method `{}`", other))
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and positions
+// ---------------------------------------------------------------------------
+
+fn normalize(path: &Path) -> PathBuf {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = canon.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        canon
+    }
+}
+
+fn overrides_from(req: &Json) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    if let Some(Json::Obj(pairs)) = req.get("overrides") {
+        for (k, v) in pairs {
+            if let Some(text) = v.as_str() {
+                map.insert(normalize(Path::new(k)), text.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// 0-based char offset for a 1-based (line, char column).
+fn char_offset(source: &str, line: u32, col: u32) -> usize {
+    let mut cur_line = 1u32;
+    let mut cur_col = 1u32;
+    for (offset, c) in source.chars().enumerate() {
+        if cur_line == line && cur_col == col {
+            return offset;
+        }
+        if c == '\n' {
+            cur_line += 1;
+            cur_col = 1;
+        } else {
+            cur_col += 1;
+        }
+    }
+    source.chars().count()
+}
+
+fn line_col_at(source: &str, offset: usize) -> (u32, u32) {
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for (i, c) in source.chars().enumerate() {
+        if i >= offset {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn span_bounds(source: &str, span: Span) -> Option<(usize, usize)> {
+    if span.line == 0 {
+        return None;
+    }
+    let start = char_offset(source, span.line, span.col);
+    let len = span.end.saturating_sub(span.start);
+    Some((start, start + len))
+}
+
+// ---------------------------------------------------------------------------
+// Analysis
+// ---------------------------------------------------------------------------
+
+struct Analysis {
+    diagnostics: Vec<DiagOut>,
+    info: SemanticInfo,
+    active_module: Option<String>,
+    /// All module keys whose spans live in the active file (including inline
+    /// modules nested inside the active file module).
+    active_modules: HashSet<String>,
+    active_source: String,
+    ok: bool,
+}
+
+struct DefOut {
+    file: String,
+    start: (u32, u32),
+    end: (u32, u32),
+}
+
+fn build_definition_response(id: u32, location: Option<DefOut>) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+    match location {
+        Some(loc) => {
+            b.raw(",\"location\":");
+            b.begin_obj();
+            let mut f = true;
+            b.kv_str(&mut f, "file", &loc.file);
+            b.kv_u32(&mut f, "line", loc.start.0);
+            b.kv_u32(&mut f, "column", loc.start.1);
+            b.kv_u32(&mut f, "endLine", loc.end.0);
+            b.kv_u32(&mut f, "endColumn", loc.end.1);
+            b.end_obj();
+        }
+        None => {
+            b.raw(",\"location\":null");
+        }
+    }
+    b.end_obj();
+    b.finish()
+}
+
+fn definition_location(req: &Json, line: u32, column: u32) -> Option<DefOut> {
+    let analysis = analyze_request(req, None);
+    let source = &analysis.active_source;
+    let cursor = char_offset(source, line, column);
+    let mut best: Option<(&DefInfo, usize)> = None;
+    for d in &analysis.info.defs {
+        if !analysis.active_modules.contains(&d.module) {
+            continue;
+        }
+        let Some((start, end)) = span_bounds(source, d.span) else {
+            continue;
+        };
+        if cursor < start || cursor > end {
+            continue;
+        }
+        let size = end.saturating_sub(start);
+        if best.map_or(true, |(_, best_size)| size < best_size) {
+            best = Some((d, size));
+        }
+    }
+    let (d, _) = best?;
+    let file = d.file.clone();
+    let target_path = normalize(Path::new(&file));
+    let overrides = overrides_from(req);
+    let target_source = overrides
+        .get(&target_path)
+        .cloned()
+        .or_else(|| std::fs::read_to_string(&target_path).ok());
+    let (start, end) = target_source
+        .as_deref()
+        .and_then(|src| {
+            let (s, e) = span_bounds(src, d.target_span)?;
+            Some((line_col_at(src, s), line_col_at(src, e)))
+        })
+        .unwrap_or_else(|| {
+            let sl = d.target_span.line.max(1);
+            let sc = d.target_span.col.max(1);
+            let start = (sl, sc);
+            let end = (sl, sc + d.name.chars().count() as u32);
+            (start, end)
+        });
+    Some(DefOut { file, start, end })
+}
+
+struct DiagOut {
+    file: String,
+    start: (u32, u32),
+    end: (u32, u32),
+    severity: &'static str,
+    code: String,
+    source: &'static str,
+    message: String,
+}
+
+fn diag_from_diagnostic(d: &Diagnostic, default_file: &str, source: &str) -> DiagOut {
+    let span = d.span.unwrap_or(Span::new(0, 1, 1, 1));
+    let (s, e) = span_bounds(source, span).unwrap_or((0, 1));
+    let start = line_col_at(source, s);
+    let end = line_col_at(source, e.max(s + 1));
+    DiagOut {
+        file: d.file.clone().unwrap_or_else(|| default_file.to_string()),
+        start,
+        end,
+        severity: "error",
+        code: "E0001".to_string(),
+        source: "ironc",
+        message: d.message.clone(),
+    }
+}
+
+fn first_line(message: &str) -> String {
+    message
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(message)
+        .to_string()
+}
+
+fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
+    let file_raw = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let root_raw = req.get("root").and_then(|v| v.as_str()).unwrap_or(file_raw);
+    let file = normalize(Path::new(file_raw));
+    let given_root = normalize(Path::new(root_raw));
+    let mut overrides = overrides_from(req);
+    let text = if let Some((f, t)) = &patched {
+        overrides.insert(f.clone(), t.clone());
+        t.clone()
+    } else if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
+        if !text.is_empty() || !file.exists() {
+            overrides.insert(file.clone(), text.to_string());
+        }
+        overrides
+            .get(&file)
+            .cloned()
+            .unwrap_or_else(|| std::fs::read_to_string(&file).unwrap_or_default())
+    } else {
+        overrides
+            .get(&file)
+            .cloned()
+            .unwrap_or_else(|| std::fs::read_to_string(&file).unwrap_or_default())
+    };
+    let file_string = file.display().to_string();
+
+    let mut result = Analysis {
+        diagnostics: Vec::new(),
+        info: SemanticInfo::default(),
+        active_module: None,
+        active_modules: HashSet::new(),
+        active_source: text.clone(),
+        ok: false,
+    };
+
+    // Parse the active buffer first for precise inline syntax errors.
+    if let Err(diag) = parser::parse_source(&text) {
+        result
+            .diagnostics
+            .push(diag_from_diagnostic(&diag, &file_string, &text));
+        return result;
+    }
+
+    // Load the project. If the requested root does not contain the active
+    // file (or fails to load), fall back to analysing the active file as root.
+    let mut tree = module::load_project_with_overrides(&given_root, &[], &overrides);
+    if let Ok(t) = &tree {
+        if find_active_module(t, &file).is_none() && given_root != file {
+            tree = module::load_project_with_overrides(&file, &[], &overrides);
+        }
+    } else if given_root != file {
+        tree = module::load_project_with_overrides(&file, &[], &overrides);
+    }
+    let tree = match tree {
+        Ok(t) => t,
+        Err(message) => {
+            // Lint the active file even if module loading failed.
+            add_lints(&mut result, &text, &file_string);
+            let span = Span::new(0, 1, 1, 1);
+            result.diagnostics.push(DiagOut {
+                file: file_string,
+                start: (1, 1),
+                end: (1, 2),
+                severity: "error",
+                code: "E0001".to_string(),
+                source: "ironc",
+                message: first_line(&message),
+            });
+            let _ = span;
+            return result;
+        }
+    };
+
+    let active_module = find_active_module(&tree, &file).map(|m| m.path.join("::"));
+    result.active_module = active_module;
+    result.active_modules = active_module_keys(&tree, &file);
+
+    let (program, diag, info) = checker::check_detailed(&tree);
+    result.info = info;
+    if let Some(diag) = diag {
+        let diag_file = diag
+            .file
+            .clone()
+            .unwrap_or_else(|| file_string.clone());
+        let via_module = module_source_for(&tree, Path::new(&diag_file))
+            .unwrap_or_else(|| text.clone());
+        result
+            .diagnostics
+            .push(diag_from_diagnostic(&diag, &diag_file, &via_module));
+    }
+    if let Some(program) = &program {
+        let _ = program;
+        result.ok = true;
+    }
+
+    add_lints(&mut result, &text, &file_string);
+    result
+}
+
+fn add_lints(result: &mut Analysis, text: &str, file: &str) {
+    if let Ok(lints) = linter::lint_source(text) {
+        for lint in lints {
+            let (s, e) = span_bounds(text, lint.span).unwrap_or((0, 1));
+            result.diagnostics.push(DiagOut {
+                file: file.to_string(),
+                start: line_col_at(text, s),
+                end: line_col_at(text, e.max(s + 1)),
+                severity: match lint.severity {
+                    linter::Severity::Warning => "warning",
+                    linter::Severity::Error => "error",
+                },
+                code: lint.code.to_string(),
+                source: "ironlint",
+                message: lint.message,
+            });
+        }
+    }
+}
+
+fn find_active_module<'a>(tree: &'a ModuleTree, file: &Path) -> Option<&'a Module> {
+    fn visit<'a>(module: &'a Module, file: &Path) -> Option<&'a Module> {
+        if let Some(mf) = &module.file {
+            if normalize(mf) == file {
+                return Some(module);
+            }
+        }
+        for child in &module.children {
+            if let Some(found) = visit(child, file) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    visit(&tree.root, file)
+}
+
+/// Collect the keys of all modules whose spans live in `file`: the file
+/// module itself plus any inline modules nested inside it.
+fn active_module_keys(tree: &ModuleTree, file: &Path) -> HashSet<String> {
+    fn collect_inline(module: &Module, out: &mut HashSet<String>) {
+        if module.path.first().map(|s| s.as_str()) == Some("std") {
+            return;
+        }
+        out.insert(module.path.join("::"));
+        for child in &module.children {
+            if child.file.is_none() {
+                collect_inline(child, out);
+            }
+        }
+    }
+    fn visit(module: &Module, file: &Path, out: &mut HashSet<String>) {
+        if let Some(mf) = &module.file {
+            if normalize(mf) == file {
+                collect_inline(module, out);
+                return;
+            }
+        }
+        for child in &module.children {
+            if child.file.is_some() {
+                visit(child, file, out);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    visit(&tree.root, &normalize(file), &mut out);
+    out
+}
+
+fn module_source_for(tree: &ModuleTree, file: &Path) -> Option<String> {
+    find_active_module(tree, &normalize(file)).map(|m| m.source.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Model serialization
+// ---------------------------------------------------------------------------
+
+fn build_analyze_response(id: u32, analysis: &Analysis) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+
+    // Diagnostics
+    b.raw(",\"diagnostics\":");
+    b.begin_arr();
+    for (i, d) in analysis.diagnostics.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f = true;
+        b.kv_str(&mut f, "file", &d.file);
+        b.kv_u32(&mut f, "line", d.start.0);
+        b.kv_u32(&mut f, "column", d.start.1);
+        b.kv_u32(&mut f, "endLine", d.end.0);
+        b.kv_u32(&mut f, "endColumn", d.end.1);
+        b.kv_str(&mut f, "severity", d.severity);
+        b.kv_str(&mut f, "code", &d.code);
+        b.kv_str(&mut f, "source", d.source);
+        b.kv_str(&mut f, "message", &d.message);
+        b.end_obj();
+    }
+    b.end_arr();
+
+    let model = build_model(analysis);
+    b.raw(",\"model\":");
+    b.raw(&model);
+    b.raw(",\"ok\":");
+    b.raw(if analysis.ok { "true" } else { "false" });
+    b.end_obj();
+    b.finish()
+}
+
+fn special_span_range(source: &str, span: Span) -> (u32, u32, u32, u32) {
+    let (start, end) = span_bounds(source, span).unwrap_or((0, 1));
+    let (sl, sc) = line_col_at(source, start);
+    let (el, ec) = line_col_at(source, end.max(start + 1));
+    (sl, sc, el, ec)
+}
+
+fn build_model(analysis: &Analysis) -> String {
+    let source = &analysis.active_source;
+
+    // Hovers
+    let mut hovers = String::from("[");
+    let mut hi = 0;
+    for h in analysis.info.hovers.iter().filter(|h| analysis.active_modules.contains(&h.module)) {
+        let (sl, sc, el, ec) = special_span_range(source, h.span);
+        if hi > 0 {
+            hovers.push(',');
+        }
+        hi += 1;
+        let mut hb = Builder::new();
+        hb.begin_obj();
+        let mut hf = true;
+        hb.kv_u32(&mut hf, "line", sl);
+        hb.kv_u32(&mut hf, "column", sc);
+        hb.kv_u32(&mut hf, "endLine", el);
+        hb.kv_u32(&mut hf, "endColumn", ec);
+        hb.kv_str(&mut hf, "kind", &h.kind);
+        hb.kv_str(&mut hf, "title", &h.title);
+        hb.kv_str(&mut hf, "detail", &h.detail);
+        hb.end_obj();
+        hovers.push_str(&hb.finish());
+    }
+    hovers.push(']');
+
+    // Calls
+    let mut calls = String::from("[");
+    let mut ci = 0;
+    for c in analysis.info.calls.iter().filter(|c| analysis.active_modules.contains(&c.module)) {
+        if ci > 0 {
+            calls.push(',');
+        }
+        ci += 1;
+        let (sl, sc, el, ec) = special_span_range(source, c.span);
+        let (open_line, open_col) = open_paren_position(source, c);
+        let mut cb = Builder::new();
+        cb.begin_obj();
+        let mut cf = true;
+        cb.kv_u32(&mut cf, "line", sl);
+        cb.kv_u32(&mut cf, "column", sc);
+        cb.kv_u32(&mut cf, "endLine", el);
+        cb.kv_u32(&mut cf, "endColumn", ec);
+        cb.kv_u32(&mut cf, "openLine", open_line);
+        cb.kv_u32(&mut cf, "openColumn", open_col);
+        cb.kv_str(&mut cf, "name", &c.name);
+        cb.kv_raw(&mut cf, "params", &json::arr_of(&c.params));
+        cb.kv_str(&mut cf, "ret", &c.ret);
+        match &c.receiver {
+            Some(r) => cb.kv_str(&mut cf, "receiver", r),
+            None => cb.kv_raw(&mut cf, "receiver", "null"),
+        };
+        cb.end_obj();
+        calls.push_str(&cb.finish());
+    }
+    calls.push(']');
+
+    let mut items = String::from("[");
+    for (i, item) in analysis.info.project_items.iter().enumerate() {
+        if i > 0 {
+            items.push(',');
+        }
+        let mut ib = Builder::new();
+        ib.begin_obj();
+        let mut f = true;
+        ib.kv_str(&mut f, "label", &item.label);
+        ib.kv_str(&mut f, "path", &item.path);
+        ib.kv_str(&mut f, "kind", &item.kind);
+        ib.kv_str(&mut f, "detail", &item.detail);
+        ib.kv_str(&mut f, "documentation", &item.documentation);
+        ib.end_obj();
+        items.push_str(&ib.finish());
+    }
+    items.push(']');
+
+    // Members: ADT/dyn members recorded by the checker plus built-ins for
+    // common concrete receiver type strings seen in the file.
+    let mut members_obj = Builder::new();
+    members_obj.begin_obj();
+    let mut mf = true;
+    let mut emitted: Vec<String> = Vec::new();
+    for m in &analysis.info.members {
+        if emitted.contains(&m.ty) {
+            continue;
+        }
+        emitted.push(m.ty.clone());
+        members_obj.kv_raw(&mut mf, &m.ty, &type_members_json(m));
+    }
+    for expr in &analysis.info.expr_types {
+        if !analysis.active_modules.contains(&expr.module) {
+            continue;
+        }
+        let ty = strip_refs(&expr.ty).to_string();
+        if ty != expr.ty && !emitted.contains(&expr.ty) {
+            if let Some(m) = builtin_members(&expr.ty) {
+                emitted.push(expr.ty.clone());
+                members_obj.kv_raw(&mut mf, &expr.ty, &type_members_json(&m));
+            }
+        }
+        if !emitted.contains(&ty) {
+            if let Some(m) = builtin_members(&ty) {
+                emitted.push(ty.clone());
+                members_obj.kv_raw(&mut mf, &ty, &type_members_json(&m));
+            }
+        }
+    }
+    members_obj.end_obj();
+
+    // Definitions (usage identifier -> target declaration).
+    let mut defs = String::from("[");
+    let mut di = 0;
+    for d in &analysis.info.defs {
+        if !analysis.active_modules.contains(&d.module) {
+            continue;
+        }
+        let (sl, sc, el, ec) = special_span_range(source, d.span);
+        let tl = d.target_span.line.max(1);
+        let tc = d.target_span.col.max(1);
+        let tec = tc + d.name.chars().count() as u32;
+        if di > 0 {
+            defs.push(',');
+        }
+        di += 1;
+        let mut db = Builder::new();
+        db.begin_obj();
+        let mut df = true;
+        db.kv_u32(&mut df, "line", sl);
+        db.kv_u32(&mut df, "column", sc);
+        db.kv_u32(&mut df, "endLine", el);
+        db.kv_u32(&mut df, "endColumn", ec);
+        db.kv_str(&mut df, "targetFile", &d.file);
+        db.kv_u32(&mut df, "targetLine", tl);
+        db.kv_u32(&mut df, "targetColumn", tc);
+        db.kv_u32(&mut df, "targetEndLine", tl);
+        db.kv_u32(&mut df, "targetEndColumn", tec);
+        db.kv_str(&mut df, "name", &d.name);
+        db.kv_str(&mut df, "kind", &d.kind);
+        db.end_obj();
+        defs.push_str(&db.finish());
+    }
+    defs.push(']');
+
+    // Assemble the model object.
+    format!(
+        "{{\"hovers\":{},\"calls\":{},\"projectItems\":{},\"members\":{},\"defs\":{}}}",
+        hovers,
+        calls,
+        items,
+        members_obj.finish(),
+        defs
+    )
+}
+
+fn type_members_json(m: &TypeMembers) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut f = true;
+    b.raw("\"fields\":");
+    b.begin_arr();
+    for (i, field) in m.fields.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut ff = true;
+        b.kv_str(&mut ff, "label", &field.name);
+        b.kv_str(&mut ff, "detail", &format!("{}: {}", field.name, field.ty));
+        b.kv_str(&mut ff, "documentation", &format!("field of `{}`", m.ty));
+        b.end_obj();
+    }
+    b.end_arr();
+    b.raw(",\"methods\":");
+    b.begin_arr();
+    for (i, method) in m.methods.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f2 = true;
+        b.kv_str(&mut f2, "label", &method.name);
+        b.kv_str(&mut f2, "detail", &method.detail);
+        b.kv_str(&mut f2, "documentation", &method.documentation);
+        b.end_obj();
+    }
+    b.end_arr();
+    let _ = &mut f;
+    b.end_obj();
+    b.finish()
+}
+
+fn open_paren_position(source: &str, call: &CallInfo) -> (u32, u32) {
+    let (name_start, name_end) = span_bounds(source, call.name_span)
+        .or_else(|| span_bounds(source, call.span))
+        .unwrap_or((0, 0));
+    let (call_start, call_end) = span_bounds(source, call.span).unwrap_or((0, 0));
+    let chars: Vec<char> = source.chars().collect();
+    let from = name_end.min(chars.len());
+    let to = (call_end.max(call_start)).min(chars.len());
+    for i in from..to {
+        if chars.get(i) == Some(&'(') {
+            return line_col_at(source, i);
+        }
+    }
+    let _ = name_start;
+    line_col_at(source, call_start.min(chars.len()))
+}
+
+// ---------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------
+
+struct CompletionItem {
+    label: String,
+    kind: &'static str,
+    detail: String,
+    documentation: String,
+}
+
+const KEYWORDS: &[&str] = &[
+    "let", "mut", "fn", "struct", "enum", "impl", "trait", "mod", "use", "pub", "crate", "super",
+    "const", "type", "match", "if", "else", "while", "loop", "for", "in", "return", "break",
+    "continue", "as", "where", "unsafe", "extern", "async", "await", "comptime", "move", "static",
+    "class", "dyn", "ref", "self", "Self", "true", "false", "macro",
+];
+
+const BUILTIN_TYPES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64", "usize",
+    "isize", "bool", "char", "str", "String", "Vec", "HashMap", "Option", "Result", "any", "void",
+    "c_char", "c_schar", "c_uchar", "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong",
+    "c_longlong", "c_ulonglong", "c_float", "c_double", "c_size_t", "c_ssize_t", "c_void",
+];
+
+const MACROS: &[&str] = &[
+    "println!", "print!", "eprintln!", "eprint!", "format!", "vec!", "panic!", "assert!",
+    "assert_eq!", "assert_ne!",
+];
+
+fn static_items() -> Vec<CompletionItem> {
+    let mut out = Vec::new();
+    for k in KEYWORDS {
+        out.push(CompletionItem {
+            label: k.to_string(),
+            kind: "keyword",
+            detail: String::new(),
+            documentation: String::new(),
+        });
+    }
+    for t in BUILTIN_TYPES {
+        out.push(CompletionItem {
+            label: t.to_string(),
+            kind: "type",
+            detail: format!("built-in type `{}`", t),
+            documentation: String::new(),
+        });
+    }
+    for m in MACROS {
+        out.push(CompletionItem {
+            label: m.to_string(),
+            kind: "function",
+            detail: "built-in macro".to_string(),
+            documentation: String::new(),
+        });
+    }
+    out
+}
+
+fn project_item_to_completion(item: &ItemInfo) -> CompletionItem {
+    CompletionItem {
+        label: item.label.clone(),
+        kind: match item.kind.as_str() {
+            "function" => "function",
+            "struct" | "enum" | "type" => "type",
+            "interface" => "interface",
+            "constant" => "constant",
+            "macro" => "function",
+            _ => "text",
+        },
+        detail: item.detail.clone(),
+        documentation: item.documentation.clone(),
+    }
+}
+
+fn lookup_members(info: &SemanticInfo, ty: &str) -> Option<TypeMembers> {
+    let normalized = strip_refs(ty).to_string();
+    if let Some(m) = info.members.iter().find(|m| m.ty == normalized || m.ty == ty) {
+        return Some(m.clone());
+    }
+    builtin_members(ty)
+}
+
+fn members_to_completion(m: &TypeMembers) -> Vec<CompletionItem> {
+    let mut out = Vec::new();
+    for field in &m.fields {
+        out.push(CompletionItem {
+            label: field.name.clone(),
+            kind: "field",
+            detail: format!("field: {}", field.ty),
+            documentation: format!("field of `{}`", m.ty),
+        });
+    }
+    for method in &m.methods {
+        out.push(CompletionItem {
+            label: method.name.clone(),
+            kind: "method",
+            detail: method.detail.clone(),
+            documentation: method.documentation.clone(),
+        });
+    }
+    out
+}
+
+fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
+    let file_raw = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let file = normalize(Path::new(file_raw));
+    let text = req
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let cursor = char_offset(&text, line, column);
+    let chars: Vec<char> = text.chars().collect();
+    let line_start = (0..cursor)
+        .rev()
+        .find(|&i| chars.get(i) == Some(&'\n'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let before_line: String = chars[line_start..cursor.min(chars.len())].iter().collect();
+    let trimmed_before = before_line.trim_end();
+    let prefix: String = trimmed_before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let prefix_start = cursor - prefix.chars().count();
+    let before_prefix: String = chars[line_start..prefix_start.min(chars.len())]
+        .iter()
+        .collect();
+    let before_prefix_trimmed = before_prefix.trim_end();
+
+    // 1. Member completion after `.`
+    if let Some(dot_stripped) = trimmed_before.strip_suffix('.') {
+        // Find the receiver identifier directly before the dot.
+        let receiver: String = dot_stripped
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !receiver.is_empty() {
+            let c: Vec<char> = text.chars().collect();
+            let insert_at = c
+                .iter()
+                .enumerate()
+                .take(cursor)
+                .rev()
+                .find(|(_, ch)| !ch.is_whitespace())
+                .map(|(i, _)| i + 1)
+                .unwrap_or(cursor);
+            let mut patched: String = c[..insert_at].iter().collect();
+            patched.push_str("__iron_complete");
+            patched.extend(c[insert_at..].iter());
+            let mut analysis = analyze_request(req, Some((file.clone(), patched)));
+            if analysis.active_module.is_none() {
+                let mut patched_retry: String = c[..insert_at].iter().collect();
+                patched_retry.push_str("__iron_complete;");
+                patched_retry.extend(c[insert_at..].iter());
+                analysis = analyze_request(req, Some((file.clone(), patched_retry)));
+            }
+            if let Some(module) = &analysis.active_module {
+                // Locate the receiver expression's recorded type by matching the
+                // end of the identifier before the dot.
+                let recv_len = receiver.chars().count() as u32;
+                // 1-based column of the '.' immediately after the receiver.
+                let dot_col = trimmed_before.chars().count() as u32;
+                let recv_end_col = dot_col;
+                let recv_start_col = recv_end_col - recv_len;
+                let mut best: Option<&str> = None;
+                for et in analysis.info.expr_types.iter().filter(|e| &e.module == module) {
+                    if et.span.line != line {
+                        continue;
+                    }
+                    let end_col = et.span.col + (et.span.end.saturating_sub(et.span.start) as u32);
+                    if end_col == recv_end_col && et.span.col == recv_start_col {
+                        best = Some(&et.ty);
+                    }
+                }
+                if let Some(ty) = best {
+                    if let Some(members) = lookup_members(&analysis.info, ty) {
+                        let items = members_to_completion(&members);
+                        if !items.is_empty() {
+                            return items;
+                        }
+                    }
+                }
+            }
+            return Vec::new();
+        }
+    }
+
+    // 2. Path-qualified completion after `::`
+    if let Some(before) = before_prefix_trimmed.strip_suffix("::") {
+        let qualifier: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !qualifier.is_empty() && !prefix.contains("::") {
+            // Patch the incomplete path with a placeholder identifier so the
+            // file parses and declarations can be collected.
+            let analysis = analyze_patched_completion(req, &file, &text, cursor);
+            let mut out = Vec::new();
+            let lower_prefix = prefix.to_lowercase();
+            // Enum variants?
+            for ev in &analysis.info.enum_variants {
+                let matches = ev.name == qualifier
+                    || ev.path == qualifier
+                    || ev.path.ends_with(&format!("::{}", qualifier));
+                if matches {
+                    for v in &ev.variants {
+                        if v.to_lowercase().starts_with(&lower_prefix) {
+                            out.push(CompletionItem {
+                                label: v.clone(),
+                                kind: "enumMember",
+                                detail: format!("{}::{}", ev.name, v),
+                                documentation: format!("variant of enum `{}`", ev.path),
+                            });
+                        }
+                    }
+                }
+            }
+            // Project items directly inside that module/type.
+            for item in &analysis.info.project_items {
+                let full = format!("{}::{}", qualifier, item.label);
+                if item.path.ends_with(&full)
+                    && item.label.to_lowercase().starts_with(&lower_prefix)
+                {
+                    out.push(project_item_to_completion(item));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // 3. General completion: locals + project items + keywords/types/macros.
+    let analysis = analyze_patched_completion(req, &file, &text, cursor);
+    let mut out: Vec<CompletionItem> = Vec::new();
+    let lower_prefix = prefix.to_lowercase();
+    let mut seen_names: HashMap<String, usize> = HashMap::new();
+
+    if let Some(module) = &analysis.active_module {
+        let source = &analysis.active_source;
+        let mut locals: Vec<&BindingInfo> = analysis
+            .info
+            .bindings
+            .iter()
+            .filter(|b| &b.module == module)
+            .filter(|b| {
+                if let Some((scope_start, scope_end)) = span_bounds(source, b.scope) {
+                    cursor >= scope_start && cursor <= scope_end + 1
+                } else {
+                    false
+                }
+            })
+            .filter(|b| {
+                span_bounds(source, b.span)
+                    .map(|(s, _)| cursor >= s)
+                    .unwrap_or(false)
+            })
+            .filter(|b| {
+                prefix.is_empty() || b.name.to_lowercase().starts_with(&lower_prefix)
+            })
+            .collect();
+        locals.sort_by_key(|b| span_bounds(source, b.span).map(|(s, _)| s).unwrap_or(0));
+        for local in locals {
+            let detail = if local.is_param {
+                format!("{}: {} (parameter)", local.name, local.ty)
+            } else if local.mutable {
+                format!("mut {}: {}", local.name, local.ty)
+            } else {
+                format!("{}: {}", local.name, local.ty)
+            };
+            if let Some(existing) = seen_names.get(&local.name) {
+                out[*existing] = CompletionItem {
+                    label: local.name.clone(),
+                    kind: "variable",
+                    detail,
+                    documentation: "local variable".to_string(),
+                };
+            } else {
+                seen_names.insert(local.name.clone(), out.len());
+                out.push(CompletionItem {
+                    label: local.name.clone(),
+                    kind: "variable",
+                    detail,
+                    documentation: "local variable".to_string(),
+                });
+            }
+        }
+    }
+
+    for item in &analysis.info.project_items {
+        if prefix.is_empty() || item.label.to_lowercase().starts_with(&lower_prefix) {
+            if !seen_names.contains_key(&item.label) {
+                out.push(project_item_to_completion(item));
+            }
+        }
+    }
+
+    for static_item in static_items() {
+        if prefix.is_empty() || static_item.label.to_lowercase().starts_with(&lower_prefix) {
+            out.push(static_item);
+        }
+    }
+    out
+}
+
+fn build_items_response(id: u32, items: &[CompletionItem]) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+    b.raw(",\"items\":");
+    b.begin_arr();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f = true;
+        b.kv_str(&mut f, "label", &item.label);
+        b.kv_str(&mut f, "kind", item.kind);
+        b.kv_str(&mut f, "detail", &item.detail);
+        b.kv_str(&mut f, "documentation", &item.documentation);
+        b.end_obj();
+    }
+    b.end_arr();
+    b.end_obj();
+    b.finish()
+}
+

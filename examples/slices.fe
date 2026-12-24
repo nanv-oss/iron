@@ -1,0 +1,30 @@
+fn sum(numbers: &[i32]) -> i32 {
+    let mut total = 0;
+    for n in numbers {
+        total += *n;
+    }
+    total
+}
+
+fn first(numbers: &[i32]) -> Option<i32> {
+    if numbers.len() == 0 {
+        return None;
+    }
+    Some(numbers[0])
+}
+
+fn main() {
+    let numbers = vec![1, 2, 3, 4];
+    println!("sum = {}", sum(&numbers));
+
+    let arr = [10, 20, 30];
+    println!("sum = {}", sum(&arr));
+
+    let slice = &numbers;
+    println!("len = {}", slice.len());
+
+    match first(slice) {
+        Some(v) => println!("first = {}", v),
+        None => println!("empty"),
+    }
+}

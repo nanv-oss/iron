@@ -1,0 +1,31 @@
+fn process(value: any) {
+    match value {
+        any::Int(number) => println!("Integer: {}", number),
+        any::String(text) => println!("String: {}", text),
+        any::Bool(boolean) => println!("Boolean: {}", boolean),
+        any::Str(text) => println!("Str: {}", text),
+        any::Float(number) => println!("Float: {}", number),
+        _ => println!("Unknown value"),
+    }
+}
+
+fn main() {
+    let mut value: any = 100;
+    process(value);
+
+    value = "Hello";
+    process(value);
+
+    value = true;
+    process(value);
+
+    value = 3.5;
+    process(value);
+
+    value = String::from("owned");
+    println!("{:?}", value);
+    process(value);
+
+    let world = format!("{}!", "world");
+    println!("{}", world);
+}

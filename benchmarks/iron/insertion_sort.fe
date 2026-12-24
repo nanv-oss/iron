@@ -1,0 +1,21 @@
+fn main() {
+    let mut values: Vec<i32> = Vec::new();
+    let mut seed: i64 = 12345;
+    for _ in 0..10000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        values.push(seed as i32);
+    }
+    let n = values.len();
+    let mut i: usize = 1;
+    while i < n {
+        let key = values[i];
+        let mut j = i;
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        values[j] = key;
+        i += 1;
+    }
+    println!("{} {}", values[0], values[n - 1]);
+}

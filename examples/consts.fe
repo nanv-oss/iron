@@ -1,0 +1,30 @@
+const MAX: usize = 10;
+const PI: f64 = 3.14159;
+const GREETING: &str = "hello";
+const FLAG: bool = true;
+const BASE: i32 = 2;
+const POWER: i32 = BASE * BASE * BASE;
+
+struct Buffer {
+    data: [u8; MAX],
+    used: usize,
+}
+
+fn main() {
+    println!("{} {} {} {}", MAX, PI, GREETING, FLAG);
+    println!("power = {}", POWER);
+
+    let mut buffer = Buffer {
+        data: [0; MAX],
+        used: 0,
+    };
+    for i in 0..MAX {
+        buffer.data[i] = i as u8;
+        buffer.used += 1;
+    }
+    println!("used = {}", buffer.used);
+    println!("first = {}", buffer.data[0] as i32);
+
+    let arr: [i32; BASE as usize] = [1, 2];
+    println!("arr[1] = {}", arr[1]);
+}

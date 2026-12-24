@@ -1,0 +1,7 @@
+mod secret;
+
+use secret::hidden;
+
+fn main() {
+    hidden();
+}

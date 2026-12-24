@@ -1,0 +1,23 @@
+extern "C" {
+    fn iron_thread_spawn(f: fn()) -> usize;
+    fn iron_thread_join(handle: usize);
+}
+
+/// A handle to a spawned thread.
+pub struct JoinHandle {
+    handle: usize,
+}
+
+impl JoinHandle {
+    /// Wait for the thread to finish.
+    pub fn join(&self) {
+        iron_thread_join(self.handle);
+    }
+}
+
+/// Spawn a thread that runs `f`.
+pub fn spawn(f: fn()) -> JoinHandle {
+    JoinHandle {
+        handle: iron_thread_spawn(f),
+    }
+}

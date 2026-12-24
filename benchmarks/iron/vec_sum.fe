@@ -1,0 +1,11 @@
+fn main() {
+    let mut values: Vec<i64> = Vec::new();
+    for i in 0..5000000 {
+        values.push(i);
+    }
+    let mut total: i64 = 0;
+    for v in values {
+        total += v;
+    }
+    println!("{}", total);
+}

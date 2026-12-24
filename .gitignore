@@ -1,0 +1,12 @@
+/target
+build/
+benchmarks/out/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tir
+editors/**/node_modules/
+editors/**/*.vsix
+.vscode-test/

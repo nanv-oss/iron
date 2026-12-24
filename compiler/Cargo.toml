@@ -1,0 +1,17 @@
+[package]
+name = "ironc"
+version = "0.1.0"
+edition = "2021"
+description = "The Iron language compiler: Rust frontend, C backend."
+
+[lib]
+name = "ironc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ironc"
+path = "src/main.rs"
+
+[[bin]]
+name = "ironlint"
+path = "src/bin/ironlint.rs"

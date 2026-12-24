@@ -1,0 +1,11 @@
+mod models;
+mod utils;
+
+use models::user::User;
+use utils::math;
+
+fn main() {
+    let user = User::new("Alice", 30);
+    println!("{} is {}", user.name(), user.age);
+    println!("add = {}", math::add(2, 3));
+}

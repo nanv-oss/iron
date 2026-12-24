@@ -1,0 +1,19 @@
+enum AppError {
+    Missing,
+    Bad(String),
+}
+
+fn load(fail: bool) -> Result<i32, AppError> {
+    if fail {
+        return Err(AppError::Missing);
+    }
+    Ok(7)
+}
+
+fn main() -> Result<(), AppError> {
+    let value = load(false)?;
+    println!("value = {}", value);
+    let other = load(true)?;
+    println!("other = {}", other);
+    Ok(())
+}

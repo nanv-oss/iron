@@ -1,0 +1,19 @@
+fn main() {
+    let mut s = String::from("  Hello Iron  ");
+    println!("len = {}", s.len());
+
+    let trimmed = s.trim();
+    println!("[{}]", trimmed);
+    println!("starts = {}", trimmed.starts_with("Hello"));
+    println!("ends = {}", trimmed.ends_with("Iron"));
+    println!("contains = {}", trimmed.contains("lo Ir"));
+    println!("upper = {}", trimmed.to_uppercase());
+    println!("lower = {}", trimmed.to_lowercase());
+
+    s.clear();
+    println!("empty = {}", s.is_empty());
+
+    let mut t = String::from("abc");
+    t.push('!');
+    println!("{}", t);
+}

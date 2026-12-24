@@ -1,0 +1,6 @@
+fn main() {
+    let mut value = 10;
+    let first = &value;
+    let second = &mut value;
+    println!("{} {}", first, second);
+}

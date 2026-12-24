@@ -1,0 +1,1422 @@
+//! End-to-end tests: Iron source -> C -> native executable -> output.
+//!
+//! Tests that need a C compiler are skipped when no toolchain is available.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ironc")
+}
+
+fn c_compiler_available() -> bool {
+    if cfg!(windows) {
+        Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe").is_file()
+            || std::env::var("IRON_CC").is_ok()
+    } else {
+        ["cc", "clang", "gcc"].iter().any(|cc| {
+            Command::new(cc)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+    }
+}
+
+fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("iron_e2e_{}_{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (path, contents) in files {
+        let full = dir.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, contents).unwrap();
+    }
+    dir
+}
+
+fn ironc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("failed to run ironc")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+/// Compile and run, asserting success and that stdout contains `expected`.
+fn expect_run(name: &str, files: &[(&str, &str)], expected: &str) {
+    if !c_compiler_available() {
+        eprintln!("skipping `{}`: no C compiler available", name);
+        return;
+    }
+    let dir = project(name, files);
+    let output = ironc(&dir, &["root.fe", "--run"]);
+    assert!(
+        output.status.success(),
+        "{} failed\nstdout:\n{}\nstderr:\n{}",
+        name,
+        stdout(&output),
+        stderr(&output)
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains(expected),
+        "{}: expected output to contain {:?}, got:\n{}",
+        name,
+        expected,
+        out
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Check-only, expecting a compile error containing `expected`.
+fn expect_error(name: &str, files: &[(&str, &str)], expected: &str) {
+    let dir = project(name, files);
+    let output = ironc(&dir, &["root.fe", "--check"]);
+    assert!(!output.status.success(), "{} unexpectedly succeeded", name);
+    let err = stderr(&output);
+    assert!(
+        err.contains(expected),
+        "{}: expected error containing {:?}, got:\n{}",
+        name,
+        expected,
+        err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hello_world_runs() {
+    expect_run(
+        "hello",
+        &[("root.fe", "fn main() {\n    println!(\"Hello, Iron!\");\n}\n")],
+        "Hello, Iron!",
+    );
+}
+
+#[test]
+fn structs_methods_and_control_flow() {
+    expect_run(
+        "structs",
+        &[(
+            "root.fe",
+            r#"
+struct Counter {
+    value: i32,
+}
+
+impl Counter {
+    fn new() -> Self {
+        Self { value: 0 }
+    }
+    fn add(&mut self, n: i32) {
+        self.value += n;
+    }
+    fn get(&self) -> i32 {
+        self.value
+    }
+}
+
+fn main() {
+    let mut c = Counter::new();
+    for i in 1..=4 {
+        c.add(i);
+    }
+    if c.get() == 10 {
+        println!("ten");
+    } else {
+        println!("not ten: {}", c.get());
+    }
+}
+"#,
+        )],
+        "ten",
+    );
+}
+
+#[test]
+fn enums_match_and_question_mark() {
+    expect_run(
+        "enums",
+        &[(
+            "root.fe",
+            r#"
+enum Shape {
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.0 * r * r,
+        Shape::Rect { w, h } => w * h,
+    }
+}
+
+fn half(n: i32) -> Result<i32, String> {
+    if n % 2 != 0 {
+        return Err(String::from("odd"));
+    }
+    Ok(n / 2)
+}
+
+fn quarter(n: i32) -> Result<i32, String> {
+    let h = half(n)?;
+    let q = half(h)?;
+    Ok(q)
+}
+
+fn main() {
+    println!("{}", area(Shape::Circle(2.0)));
+    println!("{}", area(Shape::Rect { w: 3.0, h: 4.0 }));
+    match quarter(8) {
+        Ok(v) => println!("quarter = {}", v),
+        Err(e) => println!("error: {}", e),
+    }
+    match quarter(6) {
+        Ok(v) => println!("quarter = {}", v),
+        Err(e) => println!("error: {}", e),
+    }
+}
+"#,
+        )],
+        "error: odd",
+    );
+}
+
+#[test]
+fn generics_option_result_and_traits() {
+    expect_run(
+        "generics",
+        &[(
+            "root.fe",
+            r#"
+trait Named {
+    fn name(&self) -> String;
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+    fn swap(self) -> Pair<B, A> {
+        Pair { first: self.second, second: self.first }
+    }
+}
+
+struct User {
+    username: String,
+}
+
+impl Named for User {
+    fn name(&self) -> String {
+        self.username.clone()
+    }
+}
+
+fn identity<T>(value: T) -> T {
+    value
+}
+
+fn show_name<T: Named>(value: &T) -> String {
+    value.name()
+}
+
+fn main() {
+    let p = Pair::new(1, "two");
+    let q = p.swap();
+    println!("{} {}", q.first, q.second);
+    println!("{}", identity(42));
+    let user = User { username: String::from("ada") };
+    println!("{}", show_name(&user));
+    let maybe: Option<i32> = Some(3);
+    println!("{}", maybe.unwrap());
+}
+"#,
+        )],
+        "ada",
+    );
+}
+
+#[test]
+fn vectors_slices_and_strings() {
+    expect_run(
+        "collections",
+        &[(
+            "root.fe",
+            r#"
+fn sum(values: &[i32]) -> i32 {
+    let mut total = 0;
+    for v in values {
+        total += *v;
+    }
+    total
+}
+
+fn main() {
+    let mut numbers = vec![1, 2, 3];
+    numbers.push(4);
+    println!("sum = {}", sum(&numbers));
+    println!("len = {}", numbers.len());
+    let mut s = String::from("iron");
+    s.push_str("!");
+    println!("{}", s);
+    println!("{}", format!("{} + {} = {}", 1, 2, 3));
+}
+"#,
+        )],
+        "sum = 10",
+    );
+}
+
+#[test]
+fn modules_run() {
+    expect_run(
+        "modules",
+        &[
+            ("root.fe", "mod math;\n\nuse math::add;\n\nfn main() {\n    println!(\"{}\", add(2, 3));\n}\n"),
+            ("math.fe", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ],
+        "5",
+    );
+}
+
+#[test]
+fn debug_formatting() {
+    expect_run(
+        "debug",
+        &[(
+            "root.fe",
+            r#"
+enum Status {
+    Idle,
+    Busy(i32),
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    println!("{:?}", p);
+    println!("{:?}", Status::Busy(4));
+    println!("{:?}", vec![1, 2, 3]);
+}
+"#,
+        )],
+        "Point { x: 1, y: 2 }",
+    );
+}
+
+#[test]
+fn test_runner_reports_pass() {
+    if !c_compiler_available() {
+        eprintln!("skipping test runner check: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "test_runner",
+        &[(
+            "root.fe",
+            r#"
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[test]
+fn addition_works() {
+    assert_eq!(add(2, 2), 4);
+}
+
+#[test]
+fn strings_work() {
+    let name = String::from("Iron");
+    assert_eq!(name, "Iron");
+}
+
+fn main() {}
+"#,
+        )],
+    );
+    let output = ironc(&dir, &["test", "root.fe"]);
+    assert!(
+        output.status.success(),
+        "test run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let out = stdout(&output);
+    assert!(out.contains("PASS addition_works"), "{}", out);
+    assert!(out.contains("PASS strings_work"), "{}", out);
+    assert!(out.contains("2 passed, 0 failed"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_use_after_move() {
+    expect_error(
+        "move",
+        &[(
+            "root.fe",
+            r#"
+fn consume(s: String) {
+    println!("{}", s);
+}
+
+fn main() {
+    let s = String::from("x");
+    consume(s);
+    println!("{}", s);
+}
+"#,
+        )],
+        "use of moved value",
+    );
+}
+
+#[test]
+fn rejects_unsatisfied_trait_bound() {
+    expect_error(
+        "trait_bound",
+        &[(
+            "root.fe",
+            r#"
+trait Drawable {
+    fn draw(&self);
+}
+
+fn render<T: Drawable>(shape: &T) {
+    shape.draw();
+}
+
+fn main() {
+    render(&42);
+}
+"#,
+        )],
+        "trait bound",
+    );
+}
+
+#[test]
+fn rejects_non_exhaustive_match() {
+    expect_error(
+        "exhaustive",
+        &[(
+            "root.fe",
+            r#"
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn name(c: Color) -> &str {
+    match c {
+        Color::Red => "red",
+        Color::Green => "green",
+    }
+}
+
+fn main() {}
+"#,
+        )],
+        "non-exhaustive match",
+    );
+}
+
+#[test]
+fn hashmap_runs() {
+    expect_run(
+        "hashmap",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let mut counts: HashMap<i32, i32> = HashMap::new();
+    let numbers = vec![1, 2, 1, 3, 1];
+    for n in numbers {
+        let current = counts.get(n).unwrap_or(0);
+        counts.insert(n, current + 1);
+    }
+    println!("len = {}", counts.len());
+    println!("ones = {}", counts.get(1).unwrap());
+    println!("contains 2 = {}", counts.contains_key(2));
+    let old = counts.insert(2, 9);
+    println!("old = {}", old.unwrap());
+    println!("removed = {}", counts.remove(3).unwrap());
+}
+"#,
+        )],
+        "removed = 1",
+    );
+}
+
+#[test]
+fn dyn_traits_run() {
+    expect_run(
+        "dyn_traits",
+        &[(
+            "root.fe",
+            r#"
+trait Shape {
+    fn area(&self) -> f64;
+    fn name(&self) -> String;
+}
+
+struct Square { side: f64 }
+
+impl Shape for Square {
+    fn area(&self) -> f64 { self.side * self.side }
+    fn name(&self) -> String { String::from("square") }
+}
+
+fn describe(shape: &dyn Shape) -> String {
+    format!("{} area {}", shape.name(), shape.area())
+}
+
+fn main() {
+    let s = Square { side: 3.0 };
+    println!("{}", describe(&s));
+    let dynamic: &dyn Shape = &s;
+    println!("{}", dynamic.name());
+}
+"#,
+        )],
+        "square area 9",
+    );
+}
+
+#[test]
+fn dynamic_any_runs() {
+    expect_run(
+        "any",
+        &[(
+            "root.fe",
+            r#"
+fn describe(value: any) -> String {
+    match value {
+        any::Int(n) => format!("int {}", n),
+        any::String(s) => format!("string {}", s),
+        any::Bool(b) => format!("bool {}", b),
+        _ => String::from("other"),
+    }
+}
+
+fn main() {
+    let mut value: any = 100;
+    println!("{}", describe(value));
+    value = "hello";
+    println!("{}", describe(value));
+    value = true;
+    println!("{}", describe(value));
+    value = 1.5;
+    println!("{:?}", value);
+    println!("{}", describe(value));
+}
+"#,
+        )],
+        "Float(1.5)",
+    );
+}
+
+#[test]
+fn classes_run() {
+    expect_run(
+        "classes",
+        &[(
+            "root.fe",
+            r#"
+class Counter {
+    value: i32,
+
+    fn new() -> Self {
+        Self { value: 0 }
+    }
+
+    fn add(&mut self, n: i32) {
+        self.value += n;
+    }
+
+    fn get(&self) -> i32 {
+        self.value
+    }
+}
+
+fn main() {
+    let mut c = Counter::new();
+    c.add(2);
+    c.add(3);
+    println!("{}", c.get());
+}
+"#,
+        )],
+        "5",
+    );
+}
+
+#[test]
+fn let_patterns_run() {
+    expect_run(
+        "let_patterns",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let maybe: Option<i32> = Some(7);
+    if let Some(value) = maybe {
+        println!("value = {}", value);
+    }
+    let numbers = vec![1, 2];
+    let mut i = 0;
+    while let Some(n) = numbers.get(i) {
+        println!("n = {}", n);
+        i += 1;
+    }
+}
+"#,
+        )],
+        "n = 2",
+    );
+}
+
+#[test]
+fn closures_run() {
+    expect_run(
+        "closures",
+        &[(
+            "root.fe",
+            r#"
+fn apply(f: fn(i32) -> i32, value: i32) -> i32 {
+    f(value)
+}
+
+fn main() {
+    let double = |x: i32| x * 2;
+    println!("{}", apply(double, 21));
+    println!("{}", apply(|x: i32| x + 1, 41));
+}
+"#,
+        )],
+        "42",
+    );
+}
+
+#[test]
+fn threads_run() {
+    expect_run(
+        "threads",
+        &[(
+            "root.fe",
+            r#"
+use std::thread;
+
+fn worker() {
+    println!("worker");
+}
+
+fn main() {
+    let handle = thread::spawn(worker);
+    handle.join();
+    println!("joined");
+}
+"#,
+        )],
+        "joined",
+    );
+}
+
+#[test]
+fn std_fs_runs() {
+    expect_run(
+        "std_fs",
+        &[(
+            "root.fe",
+            r#"
+use std::fs;
+
+fn main() -> Result<(), String> {
+    fs::write("data.txt", "iron")?;
+    let text = fs::read_to_string("data.txt")?;
+    println!("read = {}", text);
+    println!("exists = {}", fs::exists("data.txt"));
+    fs::remove_file("data.txt")?;
+    Ok(())
+}
+"#,
+        )],
+        "read = iron",
+    );
+}
+
+#[test]
+fn rejects_borrow_conflict() {
+    expect_error(
+        "borrow",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let mut value = 10;
+    let first = &value;
+    let second = &mut value;
+    println!("{} {}", first, second);
+}
+"#,
+        )],
+        "cannot borrow",
+    );
+}
+
+#[test]
+fn rejects_private_item_import() {
+    expect_error(
+        "privacy",
+        &[
+            ("root.fe", "mod secret;\nuse secret::hidden;\nfn main() { hidden(); }\n"),
+            ("secret.fe", "fn hidden() {}\n"),
+        ],
+        "is private",
+    );
+}
+
+#[test]
+fn ownership_drops_owned_values_without_leaks() {
+    if !c_compiler_available() {
+        eprintln!("skipping leak check: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "leaks",
+        &[(
+            "root.fe",
+            r#"
+enum Item {
+    Empty,
+    Text(String),
+    Named { label: String, tags: Vec<String> },
+}
+
+fn describe(item: Item) -> String {
+    match item {
+        Item::Empty => String::from("empty"),
+        Item::Text(text) => text,
+        Item::Named { label, tags } => format!("{} ({} tags)", label, tags.len()),
+    }
+}
+
+fn main() {
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("alpha"));
+    words.push(String::from("beta"));
+    let mut map: HashMap<String, i32> = HashMap::new();
+    map.insert(String::from("k1"), words.len() as i32);
+    map.insert(String::from("k2"), 2);
+    println!("len = {}", map.get(String::from("k1")).unwrap());
+    let mut buckets: HashMap<i32, Vec<String>> = HashMap::new();
+    buckets.insert(1, words);
+    buckets.insert(2, vec![String::from("gamma")]);
+    println!("buckets = {}", buckets.len());
+
+    let text = describe(Item::Text(String::from("hello")));
+    println!("{}", text);
+    println!("{}", describe(Item::Named {
+        label: String::from("x"),
+        tags: vec![String::from("t1"), String::from("t2")],
+    }));
+
+    let mut s = String::from("a");
+    s = format!("{}b", s);
+    s.push_str("c");
+    println!("{}", s);
+
+    let mut count = 0;
+    for _ in 0..3 {
+        let temp = format!("item {}", count);
+        println!("{}", temp);
+        count += 1;
+    }
+}
+"#,
+        )],
+    );
+    let output = std::process::Command::new(bin())
+        .args(["root.fe", "--run", "--leak-check"])
+        .current_dir(&dir)
+        .env("IRON_LEAK_VERBOSE", "1")
+        .output()
+        .expect("failed to run ironc");
+    assert!(
+        output.status.success(),
+        "leak test failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("leak check passed"),
+        "expected a clean leak check, got:\n{}\nstdout:\n{}",
+        err,
+        stdout(&output)
+    );
+    let out = stdout(&output);
+    assert!(out.contains("len = 2"), "{}", out);
+    assert!(out.contains("buckets = 2"), "{}", out);
+    assert!(out.contains("hello"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn module_paths_resolve_mod_files() {
+    if !c_compiler_available() {
+        eprintln!("skipping module path test: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "module_paths",
+        &[
+            ("root.fe", "mod greeting;\n\nfn main() {\n    greeting::hello();\n}\n"),
+            ("libs/greeting.fe", "pub fn hello() {\n    println!(\"from search path\");\n}\n"),
+        ],
+    );
+    // Without the search path, compilation fails.
+    let failed = ironc(&dir, &["root.fe", "--check"]);
+    assert!(!failed.status.success());
+    assert!(stderr(&failed).contains("could not find module `greeting`"));
+    // With `--module-path`, the module is found and runs.
+    let output = ironc(
+        &dir,
+        &["root.fe", "--module-path", "libs", "--run"],
+    );
+    assert!(
+        output.status.success(),
+        "module path build failed:\n{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("from search path"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_interop_headers_and_c_strings() {
+    expect_run(
+        "c_interop",
+        &[(
+            "root.fe",
+            r#"
+#[include(<stdlib.h>)]
+
+extern "C" {
+    fn abs(value: c_int) -> c_int;
+    fn strlen(text: *const c_char) -> c_size_t;
+}
+
+#[c_export]
+fn exported_add(a: c_int, b: c_int) -> c_int {
+    a + b
+}
+
+fn main() {
+    let n = unsafe { abs(-7) };
+    println!("abs = {}", n);
+    let len = unsafe { strlen(c"hello") };
+    println!("len = {}", len);
+    println!("add = {}", exported_add(2, 3));
+}
+"#,
+        )],
+        "abs = 7",
+    );
+}
+
+#[test]
+fn user_defined_macros_run() {
+    expect_run(
+        "user_macros",
+        &[(
+            "root.fe",
+            r#"macro square(x) {
+    x * x
+}
+
+macro max(a, b) {
+    if a > b { a } else { b }
+}
+
+macro bump_then_double(x) {
+    let x = x + 1;
+    x * 2
+}
+
+macro unwrap_or(opt, fallback) {
+    match opt {
+        Some(v) => v,
+        None => fallback,
+    }
+}
+
+fn inc(x: i32) -> i32 {
+    x + 1
+}
+
+macro apply(f, x) {
+    f(x)
+}
+
+macro push_and_len(v, item) {
+    v.push(item);
+    v.len()
+}
+
+fn main() {
+    let a = square!(3 + 1);
+    let b = max!(a, 10);
+    let c = bump_then_double!(4);
+    let d = unwrap_or!(Some(7), 0);
+    let none: Option<i32> = None;
+    let e = unwrap_or!(none, 9);
+    let f = apply!(inc, c);
+    let mut v = vec![1, 2];
+    let n = push_and_len!(v, 3);
+    println!("{} {} {} {} {} {} {} {:?}", a, b, c, d, e, f, n, v);
+}
+"#,
+        )],
+        "16 16 10 7 9 11 3 [1, 2, 3]",
+    );
+}
+
+#[test]
+fn user_defined_macros_cross_module() {
+    expect_run(
+        "user_macros_modules",
+        &[
+            (
+                "root.fe",
+                r#"mod math2;
+use math2::{plus_one, quad, Pair, pair_sum};
+
+fn main() {
+    let p = Pair { a: 10, b: 5 };
+    let s = pair_sum!(p);
+    let n = plus_one!(quad!(s));
+    let m = math2::inner::wrap_add!(n, 1);
+    println!("{} {} {}", s, n, m);
+}
+"#,
+            ),
+            (
+                "math2.fe",
+                r#"fn inc(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+pub macro plus_one(x) {
+    inc(x)
+}
+
+pub macro quad(x) {
+    twice(twice(x))
+}
+
+pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub macro pair_sum(p) {
+    p.a + p.b
+}
+
+pub mod inner {
+    pub macro wrap_add(a, b) {
+        a + b
+    }
+}
+"#,
+            ),
+        ],
+        "15 61 62",
+    );
+}
+
+#[test]
+fn user_defined_macro_errors() {
+    expect_error(
+        "macro_arity",
+        &[(
+            "root.fe",
+            "macro add2(x, y) {\n    x + y\n}\n\nfn main() {\n    let _ = add2!(1);\n}\n",
+        )],
+        "macro `add2!` expects 2 arguments, found 1",
+    );
+    expect_error(
+        "macro_recursive",
+        &[(
+            "root.fe",
+            "macro bad(x) {\n    bad!(x)\n}\n\nfn main() {\n    let _ = bad!(1);\n}\n",
+        )],
+        "recursive macro expansion of `bad!`",
+    );
+    expect_error(
+        "macro_duplicate",
+        &[(
+            "root.fe",
+            "macro dup(x, x) {\n    x\n}\n\nfn main() {\n    let _ = dup!(1, 2);\n}\n",
+        )],
+        "duplicate parameter `x`",
+    );
+    expect_error(
+        "macro_unknown",
+        &[("root.fe", "fn main() {\n    nope!(1);\n}\n")],
+        "unknown macro `nope!`",
+    );
+}
+
+#[test]
+fn analyzer_server_diagnostics_and_intellisense() {
+    let dir = project(
+        "analyzer",
+        &[(
+            "root.fe",
+            r#"
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+    fn sum(&self) -> i32 {
+        self.x + self.y
+    }
+}
+
+enum Shape {
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn main() {
+    let p = Point::new(1, 2);
+    let mut total: i32 = p.sum();
+    total = add(total, 10);
+    println!("{}", total);
+}
+"#,
+        )],
+    );
+    let root = dir.join("root.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let server = env!("CARGO_BIN_EXE_ironc");
+
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let body_json = jstr(&text);
+
+    // Analyze: no diagnostics, hovers for variables/methods/fields, calls with signatures.
+    let analyze_req = format!(
+        "{{\"id\":1,\"method\":\"analyze\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}}}}\n",
+        root_json, root_json, body_json
+    );
+    let output = run_analyzer(server, &[&analyze_req]);
+    assert!(output.contains("\"diagnostics\":[]"), "{}", output);
+    assert!(output.contains("\"ok\":true"), "{}", output);
+    assert!(
+        output.contains("\"title\":\"fn add(a: i32, b: i32) -> i32\""),
+        "missing function hover: {}",
+        output
+    );
+    assert!(
+        output.contains("\"title\":\"a: i32\""),
+        "missing variable hover: {}",
+        output
+    );
+    assert!(
+        output.contains("\"name\":\"sum\""),
+        "missing method call info: {}",
+        output
+    );
+    assert!(
+        output.contains("\"members\""),
+        "missing members: {}",
+        output
+    );
+
+    // Type error diagnostics point at the right line.
+    let bad_text = text.replace("total = add(total, 10);", "total = \"oops\";");
+    let bad_req = format!(
+        "{{\"id\":2,\"method\":\"analyze\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}}}}\n",
+        root_json,
+        root_json,
+        jstr(&bad_text)
+    );
+    let bad_out = run_analyzer(server, &[&bad_req]);
+    assert!(
+        bad_out.contains("\"severity\":\"error\""),
+        "expected type error: {}",
+        bad_out
+    );
+    assert!(
+        bad_out.contains("\"source\":\"ironc\""),
+        "expected compiler diagnostic: {}",
+        bad_out
+    );
+
+    // Completion after `.` returns fields and methods for the receiver type.
+    let dot_text = format!("{}\nfn extra() {{\n    let p = Point::new(1, 2);\n    let q = p.\n}}\n", text);
+    let dot_line = dot_text.lines().count() - 1; // line of `    let q = p.` (1-based)
+    let dot_req = format!(
+        "{{\"id\":3,\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":15,\"overrides\":{{}}}}\n",
+        root_json,
+        root_json,
+        jstr(&dot_text),
+        dot_line
+    );
+    let dot_out = run_analyzer(server, &[&dot_req]);
+    assert!(dot_out.contains("\"label\":\"sum\""), "missing method completion: {}", dot_out);
+    assert!(dot_out.contains("\"label\":\"x\""), "missing field completion: {}", dot_out);
+
+    // Completion after `::` returns enum variants.
+    let enum_text = format!("{}\nfn extra() {{\n    let s = Shape::\n}}\n", text);
+    let enum_line = enum_text.lines().count() - 1;
+    let enum_req = format!(
+        "{{\"id\":4,\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":20,\"overrides\":{{}}}}\n",
+        root_json,
+        root_json,
+        jstr(&enum_text),
+        enum_line
+    );
+    let enum_out = run_analyzer(server, &[&enum_req]);
+    assert!(enum_out.contains("\"label\":\"Circle\""), "missing variant completion: {}", enum_out);
+    assert!(enum_out.contains("\"label\":\"Rect\""), "missing variant completion: {}", enum_out);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyzer_go_to_definition() {
+    let dir = project(
+        "analyzer_def",
+        &[
+            (
+                "root.fe",
+                r#"mod user;
+use user::{Point, add, Color, ORIGIN_X};
+
+fn main() {
+    let p = Point { x: 10, y: 20 };
+    let total = add(p.sum(), ORIGIN_X);
+    let c = Color::Rgb { r: 1, g: 2 };
+    let q = p.x;
+    let mut n = 5;
+    n = n + total;
+    let _ = q;
+    let _ = c;
+}
+"#,
+            ),
+            (
+                "user.fe",
+                r#"pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+impl Point {
+    pub fn sum(self) -> i32 {
+        self.x + self.y
+    }
+}
+
+pub enum Color {
+    Rgb { r: i32, g: i32 },
+    Named(str),
+}
+
+pub const ORIGIN_X: i32 = 0;
+"#,
+            ),
+        ],
+    );
+    let root = dir.join("root.fe");
+    let user = dir.join("user.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let body_json = jstr(&text);
+    let user_name = jstr(&user.display().to_string());
+
+    let def = |id: u32, line: u32, column: u32| -> String {
+        format!(
+            "{{\"id\":{},\"method\":\"definition\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id, root_json, root_json, body_json, line, column
+        )
+    };
+    let requests = [
+        // (line, column, expected line, column, expected file needle)
+        def(1, 2, 16),  // `Point` in use -> user.fe struct Point
+        def(2, 6, 17),  // `add` call -> user.fe fn add
+        def(3, 6, 21),  // `p` usage -> local `p` declaration in root.fe
+        def(4, 6, 23),  // `p.sum()` -> user.fe impl method sum
+        def(5, 5, 13),  // `Point { .. }` -> user.fe struct Point
+        def(6, 8, 15),  // `p.x` -> user.fe struct field x
+        def(7, 7, 20),  // `Color::Rgb` -> user.fe enum variant Rgb
+        def(8, 7, 26),  // `Rgb { r: .. }` -> user.fe variant field r
+        def(9, 7, 13),  // `Color` -> user.fe enum Color
+        def(10, 6, 30), // `ORIGIN_X` -> user.fe const ORIGIN_X
+        def(11, 2, 9),  // `user` in use -> root.fe `mod user` declaration
+        def(12, 5, 11), // whitespace -> no location
+        def(13, 5, 9),  // local `p` declaration -> itself
+    ];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    let expect_loc = |idx: usize, file_needle: &str, line: u32, col: u32| {
+        let line_out = lines[idx];
+        assert!(
+            line_out.contains("\"location\":{")
+                && line_out.contains(file_needle)
+                && line_out.contains(&format!("\"line\":{},\"column\":{}", line, col)),
+            "request {}: expected {}:{}:{}, got {}",
+            idx + 1,
+            file_needle,
+            line,
+            col,
+            line_out
+        );
+    };
+    expect_loc(0, "user.fe", 1, 12);
+    expect_loc(1, "user.fe", 6, 8);
+    expect_loc(2, &jstr(&root.display().to_string()), 5, 9);
+    expect_loc(3, "user.fe", 11, 12);
+    expect_loc(4, "user.fe", 1, 12);
+    expect_loc(5, "user.fe", 2, 9);
+    expect_loc(6, "user.fe", 17, 5);
+    expect_loc(7, "user.fe", 17, 11);
+    expect_loc(8, "user.fe", 16, 10);
+    expect_loc(9, "user.fe", 21, 11);
+    expect_loc(10, &jstr(&root.display().to_string()), 1, 5);
+    assert!(
+        lines[11].contains("\"location\":null"),
+        "expected null location for whitespace, got {}",
+        lines[11]
+    );
+    expect_loc(12, &jstr(&root.display().to_string()), 5, 9);
+    let _ = user_name;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyzer_macro_definition_hover_and_completion() {
+    let dir = project(
+        "analyzer_macro",
+        &[(
+            "root.fe",
+            r#"macro square(x) {
+    x * x
+}
+
+pub macro twice(x) {
+    x + x
+}
+
+fn main() {
+    let a = square!(3 + 1);
+    let b = twice!(a);
+    println!("{} {}", a, b);
+}
+
+pub mod inner {
+    pub macro triple(x) {
+        x * 3
+    }
+
+    pub fn use_triple(v: i32) -> i32 {
+        triple!(v)
+    }
+}
+"#,
+        )],
+    );
+    let root = dir.join("root.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let body_json = jstr(&text);
+    let analyze_req = format!(
+        "{{\"id\":1,\"method\":\"analyze\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}}}}\n",
+        root_json, root_json, body_json
+    );
+    let def = |id: u32, line: u32, column: u32| -> String {
+        format!(
+            "{{\"id\":{},\"method\":\"definition\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id, root_json, root_json, body_json, line, column
+        )
+    };
+    let requests = [
+        analyze_req.clone(),
+        def(2, 10, 14), // square! call -> macro square declaration (line 1, col 7)
+        def(3, 11, 14), // twice! call -> macro twice declaration (line 5, col 11)
+        def(4, 1, 8),   // declaration self-definition
+        def(5, 21, 10), // triple! inside inline module -> declaration (line 16, col 15)
+    ];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    let analyze_line = lines[0];
+    assert!(analyze_line.contains("\"ok\":true"), "{}", analyze_line);
+    assert!(
+        analyze_line.contains("\"title\":\"macro square!(x)\""),
+        "missing macro hover: {}",
+        analyze_line
+    );
+    assert!(
+        analyze_line.contains("\"title\":\"macro twice!(x)\""),
+        "missing pub macro hover: {}",
+        analyze_line
+    );
+    assert!(
+        analyze_line.contains("\"label\":\"square!\""),
+        "missing macro completion item: {}",
+        analyze_line
+    );
+    assert!(
+        lines[1].contains("\"line\":1,\"column\":7"),
+        "expected square macro declaration, got {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("\"line\":5,\"column\":11"),
+        "expected twice macro declaration, got {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("\"line\":1,\"column\":7"),
+        "expected macro self-definition, got {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].contains("\"line\":16,\"column\":15"),
+        "expected inline-module macro declaration, got {}",
+        lines[4]
+    );
+
+    // Completion offers user macros with the trailing `!`.
+    let comp_text = format!("{}\nfn extra() {{\n    let z = squ\n}}\n", text);
+    let comp_line = comp_text
+        .lines()
+        .position(|l| l.contains("let z = squ"))
+        .unwrap() as u32
+        + 1;
+    let comp_req = format!(
+        "{{\"id\":6,\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":16,\"overrides\":{{}}}}\n",
+        root_json,
+        root_json,
+        jstr(&comp_text),
+        comp_line
+    );
+    let comp_out = run_analyzer(server, &[&comp_req]);
+    assert!(
+        comp_out.contains("\"label\":\"square!\""),
+        "missing macro completion: {}",
+        comp_out
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn run_analyzer(server: &str, requests: &[&str]) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(server)
+        .arg("--analyze-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start analyzer server");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for req in requests {
+            stdin.write_all(req.as_bytes()).unwrap();
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("analyzer output");
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[test]
+fn linter_reports_issues_as_json() {
+    let dir = project(
+        "lint",
+        &[(
+            "root.fe",
+            "fn main() {\n    let unused = 1;\n    let mut fixed = 2;\n    println!(\"{}\", fixed);\n}\n",
+        )],
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ironlint"))
+        .args(["--json", "root.fe"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run ironlint");
+    assert!(output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("\"code\":\"unused_variable\""), "{}", out);
+    assert!(out.contains("\"code\":\"unused_mut\""), "{}", out);
+    assert!(out.contains("\"line\":2"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

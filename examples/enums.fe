@@ -1,0 +1,51 @@
+enum NetworkStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+fn describe(status: NetworkStatus) -> String {
+    match status {
+        NetworkStatus::Disconnected => String::from("offline"),
+        NetworkStatus::Connecting => String::from("connecting"),
+        NetworkStatus::Connected => String::from("online"),
+        NetworkStatus::Failed(error) => format!("failed: {}", error),
+    }
+}
+
+enum Error {
+    DivisionByZero,
+    InvalidInput(String),
+}
+
+fn divide(a: f64, b: f64) -> Result<f64, Error> {
+    if b == 0.0 {
+        return Err(Error::DivisionByZero);
+    }
+    Ok(a / b)
+}
+
+fn compute() -> Result<i32, Error> {
+    let x = divide(10.0, 2.0)?;
+    let y = divide(1.0, 0.0)?;
+    Ok((x as i32) + (y as i32))
+}
+
+fn main() {
+    println!("{}", describe(NetworkStatus::Connected));
+    println!("{}", describe(NetworkStatus::Failed(String::from("timeout"))));
+    println!("{}", describe(NetworkStatus::Disconnected));
+
+    let good = divide(8.0, 2.0);
+    match good {
+        Ok(value) => println!("ok = {}", value),
+        Err(e) => println!("error {:?}", e),
+    }
+
+    let bad = compute();
+    match bad {
+        Ok(value) => println!("compute = {}", value),
+        Err(e) => println!("compute failed: {:?}", e),
+    }
+}

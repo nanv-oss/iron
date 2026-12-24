@@ -1,0 +1,35 @@
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+
+    fn swap(self) -> Pair<B, A> {
+        Pair {
+            first: self.second,
+            second: self.first,
+        }
+    }
+}
+
+fn identity<T>(value: T) -> T {
+    value
+}
+
+fn main() {
+    let p = Pair::new(1, "two");
+    println!("{} {}", p.first, p.second);
+
+    let q = p.swap();
+    println!("{} {}", q.first, q.second);
+
+    let x = identity(42);
+    println!("{}", x);
+
+    let s = identity("hi");
+    println!("{}", s);
+}

@@ -1,0 +1,232 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Iron",
+  "scopeName": "source.iron",
+  "fileTypes": ["fe"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#chars-and-lifetimes" },
+    { "include": "#numbers" },
+    { "include": "#macros" },
+    { "include": "#functions" },
+    { "include": "#types" },
+    { "include": "#keywords" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.iron",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.iron",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.iron",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.begin.iron" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.comment.end.iron" }
+          }
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.iron",
+          "begin": "#!?\\[",
+          "end": "\\]",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.attribute.begin.iron" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.attribute.end.iron" }
+          },
+          "patterns": [
+            { "include": "#strings" },
+            {
+              "name": "entity.other.attribute-name.iron",
+              "match": "\\b(include|link|derive|test|c_export|no_mangle|repr|cfg|inline|deprecated|allow|deny|warn)\\b"
+            }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.c.iron",
+          "begin": "\\bc\"",
+          "end": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.iron" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.iron" }
+          },
+          "patterns": [
+            { "name": "constant.character.escape.iron", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.double.iron",
+          "begin": "\"",
+          "end": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.iron" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.iron" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.iron",
+              "match": "\\\\(x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\}|[nrt\\\\'\"0])"
+            },
+            {
+              "name": "constant.other.placeholder.iron",
+              "match": "\\{\\{|\\}\\}|\\{[^{}]*\\}"
+            }
+          ]
+        }
+      ]
+    },
+    "chars-and-lifetimes": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.char.iron",
+          "match": "'(\\\\(x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\}|[nrt\\\\'\"0])|[^'\\\\])'"
+        },
+        {
+          "name": "storage.modifier.lifetime.iron",
+          "match": "'[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.iron",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?(?:f32|f64)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.iron",
+          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9_]+(?:f32|f64)?\\b"
+        },
+        {
+          "name": "constant.numeric.hex.iron",
+          "match": "\\b0[xX][0-9a-fA-F_]+(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize)?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.iron",
+          "match": "\\b0[bB][01_]+(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize)?\\b"
+        },
+        {
+          "name": "constant.numeric.octal.iron",
+          "match": "\\b0[oO][0-7_]+(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize)?\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.iron",
+          "match": "\\b[0-9][0-9_]*(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize|f32|f64)?\\b"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "name": "meta.macro.definition.iron",
+          "match": "\\b(macro)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.macro.iron" },
+            "2": { "name": "entity.name.function.macro.iron" }
+          }
+        },
+        {
+          "name": "meta.macro.iron",
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*!)(?=\\s*[\\(\\[\\{])",
+          "captures": {
+            "1": { "name": "entity.name.function.macro.iron" }
+          }
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "meta.function.definition.iron",
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.iron" },
+            "2": { "name": "entity.name.function.definition.iron" }
+          }
+        },
+        {
+          "name": "entity.name.function.call.iron",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.iron",
+          "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize|f32|f64|bool|char|str|void|any)\\b"
+        },
+        {
+          "name": "support.type.c.iron",
+          "match": "\\b(c_char|c_schar|c_uchar|c_short|c_ushort|c_int|c_uint|c_long|c_ulong|c_longlong|c_ulonglong|c_float|c_double|c_size_t|c_ssize_t|c_void)\\b"
+        },
+        {
+          "name": "support.type.builtin.iron",
+          "match": "\\b(String|Vec|HashMap|Option|Result)\\b"
+        },
+        {
+          "name": "entity.name.type.iron",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.iron",
+          "match": "\\b(if|else|match|while|loop|for|in|return|break|continue|await|move|as|where)\\b"
+        },
+        {
+          "name": "keyword.other.iron",
+          "match": "\\b(let|mut|fn|struct|enum|impl|trait|mod|use|pub|crate|super|const|type|unsafe|extern|async|comptime|static|class|macro|ref|dyn|self|Self)\\b"
+        },
+        {
+          "name": "constant.language.boolean.iron",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.iron",
+          "match": "(==|!=|<=|>=|&&|\\|\\||<<=|>>=|<<|>>|->|=>|\\.\\.=|\\.\\.|::|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[-+*/%<>=!&|^~?@])"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.iron",
+          "match": "[{}\\[\\]();,.:]"
+        }
+      ]
+    }
+  }
+}

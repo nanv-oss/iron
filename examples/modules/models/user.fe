@@ -1,0 +1,17 @@
+pub struct User {
+    name: String,
+    pub age: u32,
+}
+
+impl User {
+    pub fn new(name: &str, age: u32) -> Self {
+        Self {
+            name: String::from(name),
+            age,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}

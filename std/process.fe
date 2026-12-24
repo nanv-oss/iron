@@ -1,0 +1,8 @@
+extern "C" {
+    fn iron_process_exit(code: i32);
+}
+
+/// Terminate the process with the given exit code.
+pub fn exit(code: i32) {
+    iron_process_exit(code);
+}

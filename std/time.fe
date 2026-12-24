@@ -1,0 +1,13 @@
+extern "C" {
+    fn iron_time_millis() -> i64;
+    fn iron_time_sleep_millis(ms: u64);
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_millis() -> i64 {
+    iron_time_millis()
+}
+
+pub fn sleep_millis(ms: u64) {
+    iron_time_sleep_millis(ms);
+}

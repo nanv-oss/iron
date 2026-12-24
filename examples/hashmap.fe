@@ -1,0 +1,27 @@
+fn main() {
+    let mut users: HashMap<String, u32> = HashMap::new();
+    users.insert(String::from("Alice"), 25);
+    users.insert(String::from("Bob"), 30);
+    println!("len = {}", users.len());
+    println!("Alice = {}", users.get(String::from("Alice")).unwrap());
+    println!("contains Bob = {}", users.contains_key(String::from("Bob")));
+    println!("missing = {}", users.get(String::from("Zed")).is_none());
+
+    let old = users.insert(String::from("Alice"), 26);
+    println!("old = {}", old.unwrap());
+    println!("Alice = {}", users.get(String::from("Alice")).unwrap());
+
+    let removed = users.remove(String::from("Bob"));
+    println!("removed = {}", removed.unwrap());
+    println!("len = {}", users.len());
+
+    let mut counts: HashMap<i32, i32> = HashMap::new();
+    let numbers = vec![1, 2, 1, 3, 1, 2];
+    for n in numbers {
+        let current = counts.get(n).unwrap_or(0);
+        counts.insert(n, current + 1);
+    }
+    println!("ones = {}", counts.get(1).unwrap());
+    println!("twos = {}", counts.get(2).unwrap());
+    println!("threes = {}", counts.get(3).unwrap());
+}

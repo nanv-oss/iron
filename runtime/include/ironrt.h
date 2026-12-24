@@ -1,0 +1,133 @@
+#ifndef IRONRT_H
+#define IRONRT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A borrowed UTF-8 string slice. */
+typedef struct IronStr {
+    const char* data;
+    size_t len;
+} IronStr;
+
+/* An owned, growable UTF-8 string. */
+typedef struct IronString {
+    char* data;
+    size_t len;
+    size_t cap;
+} IronString;
+
+/* A dynamically typed value (`any`). */
+typedef enum IronAnyTag {
+    IRON_ANY_NULL = 0,
+    IRON_ANY_INT,
+    IRON_ANY_FLOAT,
+    IRON_ANY_BOOL,
+    IRON_ANY_CHAR,
+    IRON_ANY_STR,
+    IRON_ANY_STRING
+} IronAnyTag;
+
+typedef struct IronAny {
+    IronAnyTag tag;
+    union {
+        int64_t int_value;
+        double float_value;
+        bool bool_value;
+        uint32_t char_value;
+        IronStr str_value;
+        IronString string_value;
+    } data;
+} IronAny;
+
+IronAny iron_any_null(void);
+IronAny iron_any_from_i64(int64_t v);
+IronAny iron_any_from_f64(double v);
+IronAny iron_any_from_bool(bool v);
+IronAny iron_any_from_char(uint32_t v);
+IronAny iron_any_from_str(IronStr v);
+IronAny iron_any_from_string(IronString v);
+void iron_any_drop(IronAny* v);
+
+IronStr iron_str(const char* data, size_t len);
+IronStr iron_str_cstr(const char* data);
+size_t iron_str_len(IronStr s);
+
+IronString iron_string_new(void);
+IronString iron_string_with_capacity(size_t cap);
+IronString iron_string_from_str(IronStr s);
+IronString iron_string_from_cstr(const char* s);
+void iron_string_reserve(IronString* s, size_t additional);
+void iron_string_append_str(IronString* s, IronStr v);
+void iron_string_append_cstr(IronString* s, const char* v);
+void iron_string_append_char(IronString* s, uint32_t c);
+void iron_string_append_string(IronString* s, const IronString* v);
+void iron_string_append_i64(IronString* s, int64_t v);
+void iron_string_append_u64(IronString* s, uint64_t v);
+void iron_string_append_f64(IronString* s, double v);
+void iron_string_append_bool(IronString* s, bool v);
+void iron_string_append_debug_str(IronString* s, IronStr v);
+void iron_string_append_debug_string(IronString* s, const IronString* v);
+void iron_string_append_debug_char(IronString* s, uint32_t c);
+void iron_string_append_any_debug(IronString* s, IronAny v);
+void iron_string_push_char(IronString* s, uint32_t c);
+void iron_string_clear(IronString* s);
+bool iron_str_starts_with(IronStr s, IronStr prefix);
+bool iron_str_ends_with(IronStr s, IronStr suffix);
+bool iron_str_contains(IronStr s, IronStr needle);
+IronStr iron_str_trim(IronStr s);
+IronString iron_string_uppercase(IronStr s);
+IronString iron_string_lowercase(IronStr s);
+IronStr iron_string_as_str(IronString s);
+bool iron_str_eq(IronStr a, IronStr b);
+bool iron_string_eq(IronString a, IronString b);
+bool iron_string_eq_str(IronString a, IronStr b);
+void iron_string_free(IronString* s);
+
+void iron_print_str(IronStr s);
+void iron_println_str(IronStr s);
+void iron_eprint_str(IronStr s);
+void iron_eprintln_str(IronStr s);
+
+void* iron_alloc(size_t size);
+void* iron_realloc(void* ptr, size_t size);
+void iron_free(void* ptr);
+
+/* Platform and standard-library support. */
+void iron_set_args(int argc, char** argv);
+size_t iron_env_args_count(void);
+bool iron_env_arg(size_t index, IronString* out);
+bool iron_env_var(IronStr name, IronString* out);
+bool iron_read_line(IronString* out);
+bool iron_fs_read_to_string(IronStr path, IronString* out);
+bool iron_fs_write_string(IronStr path, IronStr contents);
+bool iron_fs_exists(IronStr path);
+bool iron_fs_create_dir(IronStr path);
+bool iron_fs_remove_file(IronStr path);
+int64_t iron_time_millis(void);
+void iron_time_sleep_millis(uint64_t ms);
+void iron_process_exit(int32_t code);
+size_t iron_thread_spawn(void (*f)(void));
+void iron_thread_join(size_t handle);
+
+/* Grow a dynamic array so it can hold at least `min_cap` elements. */
+void iron_vec_reserve(void** data, size_t* cap, size_t elem_size, size_t min_cap);
+
+#if defined(_MSC_VER)
+#define IRON_NORETURN __declspec(noreturn)
+#else
+#define IRON_NORETURN _Noreturn
+#endif
+
+IRON_NORETURN void iron_panic(IronStr message);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IRONRT_H */

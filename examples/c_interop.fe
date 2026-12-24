@@ -1,0 +1,32 @@
+#[include(<stdlib.h>)]
+
+extern "C" {
+    fn abs(value: c_int) -> c_int;
+    fn puts(message: *const c_char) -> c_int;
+    fn strlen(text: *const c_char) -> c_size_t;
+}
+
+#[c_export]
+fn iron_add(a: c_int, b: c_int) -> c_int {
+    a + b
+}
+
+#[no_mangle]
+extern "C" fn iron_square(n: c_longlong) -> c_longlong {
+    n * n
+}
+
+fn main() {
+    let value = unsafe { abs(-42) };
+    println!("abs = {}", value);
+
+    let message = c"Hello from a C string literal";
+    unsafe {
+        puts(message);
+    }
+    let len = unsafe { strlen(message) };
+    println!("len = {}", len);
+
+    println!("iron_add = {}", iron_add(2, 3));
+    println!("iron_square = {}", iron_square(9));
+}

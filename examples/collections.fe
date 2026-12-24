@@ -1,0 +1,30 @@
+fn main() {
+    let mut numbers: Vec<i32> = Vec::new();
+    numbers.push(10);
+    numbers.push(20);
+    numbers.push(30);
+    println!("len = {}", numbers.len());
+
+    for n in &numbers {
+        println!("n = {}", n);
+    }
+
+    let mut sum = 0;
+    for n in numbers {
+        sum += n;
+    }
+    println!("sum = {}", sum);
+
+    let v = vec![1, 2, 3];
+    println!("v[1] = {}", v[1]);
+
+    let s = String::from("hello");
+    println!("s = {}", s);
+
+    let mut s2 = String::new();
+    s2.push_str("abc");
+    println!("s2 = {} (len {})", s2, s2.len());
+
+    let t = format!("{} + {} = {}", 1, 2, 3);
+    println!("{}", t);
+}

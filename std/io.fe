@@ -1,0 +1,13 @@
+extern "C" {
+    fn iron_read_line(out: &mut String) -> bool;
+}
+
+/// Read one line from standard input (without the trailing newline).
+pub fn read_line() -> String {
+    let mut line = String::new();
+    if iron_read_line(&mut line) {
+        line
+    } else {
+        String::new()
+    }
+}

@@ -1,0 +1,46 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Shape {
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+    Empty,
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.14 * r * r,
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0.0,
+    }
+}
+
+fn classify(n: i32) -> &str {
+    match n {
+        0 => "zero",
+        1..=9 => "small",
+        10 | 20 => "special",
+        x if x < 0 => "negative",
+        _ => "big",
+    }
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    match p {
+        Point { x: 0, y } => println!("on y axis at {}", y),
+        Point { x, y: 0 } => println!("on x axis at {}", x),
+        Point { x, y } => println!("({}, {})", x, y),
+    }
+
+    println!("{}", area(Shape::Circle(2.0)));
+    println!("{}", area(Shape::Rect { w: 3.0, h: 4.0 }));
+    println!("{}", area(Shape::Empty));
+
+    println!("{}", classify(5));
+    println!("{}", classify(20));
+    println!("{}", classify(-2));
+    println!("{}", classify(1000));
+}

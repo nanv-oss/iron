@@ -1,0 +1,147 @@
+{
+  "name": "iron-language",
+  "displayName": "Iron",
+  "description": "Iron (.fe) language support: syntax highlighting, diagnostics, IntelliSense, Go to Definition, build/run commands and snippets.",
+  "version": "0.1.0",
+  "publisher": "iron-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "iron",
+    "fe",
+    "ironc",
+    "ironlint"
+  ],
+  "activationEvents": [
+    "onLanguage:iron",
+    "onCommand:iron.lint",
+    "onCommand:iron.check",
+    "onCommand:iron.build",
+    "onCommand:iron.run"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "iron",
+        "aliases": [
+          "Iron",
+          "iron"
+        ],
+        "extensions": [
+          ".fe"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "iron",
+        "scopeName": "source.iron",
+        "path": "./syntaxes/iron.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "iron",
+        "path": "./snippets/iron.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "iron.lint",
+        "title": "Iron: Analyze File",
+        "category": "Iron"
+      },
+      {
+        "command": "iron.restartServer",
+        "title": "Iron: Restart Analyzer Server",
+        "category": "Iron"
+      },
+      {
+        "command": "iron.check",
+        "title": "Iron: Check Program",
+        "category": "Iron"
+      },
+      {
+        "command": "iron.build",
+        "title": "Iron: Build (release)",
+        "category": "Iron"
+      },
+      {
+        "command": "iron.run",
+        "title": "Iron: Build and Run",
+        "category": "Iron"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "iron.run",
+          "when": "resourceExtname == .fe",
+          "group": "iron@1"
+        },
+        {
+          "command": "iron.check",
+          "when": "resourceExtname == .fe",
+          "group": "iron@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Iron",
+      "properties": {
+        "iron.compilerPath": {
+          "type": "string",
+          "default": "ironc",
+          "description": "Path to the `ironc` compiler executable. It is also used to start the persistent analyzer server (`ironc --analyze-server`) for diagnostics and IntelliSense."
+        },
+        "iron.modulePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra module search paths passed to `ironc` as `--module-path`."
+        },
+        "iron.lintOnOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Analyze .fe files when they are opened."
+        },
+        "iron.lintOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Analyze .fe files when they are saved."
+        },
+        "iron.lintOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Analyze .fe files as you type (debounced, near-inline)."
+        },
+        "iron.lintDelay": {
+          "type": "number",
+          "default": 80,
+          "description": "Delay in milliseconds before re-analyzing after a change."
+        },
+        "iron.buildArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments appended to `ironc` invocations from the editor."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "lint": "node --check extension.js"
+  }
+}

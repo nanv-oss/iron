@@ -1,0 +1,26 @@
+use std::env;
+use std::fs;
+use std::time;
+
+fn main() -> Result<(), String> {
+    let args = env::args();
+    println!("args >= 1 = {}", args.len() >= 1);
+
+    match env::var("PATH") {
+        Some(value) => println!("PATH present = {}", value.len() > 0),
+        None => println!("PATH missing"),
+    }
+
+    let path = "std_test.txt";
+    fs::write(path, "Hello from Iron std!")?;
+    let content = fs::read_to_string(path)?;
+    println!("{}", content);
+    println!("exists = {}", fs::exists(path));
+    fs::remove_file(path)?;
+    println!("exists = {}", fs::exists(path));
+
+    let now = time::now_millis();
+    println!("now positive = {}", now > 0);
+
+    Ok(())
+}

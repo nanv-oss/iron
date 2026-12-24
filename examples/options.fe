@@ -1,0 +1,47 @@
+fn find(values: &[i32], target: i32) -> Option<usize> {
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn safe_divide(a: i32, b: i32) -> Result<i32, String> {
+    if b == 0 {
+        return Err(String::from("division by zero"));
+    }
+    Ok(a / b)
+}
+
+fn chained() -> Result<i32, String> {
+    let a = safe_divide(10, 2)?;
+    let b = safe_divide(9, 3)?;
+    Ok(a + b)
+}
+
+fn main() {
+    let numbers = vec![4, 8, 15, 16, 23, 42];
+    match find(&numbers, 15) {
+        Some(index) => println!("found at {}", index),
+        None => println!("not found"),
+    }
+    println!("is_some = {}", find(&numbers, 99).is_some());
+    println!("unwrap_or = {}", find(&numbers, 99).unwrap_or(0));
+
+    let good = safe_divide(8, 2);
+    println!("is_ok = {}", good.is_ok());
+    println!("value = {}", good.unwrap());
+
+    let bad = safe_divide(1, 0);
+    println!("is_err = {}", bad.is_err());
+    println!("message = {}", bad.unwrap_err());
+
+    println!("chained = {}", chained().unwrap());
+
+    let maybe = Some(5);
+    let doubled = maybe.ok_or(String::from("missing")).unwrap();
+    println!("doubled = {}", doubled);
+}

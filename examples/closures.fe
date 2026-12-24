@@ -1,0 +1,27 @@
+fn apply(op: fn(i32) -> i32, value: i32) -> i32 {
+    op(value)
+}
+
+fn add_one(x: i32) -> i32 {
+    x + 1
+}
+
+fn main() {
+    let add = |a: i32, b: i32| -> i32 { a + b };
+    println!("{}", add(2, 3));
+
+    let square = |x: i32| x * x;
+    println!("{}", apply(square, 5));
+
+    println!("{}", apply(add_one, 10));
+
+    let choose = |flag: bool, a: i32, b: i32| -> i32 {
+        if flag {
+            a
+        } else {
+            b
+        }
+    };
+    println!("{}", choose(true, 1, 2));
+    println!("{}", choose(false, 1, 2));
+}

@@ -1,0 +1,128 @@
+{
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "fn main() {",
+      "    $0",
+      "}"
+    ],
+    "description": "Entry point"
+  },
+  "Main returning Result": {
+    "prefix": "mainres",
+    "body": [
+      "fn main() -> Result<(), ${1:String}> {",
+      "    $0",
+      "    Ok(())",
+      "}"
+    ],
+    "description": "Entry point returning Result"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2})${3: -> ${4:i32}} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Function definition"
+  },
+  "Test function": {
+    "prefix": "test",
+    "body": [
+      "#[test]",
+      "fn ${1:name}() {",
+      "    assert_eq!(${2:left}, ${3:right});",
+      "}"
+    ],
+    "description": "Test function"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "    ${2:field}: ${3:i32},",
+      "}"
+    ],
+    "description": "Struct definition"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "    ${2:First},",
+      "    ${3:Second}(${4:String}),",
+      "}"
+    ],
+    "description": "Enum definition"
+  },
+  "Impl block": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Name} {",
+      "    fn new(${2}) -> Self {",
+      "        Self { $0 }",
+      "    }",
+      "}"
+    ],
+    "description": "Impl block with constructor"
+  },
+  "Trait implementation": {
+    "prefix": "implfor",
+    "body": [
+      "impl ${1:Trait} for ${2:Type} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Trait implementation"
+  },
+  "Match expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "    ${2:Pattern} => ${3:result},",
+      "    _ => ${4:other},",
+      "}"
+    ],
+    "description": "Match expression"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:0..10} {",
+      "    $0",
+      "}"
+    ],
+    "description": "For loop"
+  },
+  "Print line": {
+    "prefix": "println",
+    "body": [
+      "println!(\"${1:{}}\", ${2:value});"
+    ],
+    "description": "Formatted println"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name} {",
+      "    ${2:value}: ${3:i32},",
+      "",
+      "    fn new(${2:value}: ${3:i32}) -> Self {",
+      "        Self { ${2:value} }",
+      "    }",
+      "}"
+    ],
+    "description": "Class definition"
+  },
+  "Extern C block": {
+    "prefix": "extern",
+    "body": [
+      "#[include(<${1:stdlib.h}>)]",
+      "extern \"C\" {",
+      "    fn ${2:function}(${3:arg}: ${4:c_int}) -> ${5:c_int};",
+      "}"
+    ],
+    "description": "Extern C declarations"
+  }
+}

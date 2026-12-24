@@ -1,0 +1,21 @@
+fn main() {
+    let n: usize = 1000000;
+    let mut composite: Vec<bool> = Vec::new();
+    for _ in 0..n {
+        composite.push(false);
+    }
+    let mut count: usize = 0;
+    let mut p: usize = 2;
+    while p < n {
+        if !composite[p] {
+            count += 1;
+            let mut m = p * p;
+            while m < n {
+                composite[m] = true;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+    println!("{}", count);
+}

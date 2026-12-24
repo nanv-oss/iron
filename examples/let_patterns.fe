@@ -1,0 +1,22 @@
+fn main() {
+    let maybe: Option<i32> = Some(42);
+    if let Some(value) = maybe {
+        println!("value = {}", value);
+    } else {
+        println!("none");
+    }
+
+    let numbers = vec![1, 2, 3];
+    let mut i = 0;
+    while let Some(n) = numbers.get(i) {
+        println!("n = {}", n);
+        i += 1;
+    }
+
+    let missing: Option<i32> = None;
+    if let Some(value) = missing {
+        println!("unexpected {}", value);
+    } else {
+        println!("missing");
+    }
+}
