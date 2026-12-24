@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux:
+    name: Build & test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install C toolchain
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Build release
+        run: cargo build --release --locked -p ironc
+      - name: Run unit tests
+        run: cargo test --locked -p ironc --lib
+      - name: Lint examples
+        run: ./target/release/ironlint examples
+      - name: Package Linux binaries
+        run: |
+          mkdir -p dist/ironc-linux-x86_64
+          cp target/release/ironc target/release/ironlint dist/ironc-linux-x86_64/
+          cp -r runtime dist/ironc-linux-x86_64/
+          cp README.md LICENSE IRONBOOK.md dist/ironc-linux-x86_64/
+          tar -czf dist/ironc-linux-x86_64.tar.gz -C dist ironc-linux-x86_64
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironc-linux-x86_64
+          path: dist/ironc-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Test, benchmark & package (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release --locked -p ironc
+      - name: Run tests
+        run: cargo test --locked -p ironc
+      - name: Lint examples
+        run: ./target/release/ironlint.exe examples
+      - name: Run benchmarks
+        shell: pwsh
+        run: |
+          ./benchmarks/run.ps1 | Tee-Object -FilePath benchmark-results.txt
+          "## Iron benchmarks" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content benchmark-results.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Prepare dist directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path dist | Out-Null
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          $stage = "dist/ironc-windows-x86_64"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/ironc.exe, target/release/ironlint.exe, README.md, LICENSE, IRONBOOK.md -Destination $stage
+          Copy-Item runtime -Destination $stage -Recurse
+          Compress-Archive -Path $stage -DestinationPath "dist/ironc-windows-x86_64.zip" -Force
+      - name: Package VS Code extension
+        working-directory: editors/vscode
+        run: npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository --out ../../dist/iron-language.vsix
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironc-windows-x86_64
+          path: dist/ironc-windows-x86_64.zip
+          if-no-files-found: error
+      - name: Upload VSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: iron-language-vsix
+          path: dist/iron-language.vsix
+          if-no-files-found: error
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark-results.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -R dist
+          FILES="dist/ironc-linux-x86_64/ironc-linux-x86_64.tar.gz dist/ironc-windows-x86_64/ironc-windows-x86_64.zip dist/iron-language-vsix/iron-language.vsix dist/benchmark-results/benchmark-results.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES --title "Iron $TAG" --generate-notes
+          fi

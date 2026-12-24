@@ -328,6 +328,21 @@ fn addition_works() {
 ironc test tests.fe
 ```
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on pushes to `master`/`main` and `v*` tags, pull requests and
+manual dispatches:
+
+- **Linux**: release build, unit tests, `ironlint examples`, and an
+  `ironc-linux-x86_64.tar.gz` artifact containing `ironc`, `ironlint`, the runtime sources
+  and docs.
+- **Windows**: release build, the full test suite, benchmarks (printed to the workflow step
+  summary), `ironc-windows-x86_64.zip`, the packaged VS Code extension
+  (`iron-language-vsix`), and the benchmark results (`benchmark-results`) as artifacts.
+- Pushing a tag matching `v*` publishes a GitHub Release containing both platform archives,
+  the VSIX and the benchmark results; re-running the workflow on an existing tag updates its
+  assets.
+
 ## Current limits
 
 See [The Iron Book](IRONBOOK.md#8-project-status-limits-and-roadmap)

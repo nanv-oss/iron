@@ -1,6 +1,8 @@
 /target
 build/
 benchmarks/out/
+dist/
+benchmark-results.txt
 *.exe
 *.obj
 *.pdb
