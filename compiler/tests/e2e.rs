@@ -1530,7 +1530,7 @@ pub const ORIGIN_X: i32 = 0;
     };
     expect_loc(0, "user.fe", 1, 12);
     expect_loc(1, "user.fe", 6, 8);
-    expect_loc(2, &jstr(&root.display().to_string()), 5, 9);
+    expect_loc(2, "root.fe", 5, 9);
     expect_loc(3, "user.fe", 11, 12);
     expect_loc(4, "user.fe", 1, 12);
     expect_loc(5, "user.fe", 2, 9);
@@ -1538,13 +1538,13 @@ pub const ORIGIN_X: i32 = 0;
     expect_loc(7, "user.fe", 17, 11);
     expect_loc(8, "user.fe", 16, 10);
     expect_loc(9, "user.fe", 21, 11);
-    expect_loc(10, &jstr(&root.display().to_string()), 1, 5);
+    expect_loc(10, "root.fe", 1, 5);
     assert!(
         lines[11].contains("\"location\":null"),
         "expected null location for whitespace, got {}",
         lines[11]
     );
-    expect_loc(12, &jstr(&root.display().to_string()), 5, 9);
+    expect_loc(12, "root.fe", 5, 9);
     let _ = user_name;
     let _ = std::fs::remove_dir_all(&dir);
 }
