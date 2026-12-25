@@ -2,7 +2,7 @@
 
 Iron is a source-first language: the compiler, runtime, standard library, examples and tools
 are all built and tested together from source. Contributions should keep that model intact,
-keep `ironc`/`ironlint` diagnostics honest, and update tests and documentation alongside
+keep `ironc`/`ironlint` diagnostics and `ironfmt`/`ironlsp` output honest, and update tests and documentation alongside
 behavior changes.
 
 ## Where everything is
@@ -19,11 +19,13 @@ behavior changes.
 | `compiler/src/ir.rs` | Per-file TIR serialization (`CACHE_MAGIC`), cache merge, dead/redundant-code optimization. |
 | `compiler/src/codegen.rs` | C backend: types, drop glue, vtables, collection helpers, `main`/test wrappers and runtime glue. |
 | `compiler/src/intel.rs` | Built-in type/member metadata used by hover, completion and signature help. |
-| `compiler/src/analyzer.rs`, `json.rs` | Persistent JSON-lines analyzer server and its minimal JSON codec. |
+| `compiler/src/analyzer.rs`, `json.rs` | Persistent JSON-lines analyzer server (model, completion, references, rename, semantic tokens, formatting) and its minimal JSON codec. |
+| `compiler/src/lsp.rs` | Standard LSP JSON-RPC adapter over the analyzer/formatter engine. |
+| `compiler/src/formatter.rs` | Token-based source formatter shared by `ironfmt`, analyzer `format` and LSP formatting. |
 | `compiler/src/linter.rs` | AST linter rules, JSON output and the `ironlint` CLI. |
 | `compiler/src/driver.rs` | `ironc` CLI, build cache fingerprints, C toolchain invocation and output handling. |
 | `compiler/src/diag.rs` | User-facing `Diagnostic` type and rendering. |
-| `compiler/src/main.rs`, `bin/ironlint.rs` | Thin binary entry points for `ironc` and `ironlint`. |
+| `compiler/src/main.rs`, `bin/ironlint.rs`, `bin/ironfmt.rs`, `bin/ironlsp.rs` | Thin binary entry points for `ironc`, `ironlint`, `ironfmt` and `ironlsp`. |
 | `compiler/tests/e2e.rs` | End-to-end tests that compile Iron through C to native binaries, plus analyzer/linter/CLI coverage. |
 | `tests/` | Focused fixture projects (`pass/`, `compile_fail/`, `module_path/`, `c_interop/`) for borrow checks, modules and C interop. |
 | `runtime/include/ironrt.h` | Runtime C declarations shared by runtime sources and generated C. |
@@ -56,7 +58,7 @@ into each program for its target and configuration.
 ### Commands
 
 ```bash
-# Build ironc and ironlint
+# Build ironc, ironlint, ironfmt and ironlsp
 cargo build --release --locked -p ironc
 
 # Full test suite (unit + end-to-end)
@@ -72,9 +74,17 @@ cargo run --release --locked --bin ironlint -- examples
 # List lint rule codes
 cargo run --release --locked --bin ironlint -- --list
 
+# Format Iron sources (check-only or rewrite)
+cargo run --release --locked --bin ironfmt -- --check path/to/root.fe
+cargo run --release --locked --bin ironfmt -- path/to/root.fe
+
 # Benchmarks (Windows/MSVC; see benchmarks/run.ps1)
 powershell -ExecutionPolicy Bypass -File benchmarks/run.ps1
 ```
+
+`ironlsp` (or `ironc --lsp`) is built by `cargo build --release --locked -p ironc` and speaks
+standard LSP JSON-RPC on stdin/stdout; the existing `ironc --analyze-server` protocol remains
+available for editor-specific integrations.
 
 The e2e tests skip native compile/run cases when no C compiler is available; on CI both Linux
 and Windows have toolchains. Compiler unit tests cover parser/checker/IR/linter/analyzer
@@ -202,14 +212,19 @@ Windows job.
 4. Update `IRONBOOK.md` (grammar reference and syntax-changes table) and sweep every markdown
    code block for stale syntax.
 
-### Analyzer, linter or VS Code changes
+### Analyzer, LSP, formatter, linter or VS Code changes
 
 - **Analyzer**: update `analyzer.rs`/`intel.rs` and `editors/vscode/extension.js` together,
   keep the protocol documented in `IRONBOOK.md` section 6.2, and add analyzer e2e tests.
+- **LSP**: keep `lsp.rs` capabilities/handlers in sync with analyzer methods and formatter
+  behavior; add protocol-level e2e tests for initialize/diagnostics/requests/shutdown.
+- **Formatter**: update `formatter.rs` and `ironfmt` tests; keep the formatter idempotent and
+  preserve comments/strings/macro token trees. It is shared by analyzer `format` and LSP.
 - **Linter**: add/adjust rules in `linter.rs`, keep CLI `--list` output accurate, add unit/e2e
   tests, and update the rule table in `IRONBOOK.md`.
 - **VS Code**: update grammar/snippets/package configuration and both extension docs; keep
-  analyzer requests compatible with older/newer `ironc` payload fields.
+  analyzer requests compatible with older/newer `ironc` payload fields. Register providers for
+  new analyzer features (references, rename, semantic tokens, formatting) as they are added.
 
 ### Runtime or C interop changes
 

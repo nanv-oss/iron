@@ -30,6 +30,15 @@ process.
   files and inline modules: locals, parameters, fields, functions, methods, types, enum
   variants, constants, modules, import path segments, user-defined macro calls and declarations
   themselves.
+- **Find References and Rename** - `Shift+F12` lists the declaration and all usages across
+  project files; `F2` renames locals, parameters, fields, functions, methods, types, variants,
+  modules, macros and other resolved symbols (shadowed locals are handled independently).
+- **Semantic highlighting** - full-document semantic tokens for keywords, types, functions,
+  methods, parameters, variables, properties, namespaces, enum members, macros, strings,
+  numbers and comments, layered over the TextMate grammar.
+- **Formatting** - `Format Document` runs the analyzer's `ironfmt` formatter and preserves
+  comments, strings, char/lifetime tokens and macro token trees while normalizing
+  indentation and spacing.
 - **Near-inline diagnostics** - compiler errors (types, ownership, names) and linter warnings
   update ~80 ms after typing stops, immediately on open/save, and across all open `.fe` files
   (unsaved buffers are analyzed in memory). Shown as squiggles, in Problems, and in a status
@@ -37,7 +46,8 @@ process.
   analysis latency.
 - **Robust analyzer process** - requests time out instead of hanging or leaking pending state,
   server restarts never race stale process events, and status-bar diagnostics always reflect
-  the active editor.
+  the active editor. The same analyzer engine is also available through the standard LSP
+  adapter (`ironlsp` / `ironc --lsp`).
 - **Commands** (Command Palette -> "Iron"):
   - `Iron: Analyze File`
   - `Iron: Restart Analyzer Server`

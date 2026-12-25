@@ -358,16 +358,20 @@ These costs are worth paying because the alternative is a stack of hidden assump
 addresses the cost with per-file IR caching, whole-program optimization, dead-code removal, a
 small runtime, and a compiler designed to be invoked directly on a project root.
 
-Iron is also still growing. It does not yet have a package manager, capturing closures,
-async/await, generated C headers, or full generic lifetime subtyping. Its borrow checker is
-NLL-style and field-precise, loans are released after their last use, and reference/slice
-origins are checked at function boundaries and through calls and temporaries; early release is
-conservative across loop back-edges. Panics abort without unwinding, so destructors do not run
-at panic points. `std::mem::alloc` and `free` are unchecked raw operations with no compiler
-use-after-free or bounds guarantees, and invalid frees are only diagnosed in `--leak-check`
-builds. The standard library is intentionally compact. Those are current limits, documented in
-[The Iron Book](IRONBOOK.md), not permanent excuses. The direction is clear: add capability
-without sacrificing the source-first model or the safety defaults.
+Iron is also still growing. It does not yet have a package manager, async/await, generated C
+headers, user-defined procedural/derive macros, or full generic lifetime subtyping. Its borrow
+checker is NLL-style and field-precise, loans are released after their last use, and
+reference/slice origins are checked at function boundaries and through calls and temporaries;
+early release is conservative across loop back-edges. Closures capture outer variables by
+value (Copy values copied, owned values moved into the closure environment); token-tree
+`macro_rules!` macros cover literal/group/metavariable rules without repetition syntax.
+Panics abort without unwinding, so destructors do not run at panic points. `std::mem::alloc`
+and `free` are unchecked raw operations with no compiler use-after-free or bounds guarantees,
+and invalid frees are only diagnosed in `--leak-check` builds. The standard library is
+intentionally compact, the formatter is token-based, and the standard LSP adapter covers the
+core editor features. Those are current limits, documented in [The Iron Book](IRONBOOK.md),
+not permanent excuses. The direction is clear: add capability without sacrificing the
+source-first model or the safety defaults.
 
 ---
 

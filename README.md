@@ -18,7 +18,7 @@ fn main() {
 ```
 
 ```bash
-cargo build --release -p ironc   # builds ironc and ironlint
+cargo build --release -p ironc   # builds ironc, ironlint, ironfmt and ironlsp
 ironc hello.fe --run             # compile C, run native binary
 ```
 
@@ -27,8 +27,9 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
 ## Highlights
 
 - **Language**: Rust-inspired `let`/`mut`, `fn`, `struct`, `enum`, `extend ... with ...`, traits,
-  generics, `when`, `?`, modules, `fn` closures, `@` attributes, `defer`, `class` sugar and
-  hygienic expression macros.
+  generics, `when`, `?`, modules, capturing `fn` closures, `@` attributes and
+  `@derive(Debug, Clone, Default, PartialEq, Eq, Hash)`, `defer`, `class` sugar, hygienic
+  named-parameter macros and token-tree `macro_rules!` pattern macros.
 - **Types**: `String`/`&str`, `Vec<T>`, `HashMap<K, V>`, arrays, slices, tuples, references,
   raw pointers, function pointers, `Option`/`Result`, `dyn Trait`, `any`.
 - **Memory safety without a GC**: moves with per-place drop flags for conditional and partial
@@ -43,8 +44,9 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
 - **C interop**: `extern "C"` declarations and exports, C type aliases, `c"..."` strings,
   variadic calls, `--emit-obj`, `--library static|shared` and native library linking.
 - **Tooling**: `ironc` CLI with progress tree and per-file IR cache, dead-code and
-  redundant-code elimination, `ironlint`, built-in test runner and a VS Code extension with
-  diagnostics and IntelliSense.
+  redundant-code elimination, `ironlint`, `ironfmt` formatter, `ironlsp` standard LSP adapter
+  (also `ironc --lsp`), built-in test runner and a VS Code extension with diagnostics,
+  IntelliSense, references, rename, semantic highlighting and formatting.
 - **Performance**: monomorphization and a C backend with release LTO; roughly at parity with
   equivalent C on the benchmark suite.
 

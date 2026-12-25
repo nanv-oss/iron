@@ -43,6 +43,8 @@ required for ordinary values.
    - [6.4 Test runner](#64-test-runner)
    - [6.5 Benchmarks](#65-benchmarks)
    - [6.6 VS Code extension](#66-vs-code-extension)
+   - [6.7 `ironfmt` source formatter](#67-ironfmt-source-formatter)
+   - [6.8 Standard LSP adapter (`ironlsp`)](#68-standard-lsp-adapter-ironlsp)
 7. [Compiler architecture](#7-compiler-architecture)
 8. [Project status, limits and roadmap](#8-project-status-limits-and-roadmap)
 
@@ -62,10 +64,12 @@ required for ordinary values.
 cargo build --release -p ironc
 ```
 
-This produces two binaries in `target/release`:
+This produces four binaries in `target/release`:
 
-- `ironc` (or `ironc.exe`) — the compiler, driver and analyzer server.
+- `ironc` (or `ironc.exe`) — the compiler, driver and analyzer server (also `--lsp`).
 - `ironlint` (or `ironlint.exe`) — the standalone linter.
+- `ironfmt` (or `ironfmt.exe`) — the source formatter.
+- `ironlsp` (or `ironlsp.exe`) — the standard LSP stdio adapter.
 
 ## Hello, Iron
 
@@ -337,9 +341,34 @@ apply(add_one, 10);                   // named functions coerce to fn pointers
 
 Anonymous functions use the same `fn` keyword as named functions: `fn(params) -> Ret { body }`,
 with parameter and return types optional when they can be inferred. The body is always a block.
-Closures must be non-capturing (capturing closures are rejected with an error) and parameter
-types must be annotated when they cannot be inferred from context. Closures compile to C
-function pointers; `move fn(...) { ... }` is accepted as a move-closure marker.
+Parameter types must be annotated when they cannot be inferred from context.
+
+Closures may capture variables from enclosing scopes by value:
+
+```rust
+let base = 10;
+let add = fn(x: i32) { x + base };
+let mut counter = 0;
+let bump = fn(step: i32) -> i32 {
+    counter += step;
+    counter
+};
+println!("{}", add(5));          // 15
+println!("{} {}", bump(2), bump(3)); // mutates the closure's captured copy
+```
+
+- `Copy` captures are copied into the closure environment; non-`Copy` captures are moved into
+  it (the outer binding cannot be used afterwards). The environment is owned by the closure
+  value and its captured values are dropped when the closure is dropped.
+- Mutations inside a closure affect its captured environment copy and persist across calls to
+  that closure; they do not modify the original outer binding. `move fn(...) { ... }` is
+  accepted as a spelling of the same by-value capture semantics.
+- All function values—named function items and closures—use the runtime `IronClosure`
+  representation (invoke function, environment, environment destructor). A named function
+  reference creates a non-owning closure value; a closure with captures allocates its
+  environment and releases it on drop. `fn` values are owning, non-`Copy` values.
+- `std::thread::spawn` accepts capturing closures as well as named functions; closure
+  environments are released after the thread body finishes.
 
 ## 2.7 Structs, methods and classes
 
@@ -689,7 +718,7 @@ fn platform_entry() {}
 | `@test` | Marks a test function for `ironc test` |
 | `@link("lib")` | Links a native library (same as `-l`) |
 | `@no_mangle` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
-| `@derive(...)` | Parsed; derive generation is not implemented |
+| `@derive(...)` | Generates built-in derive support (`Debug`, `Clone`, `Default`, `PartialEq`, `Eq`, `Hash`) |
 | `@repr(C)`, `@repr(packed)` | Parsed; structs already use C layout, packing is not implemented |
 | `@volatile` / `@keep` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
 
@@ -702,13 +731,51 @@ Attributes cannot be written with the old `#[...]` form; the compiler reports a 
 migration error. Attribute arguments use `(...)`, strings, integers, identifiers, paths and
 `key = value` pairs.
 
+### Derive macros
+
+`@derive(...)` on a struct, enum or class requests built-in derive macros:
+
+```rust
+@derive(Debug, Clone, Default, PartialEq, Eq, Hash)
+struct Point {
+    x: i32,
+    name: String,
+    tags: Vec<i32>,
+}
+
+let p = Point { x: 1, name: String::from("a"), tags: vec![2, 3] };
+let q = p.clone();
+let same = p == q;
+let origin = Point::default();
+println!("{:?}", origin);
+```
+
+- `Debug` enables `{:?}` debug formatting for aggregate values.
+- `Clone` provides `.clone()`, which deep-copies owned fields (`String`, `Vec`, nested derived
+  aggregates, arrays, tuples and references). Fields of function/closure, `HashMap`, `dyn` or
+  `any` types are not cloneable yet and produce a diagnostic.
+- `Default` generates `Type::default()`. Primitive fields default to zero/false, `String` to
+  an empty string, `Vec` to empty; struct fields are defaulted recursively, and an enum picks
+  its first variant when all its fields can be defaulted. Generic `Type::default()` needs a
+  concrete type annotation.
+- `PartialEq` / `Eq` enable `==` and `!=` on the derived type, comparing fields/variants
+  recursively (compiler codegen also provides the equality helper used by hash tables).
+- `Hash` is accepted for trait bounds and hash-based collections; hash helpers are generated
+  for concrete field layouts as needed.
+- Unknown derive names, derives on non-type items, and duplicate/incompatible uses produce
+  compile-time diagnostics.
+
 `unsafe { ... }` blocks are parsed and lowered as an explicit boundary marker for foreign or
 raw-pointer code; they do not currently disable or enable ownership/borrow checks. Raw pointer
 operations and `std::mem` allocation remain the programmer's responsibility.
 
-## 2.17 User-defined macros
+## 2.17 User-defined macros and `macro_rules!`
 
-User-defined macros are expression macros with named parameters:
+Iron supports two expression-level macro forms.
+
+### Named-parameter macros
+
+User-defined expression macros with named parameters:
 
 ```rust
 macro square(x) {
@@ -780,8 +847,52 @@ fn main() {
 }
 ```
 
-Macros are expression-level in this version: there are no token-tree/pattern-matching
-`macro_rules!` macros, derive macros, attribute macros or macro-generating items.
+### Token-tree `macro_rules!`
+
+Token-tree/pattern-matching macros use a Rust-style shape:
+
+```rust
+macro_rules! square {
+    ($x:expr) => { $x * $x };
+}
+
+macro_rules! pick {
+    (zero) => { 10 };
+    ($x:expr) => { $x + 1 };
+}
+
+macro_rules! add {
+    ($a:expr, $b:expr) => { $a + $b };
+}
+
+fn main() {
+    println!("{}", square!(3 + 1)); // 16 (expr metavariables are grouped)
+    println!("{}", pick!(zero));    // 10
+    println!("{}", add!(2, 5));     // 7
+}
+```
+
+- Definition: `[pub] macro_rules! name { (pattern) => { template }; ... }`. Each rule has a
+  delimiter group pattern, `=>`, and a delimiter group template; rules are tried in order and
+  the first matching rule expands. Parentheses, brackets and braces are accepted as group
+  delimiters, and groups nest as token trees.
+- Metavariables use `$name:kind` in patterns and `$name` in templates. Supported kinds are
+  `ident`, `expr`, `pat`, `path`, `ty`, `block`, `literal` and `tt`; `$name:expr`
+  substitutions are wrapped in parentheses to preserve precedence when inserted into a
+  template. A template may contain literal tokens, groups and metavariable substitutions.
+- Patterns support literal token matching, nested groups, metavariables and multiple rules.
+  Repetition syntax (`$(...)*`/`$(...),*`) and item-position macro expansion are not yet
+  supported.
+- Invocation uses `name!(...)`, `name![...]`, `name!{...}`, or a module-qualified path, and
+  expands to an expression checked at the call site. Token-tree expansion is call-site
+  resolved and is not hygienic for template-introduced local names; use the named-parameter
+  form or pass values explicitly when hygiene matters. Recursive expansion is rejected and
+  nesting is limited to 8 active expansions.
+- The existing named-parameter `macro name(params) { body }` form remains available and
+  retains its AST-expression substitution, call-by-name evaluation and caller-hygiene rules.
+
+Attribute macros, derive-like user procedural macros, item-generating macros and token-tree
+repetitions are not implemented. Built-in `@derive(...)` macros are described in Section 2.16.
 
 ## 2.18 Syntax changes
 
@@ -820,17 +931,19 @@ A type is **owning** (needs a destructor) if it is, or contains:
 | `Vec<T>` | heap array | drop every live element, free the array |
 | `HashMap<K, V>` | entry table | drop occupied keys/values, free table |
 | `any` | may own a `String` | free the string payload if the tag is `String` |
+| `fn(...) -> ...` closure value | optional heap environment | run captured destructors, free environment |
 | tuple / array | elements | drop each element |
 | struct | fields | drop fields in order |
 | enum | active variant | switch on tag, drop active variant fields |
 | struct/enum with custom `Drop` | custom destructor | call `drop(&mut self)`, then drop fields |
 
 `Copy` types include primitives (`i*`, `u*`, `f*`, `bool`, `char`, `()` and `!`), `&str`,
-references (`&T`, `&mut T`), raw pointers, function pointers, `&dyn Trait`, slices and other
-borrowed views (such as `&[T]`), and tuples, arrays, structs and enums whose fields are all
-`Copy` and which have no custom `Drop` implementation. Copying a reference or slice copies only the
-borrowed view; it does not extend the lifetime of the data it points to. `String`, `Vec<T>`,
-`HashMap<K, V>`, `any`, and every type with a `Drop` implementation are owning and not `Copy`.
+references (`&T`, `&mut T`), raw pointers, `&dyn Trait`, slices and other borrowed views (such
+as `&[T]`), and tuples, arrays, structs and enums whose fields are all `Copy` and which have
+no custom `Drop` implementation. Copying a reference or slice copies only the borrowed view;
+it does not extend the lifetime of the data it points to. `String`, `Vec<T>`,
+`HashMap<K, V>`, `any`, function/closure values (`fn(...) -> ...`), and every type with a
+`Drop` implementation are owning and not `Copy`.
 
 Custom destructors are declared with the built-in `Drop` trait:
 
@@ -963,6 +1076,8 @@ Drops emit in reverse declaration order for each lexical scope:
   the destructor observes zeroed storage for them.
 - **Explicit drop**: `drop(value)` / `std::mem::drop(value)` runs the destructor immediately;
   the value is consumed and a moved local is reset so it is not dropped twice.
+- **Closure environments**: dropping a closure value releases its environment and runs
+  destructors for owned captured values; named-function closure values have no environment.
 
 Destructors are generated on demand as functions named `iron_glue_drop_<type>`; custom drop
 methods are monomorphized per concrete type and invoked from that glue. Per-place drop flags,
@@ -1093,7 +1208,8 @@ invalid/double frees are unchecked.
 - `&mut dyn Trait` mutability is not tracked precisely.
 - NLL early release is conservative inside loop bodies (loans survive the loop back-edge).
 - `any` is linear (not `Copy`); pass `&any` to inspect.
-- Closures cannot capture; capturing closures are rejected.
+- Closures capture variables by value only (no by-reference captures); moving a captured
+  non-`Copy` value into a closure invalidates the outer binding.
 - Reference and slice lifetime checking is boundary-based (parameters, returns, methods,
   slice creation and calls); it does not provide full generic lifetime subtyping for arbitrary
   stored references.
@@ -1390,6 +1506,7 @@ implemented yet.
 ironc <root.fe> [OPTIONS]
 ironc test <root.fe> [OPTIONS]
 ironc --analyze-server
+ironc --lsp
 ```
 
 | Option | Description |
@@ -1411,6 +1528,8 @@ ironc --analyze-server
 | `--jobs <N>` | Accepted for compatibility; compilation is single-process |
 | `--clean` | Remove `build/<mode>/` before building |
 | `--verbose` | Print extra build metadata after the progress tree |
+| `--analyze-server` | Start the newline-delimited analyzer JSON protocol server |
+| `--lsp` | Start the standard LSP adapter on stdin/stdout (same as `ironlsp`) |
 | `--version`, `--help` | Version / usage |
 
 `--flag=value` forms are accepted for `--module-path`, `--link-lib`, `--link-path`, and
@@ -1615,6 +1734,69 @@ Inline modules inherit their enclosing file so definitions inside them work.
 Hover and signature help are rendered by the client from the `analyze` model; Go to Definition
 calls the `definition` method.
 
+### `references`, `prepareRename` and `rename`
+
+Requests take the same project/buffer fields and a cursor position:
+
+```json
+{ "id": 4, "method": "references", "root": "...", "file": "D:/app/root.fe", "text": "...",
+  "line": 12, "column": 18, "overrides": {} }
+```
+
+```json
+{ "id": 5, "method": "rename", "root": "...", "file": "D:/app/root.fe", "text": "...",
+  "line": 12, "column": 18, "newName": "greeting", "overrides": {} }
+```
+
+Responses:
+
+```json
+{ "id": 4, "locations": [
+  { "file": "D:/app/models/user.fe", "line": 8, "column": 9,
+    "endLine": 8, "endColumn": 14, "name": "greet", "kind": "method" }
+] }
+```
+
+```json
+{ "id": 5, "edits": [
+  { "file": "D:/app/models/user.fe", "line": 8, "column": 9,
+    "endLine": 8, "endColumn": 14, "newText": "greeting" }
+] }
+```
+
+`prepareRename` returns the identifier range at the cursor plus its current name
+(`{"range": {...}, "name": "greet"}`) or `null`. References include the resolved declaration
+and all recorded usages across project modules; rename returns the corresponding edits after
+validating the new name and rejecting standard-library declarations. Local bindings and
+parameters are tracked per declaration, so shadowed names are renamed independently.
+
+### `semanticTokens`
+
+Request:
+
+```json
+{ "id": 6, "method": "semanticTokens", "root": "...", "file": "...", "text": "...",
+  "overrides": {} }
+```
+
+Response:
+
+```json
+{ "id": 6, "tokens": [
+  { "line": 1, "column": 1, "length": 2, "type": "keyword", "modifiers": [] },
+  { "line": 1, "column": 4, "length": 3, "type": "function", "modifiers": [] }
+] }
+```
+
+Tokens cover keywords, type/function/method/parameter/variable/property/namespace/enum-member/
+macro identifiers, strings, numbers and line/block comments. Positions use 1-based char
+columns; the standard LSP adapter converts them to UTF-16 delta-encoded semantic tokens.
+
+### `format`
+
+`{"id":7,"method":"format","text":"..."}` returns `{"id":7,"text":"<formatted>"}` using the
+same source formatter as `ironfmt`.
+
 ## 6.3 `ironlint`
 
 `ironlint` is built alongside `ironc` and needs no C toolchain.
@@ -1745,6 +1927,15 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
     parameters, fields, functions, methods, types, enum variants, constants, modules, import
     path segments, user-defined macro calls and declaration identifiers themselves, across
     files and inline modules. Placing the cursor on a declaration identifier selects it.
+  - *Find References / Rename*: `Shift+F12` lists declaration and usages across project files;
+    `F2` renames locals, parameters, fields, functions, methods, types, variants, modules,
+    macros and other resolved symbols across files (shadowed locals are handled independently).
+  - *Semantic tokens*: full-document semantic highlighting for keywords, types, functions,
+    methods, parameters, variables, properties, namespaces, enum members, macros, strings,
+    numbers and comments, layered over the TextMate grammar.
+  - *Formatting*: `Format Document` runs the analyzer's `ironfmt` formatter and replaces the
+    buffer with normalized indentation/spacing while preserving comments, strings and macro
+    token trees.
 - **Commands** (Command Palette → "Iron" or editor context menu): **Analyze File**,
   **Restart Analyzer Server**, **Check Program** (`ironc --check`), **Build (release)**
   (`ironc --release`), **Build and Run** (`ironc --run`). Compiler commands run in an "Iron"
@@ -1785,9 +1976,47 @@ analyzer server so there is one analysis path.)
    - **Copy**: copy `editors/vscode` to `~/.vscode/extensions/iron-language-0.1.0/`.
 
 3. Open any `.fe` file. Hover, completion, signature help, Go to Definition (`F12` /
-   `Ctrl+click`) and diagnostics work as you type;
+   `Ctrl+click`), Find References, Rename, semantic highlighting and formatting work as you
+   type with live diagnostics;
    if `ironc` cannot be started the extension shows a one-time warning and `Iron: Restart
    Analyzer Server` retries after fixing `iron.compilerPath`.
+
+## 6.7 `ironfmt` source formatter
+
+`ironfmt` is built alongside `ironc` and formats Iron source files using a lexer-level token
+pass that preserves comments, strings, char/lifetime tokens and macro token trees:
+
+```bash
+ironfmt src/                 # rewrite all .fe files in place
+ironfmt --check src/         # exit 1 if any file would change
+ironfmt --stdout root.fe     # print formatted source without rewriting
+ironfmt -q src/              # quiet mode (still exits 1 with --check if changed)
+```
+
+Directories are scanned recursively for `.fe` files, skipping `build/`, `target/` and hidden
+directories. The formatter normalizes statement/newline layout, brace indentation (4 spaces),
+operator/argument spacing, struct/enum/when list formatting and blank lines (at most one),
+and is idempotent. It is also available through the analyzer `format` method, the VS Code
+extension's Format Document provider and the LSP adapter's `textDocument/formatting`.
+It does not currently rewrite comments or canonicalize macro token trees beyond whitespace.
+
+## 6.8 Standard LSP adapter (`ironlsp`)
+
+`ironlsp` (or `ironc --lsp`) exposes the compiler/analyzer engine over standard LSP JSON-RPC
+2.0 with `Content-Length` framing on stdin/stdout. It supports:
+
+- `initialize` / `initialized` / `shutdown` / `exit`, full-document sync
+  (`textDocument/didOpen`, `didChange`, `didSave`, `didClose`) and
+  `textDocument/publishDiagnostics`;
+- `textDocument/hover`, `completion`, `signatureHelp`, `definition`, `references`,
+  `prepareRename`, `rename`, `semanticTokens/full` and `formatting`;
+- workspace root discovery from `rootUri`/`rootPath`/`workspaceFolders` and optional
+  `initializationOptions.modulePaths`.
+
+The adapter uses the same in-memory open-document overrides and module search paths as the
+analyzer server; unsaved buffers are analyzed directly. Clients that want the richer Iron
+semantic model can still use `ironc --analyze-server`; standard editors can launch
+`ironlsp` directly on stdio and use the LSP capabilities directly.
 
 ---
 
@@ -1830,8 +2059,9 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
 - **Parser**: recursive descent with Pratt expressions; `if let`/`while let` desugar to
   `when`/`loop`; `when` expressions, `extend`/`extend ... with ...` blocks, `@` attributes,
   `fn(...) { ... }` closures, `extern "C" {}` blocks, `extern "C" fn` definitions, `class`
-  blocks and `macro name(params) { body }` items. Old `match`, `impl`, `#[...]` and `|...|`
-  forms produce targeted migration diagnostics.
+  blocks, `macro name(params) { body }` expression macros and token-tree `macro_rules!`
+  definitions/invocations. Old `match`, `impl`, `#[...]` and `|...|` forms produce targeted
+  migration diagnostics.
 - **Module resolver**: root-file model, `name.fe` / `name/mod.fe` candidates in declaring
   dir + search paths, duplicate/circular detection, embedded `std` modules, in-memory
   overrides for the analyzer server. Module nodes keep their source text for editor tooling.
@@ -1841,17 +2071,21 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   via unification + trait-bound checks; checks bodies and lowers to TIR; checks patterns and
   exhaustiveness; tracks per-place moves and drop flags (`Forget` / `ForgetPlace` resets
   after consuming statements, partial field moves, conditional branch state merging),
-  NLL/field-precise loans with reference-origin and lifetime checks, expands user-defined
-  macros at call sites (AST parameter placeholders lowered in the caller context, body names
-  resolved in the macro's module, cycle/nesting guards), and records semantic info
+  NLL/field-precise loans with reference-origin and lifetime checks, expands both
+  named-parameter macros (AST placeholder frames) and token-tree `macro_rules!` rules
+  (token substitution parsed as expressions with cycle/nesting guards), collects
+  `@derive(...)` traits and checks closure captures, and records semantic info
   (hovers, bindings with scopes, expression types, call signatures, project items, concrete
   type members, enum variants, definition bindings). `check_detailed` returns partial semantic
   info even on error.
 - **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, ForgetPlace, Assign, If, While, Loop,
   ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}` plus an internal
   `Keep` marker for `@volatile` locals that is removed after optimization. Built-in
-  operations have dedicated `TExpr` variants. Every function, struct/enum, extern and global
-  records its originating source unit, and the IR is serializable for per-file caching.
+  operations have dedicated `TExpr` variants, including closure literals/environment fields,
+  named function references, derived Clone/Default/Equality operations and collection helpers.
+  `Program.closures` carries generated environment layouts. Every function, struct/enum,
+  extern and global records its originating source unit, and the IR is serializable for
+  per-file caching (`CACHE_MAGIC` bumped for closure/derive metadata).
 - **IR cache and optimizer** (`ir.rs`): splits TIR into per-file units stored as
   `build/<mode>/.iron-cache/ir/<hash>.ir` keyed by source and configuration fingerprints,
   reuses cached units with matching IR hashes, and merges units back into a `Program` before
@@ -1869,24 +2103,34 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
     `@volatile` / `@keep` or owning values with possible destructors.
 - **C backend**: emits the required runtime/standard C headers, type definitions in dependency order
   (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
-  hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
-  glue `iron_glue_drop_<type>`, formatting/debug helpers, vtable thunks/tables, slice casts),
-  function bodies, `main` wrapper (or test dispatcher). Owns the drop-scope stack, loop exit
-  drops, `when` subject cleanup, assignment drops and `break`/`continue`/`return` unwinding.
-  Release optimizations: macOS/Linux `-O3 -flto`, MSVC `/O2 /GL` + `/LTCG`; inlined Vec push
-  capacity check, pointer-based Vec index, no dead unit statements.
+  hash/eq helpers, closure environment structs and env-first thunks, function-reference
+  thunks, indirect-call helpers, derived clone/default/equality helpers, extern prototypes,
+  globals, function prototypes, generated helpers (drop glue `iron_glue_drop_<type>`,
+  formatting/debug helpers, vtable thunks/tables, slice casts), function bodies, `main` or
+  test dispatcher. Function values use the `IronClosure` value from `ironrt.h`. Owns the
+  drop-scope stack, loop exit drops, `when` subject cleanup, assignment drops and
+  `break`/`continue`/`return` unwinding. Release optimizations: macOS/Linux `-O3 -flto`,
+  MSVC `/O2 /GL` + `/LTCG`; inlined Vec push capacity check, pointer-based Vec index, no dead
+  unit statements.
 - **Runtime (`ironrt`)**: `memory.c` (allocator + vector growth + optional leak tracking under
   `IRON_TRACK_ALLOC`; `std::mem::alloc/free` wrap `iron_alloc`/`iron_free`), `strings.c`
   (IronStr/IronString, formatting, search/trim/case, debug escaping, C-string view), `io.c`,
   `panic.c`, `any.c` (tagged values + drop), `platform.c` (low-level OS/file-stream, env, time
-  and thread primitives: Win32 and POSIX paths). Standard library logic lives in `std/*.fe`;
-  JSON, marshaling, UTF-8/UTF-16 conversion, line input, env arguments/variables, process exit
-  and high-level filesystem operations use `extern "C"` interop over these thin primitives.
-  Without `--leak-check`, the allocator does no header or liveness validation; `std::mem`
-  pointers are entirely caller-managed.
+  and thread primitives: Win32 and POSIX paths; threads accept `IronClosure` and release
+  captured environments). `IronClosure` is defined in `ironrt.h`. Standard library logic
+  lives in `std/*.fe`; JSON, marshaling, UTF-8/UTF-16 conversion, line input, env
+  arguments/variables, process exit and high-level filesystem operations use `extern "C"`
+  interop over these thin primitives. Without `--leak-check`, the allocator does no header or
+  liveness validation; `std::mem` pointers are entirely caller-managed.
 - **Analyzer server** (`analyzer.rs`, `json.rs`): persistent JSON-lines process implementing
-  `analyze`, `complete` and `definition` using the compiler front end with in-memory overrides
-  and patched completion text.
+  `analyze`, `complete`, `definition`, `references`, `prepareRename`, `rename`,
+  `semanticTokens` and `format` using the compiler front end with in-memory overrides,
+  caller/callee spans and patched completion text.
+- **Formatter** (`formatter.rs`, `bin/ironfmt.rs`): token-based comment-preserving source
+  formatter shared by `ironfmt`, the analyzer `format` method and the LSP adapter.
+- **LSP adapter** (`lsp.rs`, `bin/ironlsp.rs`, also `ironc --lsp`): standard JSON-RPC 2.0
+  server with diagnostics, hover, completion, signature help, definition, references,
+  prepareRename/rename, semantic tokens and formatting.
 - **Linter** (`linter.rs`): AST-only rules + CLI; also called by the analyzer server for the
   active buffer.
 
@@ -1934,10 +2178,18 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
   `...` functions, `extern "C" fn` exports (`@no_mangle` disables mangling only), `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.
-- Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
-  (hover/completion/signature/definition model + patched completion), VS Code extension with
-  live diagnostics, IntelliSense, Go to Definition (`F12`/`Ctrl+click`), snippets and
-  commands.
+- Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, `ironfmt` source
+  formatter, `ironlsp`/`ironc --lsp` standard LSP adapter, benchmarks, analyzer server
+  (hover/completion/signature/definition/references/rename/semanticTokens/format model),
+  VS Code extension with live diagnostics, IntelliSense, Go to Definition, Find References,
+  Rename, semantic highlighting, formatting, snippets and commands.
+- Closures: named, anonymous and capturing `fn(...) { ... }` values with by-value captured
+  environments, owned/dropped capture storage, mutable closure-local state and `std::thread`
+  support; named functions and closures share the `IronClosure` callable representation.
+- Macros and derives: named-parameter expression macros (`macro name(params) { body }`) and
+  token-tree `macro_rules!` rules with literal/group/metavariable matching and token
+  substitution; built-in `@derive(Debug, Clone, Default, PartialEq, Eq, Hash)` support with
+  generated clone/default/equality code and diagnostics for unsupported derives.
 - User-defined expression macros: `[pub] macro name(params) { body }`, invoked as
   `name!(args)`/`module::name!(args)`, imported with `use`, checked and monomorphized per call
   site, hygienic with respect to caller locals, with recursion/nesting guards, module-scoped
@@ -1954,26 +2206,32 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 ## Known limitations
 
 1. Panics abort without unwinding, so destructors do not run for values live at the panic
-   point; capturing closures and `async`/`await` are unsupported; struct update syntax is not
-   allowed on `Drop` types.
+   point; `async`/`await` is unsupported; struct update syntax is not allowed on `Drop` types.
+   Capturing closures capture by value (not by reference) and do not support capturing
+   borrowed references with lifetime checking beyond their source scope.
 2. `i128`/`u128` not supported by the MSVC backend; Iron-level optimization is limited to
    dead-code elimination, redundant-code elimination (unreachable statements, constant branch
    and expression folding, unused pure locals) and codegen fast paths; there is no Iron-level
    loop optimizer or inliner before the C compiler's LTO.
 3. Incremental builds cache per-file IR and skip the checker when no inputs changed, but type
-   checking is still whole-program whenever a source file changes. No package manager,
-   formatter, or semantic LSP (the VS Code extension uses the analyzer server directly).
+   checking is still whole-program whenever a source file changes. No package manager. The
+   formatter is token-based rather than AST-based and does not reflow comments; LSP coverage
+   focuses on diagnostics, completion, hover, signature help, navigation, rename, semantic
+   tokens and full-document formatting.
 4. C interop lacks C macro invocation, direct header struct import, C++ interop, and generated
    C headers; variadic extern calls accept only Copy scalar/pointer extra arguments.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
 7. `std` is compact: prelude, fs, io, env, time, process, thread, json, marshal, mem; no networking/HTTP/async, crypto, regex, logging, CLI or database modules.
-8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
-   `macro_rules!`, derives or attribute macros; parameters evaluate once per use; macro
-   bodies are hygienic with respect to caller locals (pass values as arguments); recursive
-   expansion is rejected and nesting is capped at 8 active expansions. Built-in/prelude `std`
-   modules have no source file, so Go to Definition is unavailable for them.
+8. Named-parameter macros are expression-level and call-by-name; token-tree `macro_rules!`
+   supports literal/group/metavariable matching and multiple rules but not repetition
+   (`$(...)*`) or item-position expansions, and token-tree expansion resolves template names
+   at the call site without full hygiene. Attribute macros and user procedural/derive macros
+   are unsupported; built-in `@derive` supports Debug, Clone, Default, PartialEq, Eq and Hash
+   with the field-type limits documented in Section 2.16. Recursive expansion is rejected and
+   nesting is capped at 8 active expansions. Built-in/prelude `std` modules have no source
+   file, so Go to Definition is unavailable for them.
 9. `std::mem::alloc/free` are raw unchecked operations: the compiler does not enforce
    lifetimes, bounds, initialization, or use-after-free/double-free safety for those pointers
    (invalid frees and leaks are only diagnosed in `--leak-check` builds). `unsafe { ... }` is
@@ -1982,11 +2240,11 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 ## Roadmap
 
 1. Unwinding destructors on panic (currently abort-on-panic by design).
-2. Capturing closures and async runtime.
+2. `async` runtime and richer closure capture modes (by-reference captures).
 3. Generated C headers for exported APIs and richer C interop helpers.
-4. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
-   analyzer features (rename, find references, semantic tokens) and a standard LSP adapter over
-   the analyzer server.
+4. Macro repetition/pattern syntax, user-defined derive/procedural macros, formatter/AST
+   reflow refinements and additional LSP features (incremental sync, code actions, call
+   hierarchy).
 5. Larger standard library: networking, HTTP, crypto, regex, logging, CLI and database modules.
 
 ---

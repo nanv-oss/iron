@@ -32,7 +32,7 @@ jobs:
       - name: Package Linux binaries
         run: |
           mkdir -p dist/ironc-linux-x86_64
-          cp target/release/ironc target/release/ironlint dist/ironc-linux-x86_64/
+          cp target/release/ironc target/release/ironlint target/release/ironfmt target/release/ironlsp dist/ironc-linux-x86_64/
           cp -r runtime dist/ironc-linux-x86_64/
           cp README.md LICENSE IRONBOOK.md dist/ironc-linux-x86_64/
           tar -czf dist/ironc-linux-x86_64.tar.gz -C dist ironc-linux-x86_64
@@ -70,7 +70,7 @@ jobs:
           $stage = "dist/ironc-windows-x86_64"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/ironc.exe, target/release/ironlint.exe, README.md, LICENSE, IRONBOOK.md -Destination $stage
+          Copy-Item target/release/ironc.exe, target/release/ironlint.exe, target/release/ironfmt.exe, target/release/ironlsp.exe, README.md, LICENSE, IRONBOOK.md -Destination $stage
           Copy-Item runtime -Destination $stage -Recurse
           Compress-Archive -Path $stage -DestinationPath "dist/ironc-windows-x86_64.zip" -Force
       - name: Package VS Code extension

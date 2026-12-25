@@ -1,7 +1,7 @@
 {
   "name": "iron-language",
   "displayName": "Iron",
-  "description": "Iron (.fe) language support: syntax highlighting, diagnostics, IntelliSense, Go to Definition, build/run commands and snippets.",
+  "description": "Iron (.fe) language support: syntax highlighting, diagnostics, IntelliSense, Go to Definition, references, rename, semantic tokens, formatting, build/run commands and snippets.",
   "version": "0.1.0",
   "publisher": "iron-lang",
   "license": "MIT",

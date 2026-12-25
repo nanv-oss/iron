@@ -6,7 +6,8 @@
 //     on open, on save and debounced while typing.
 //   - IntelliSense: hover (variables, functions, methods, fields), completion
 //     (locals, project items, keywords, members after `.`, enum variants after
-//     `::`), signature help, and Go to Definition (F12 / Ctrl+click).
+//     `::`), signature help, Go to Definition (F12 / Ctrl+click), references,
+//     rename, semantic tokens and document formatting.
 //   - Commands: lint/analyze, check, build (release), run, restart server.
 //   - Status bar summary of errors/warnings for the active Iron file.
 //
