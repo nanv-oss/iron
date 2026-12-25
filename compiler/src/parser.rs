@@ -423,13 +423,14 @@ impl Parser {
                 variadic = true;
                 break;
             }
-            if let Some(receiver) = self.parse_receiver()? {
+            if let Some((receiver, lifetime)) = self.parse_receiver()? {
                 let span = self.peek_span();
                 params.push(Param {
                     name: Ident::new("self", span),
                     ty: None,
                     default: None,
                     receiver: Some(receiver),
+                    receiver_lifetime: lifetime,
                 });
             } else {
                 let _mutable = self.eat(&TokenKind::KwMut);
@@ -449,6 +450,7 @@ impl Parser {
                     ty,
                     default,
                     receiver: None,
+                    receiver_lifetime: None,
                 });
             }
             if !self.eat(&TokenKind::Comma) {
@@ -460,7 +462,7 @@ impl Parser {
     }
 
     /// Detect `self`, `mut self`, `&self`, `&mut self`, `&'a self`.
-    fn parse_receiver(&mut self) -> Result<Option<Receiver>> {
+    fn parse_receiver(&mut self) -> Result<Option<(Receiver, Option<String>)>> {
         let lookahead_self = |p: &Parser, offset: usize| {
             let mut i = offset;
             if matches!(p.peek_at(i), TokenKind::KwMut) {
@@ -473,25 +475,31 @@ impl Parser {
         };
         if self.at(&TokenKind::KwSelf) {
             self.bump();
-            return Ok(Some(Receiver::Value));
+            return Ok(Some((Receiver::Value, None)));
         }
         if self.at(&TokenKind::KwMut) && matches!(self.peek_at(1), TokenKind::KwSelf) {
             self.bump();
             self.bump();
-            return Ok(Some(Receiver::Value));
+            return Ok(Some((Receiver::Value, None)));
         }
         if self.at(&TokenKind::Amp) && lookahead_self(self, 1) {
             self.bump();
             let mutable = self.eat(&TokenKind::KwMut);
-            if matches!(self.peek(), TokenKind::Lifetime(_)) {
+            let lifetime = if let TokenKind::Lifetime(name) = self.peek().clone() {
                 self.bump();
-            }
-            self.expect(&TokenKind::KwSelf)?;
-            return Ok(Some(if mutable {
-                Receiver::RefMut
+                Some(name)
             } else {
-                Receiver::Ref
-            }));
+                None
+            };
+            self.expect(&TokenKind::KwSelf)?;
+            return Ok(Some((
+                if mutable {
+                    Receiver::RefMut
+                } else {
+                    Receiver::Ref
+                },
+                lifetime,
+            )));
         }
         Ok(None)
     }
@@ -502,10 +510,10 @@ impl Parser {
             return Ok(generics);
         }
         while !self.at(&TokenKind::Gt) && !self.at_eof() {
-            if let TokenKind::Lifetime(_) = self.peek() {
-                // Lifetimes are parsed and accepted, but not tracked by the
-                // current borrow checker.
+            if let TokenKind::Lifetime(name) = self.peek().clone() {
+                let span = self.peek_span();
                 self.bump();
+                generics.lifetimes.push(Ident::new(name, span));
                 if self.eat(&TokenKind::Colon) {
                     while self.path_starts() {
                         let _ = self.parse_path()?;

@@ -476,6 +476,8 @@ pub struct Param {
     pub ty: Option<TypeExpr>,
     pub default: Option<Expr>,
     pub receiver: Option<Receiver>,
+    /// Explicit lifetime on `&'a self` / `&'a mut self`, if any.
+    pub receiver_lifetime: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +489,7 @@ pub enum Receiver {
 
 #[derive(Debug, Clone, Default)]
 pub struct Generics {
+    pub lifetimes: Vec<Ident>,
     pub params: Vec<GenericParam>,
     pub where_clause: Vec<WherePredicate>,
 }

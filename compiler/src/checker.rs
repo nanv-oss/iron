@@ -254,11 +254,61 @@ struct Instance {
     receiver: Option<Receiver>,
     self_ty: Option<Ty>,
     decl: FnDecl,
+    /// Lifetime parameters inherited from the enclosing impl block.
+    impl_lifetimes: Vec<String>,
     is_test: bool,
     no_mangle: bool,
     exported: bool,
     volatile: bool,
     path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum MoveState {
+    #[default]
+    Live,
+    MaybeMoved,
+    Moved,
+}
+
+fn merge_move_states(a: MoveState, b: MoveState) -> MoveState {
+    match (a, b) {
+        (MoveState::Moved, _) | (_, MoveState::Moved) => MoveState::Moved,
+        (MoveState::MaybeMoved, _) | (_, MoveState::MaybeMoved) => MoveState::MaybeMoved,
+        _ => MoveState::Live,
+    }
+}
+
+fn merge_branch_move_states(a: MoveState, b: MoveState) -> MoveState {
+    if a == b {
+        a
+    } else {
+        MoveState::MaybeMoved
+    }
+}
+
+fn paths_overlap(a: &[usize], b: &[usize]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RefOrigin {
+    /// Borrows a local place in the current function.
+    Local(String, Vec<usize>),
+    /// Borrows through a function/method parameter with this lifetime label.
+    Param(String),
+    /// String literal, raw pointer/extern data, or static data.
+    Static,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LifetimeInfo {
+    declared: HashSet<String>,
+    /// Lifetime label for each declaration parameter (including receiver).
+    param_labels: Vec<Option<String>>,
+    /// Resolved label for a returned reference-bearing type.
+    ret_label: Option<String>,
+    ret_ref_like: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,15 +318,64 @@ struct LocalVar {
     source: String,
     ty: Ty,
     mutable: bool,
-    moved: bool,
+    /// Ownership state for this local and its field/tuple subplaces.
+    /// An absent path is live; paths use struct/tuple field indices.
+    place_states: HashMap<Vec<usize>, MoveState>,
+    /// Reference provenance when this local holds a reference/string view.
+    origins: Vec<RefOrigin>,
     /// Declaration span of the variable's name for go-to-definition.
     def_span: Span,
+}
+
+impl LocalVar {
+    fn place_state(&self, path: &[usize]) -> MoveState {
+        let mut state = MoveState::Live;
+        for (moved_path, moved_state) in &self.place_states {
+            if paths_overlap(moved_path, path) {
+                state = merge_move_states(state, *moved_state);
+            }
+        }
+        state
+    }
+
+    fn whole_state(&self) -> MoveState {
+        self.place_states
+            .get(&Vec::new())
+            .copied()
+            .unwrap_or(MoveState::Live)
+    }
+
+    fn exact_state(&self, path: &[usize]) -> MoveState {
+        self.place_states
+            .get(path)
+            .copied()
+            .unwrap_or(MoveState::Live)
+    }
+
+    fn mark_moved(&mut self, path: &[usize]) {
+        self.place_states
+            .retain(|p, _| !(p.len() >= path.len() && &p[..path.len()] == path));
+        self.place_states.insert(path.to_vec(), MoveState::Moved);
+    }
+
+    fn mark_live(&mut self, path: &[usize]) {
+        self.place_states
+            .retain(|p, _| !(p.len() >= path.len() && &p[..path.len()] == path));
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingMove {
+    root: String,
+    path: Vec<usize>,
+    ty: Ty,
 }
 
 /// An active borrow of a local variable.
 #[derive(Clone, Debug)]
 struct Loan {
     target: String,
+    path: Vec<usize>,
     mutable: bool,
     /// Local that stores the reference, if any. Temporary borrows have no
     /// holder and end with the enclosing statement.
@@ -303,7 +402,20 @@ struct FnState {
     loans: Vec<Loan>,
     /// Locals moved since the last statement boundary; they are zeroed right
     /// after the consuming statement so drops never double-free.
-    pending_moves: Vec<(String, Ty)>,
+    pending_moves: Vec<PendingMove>,
+    /// Nonzero while lowering the base of a field/tuple place without
+    /// rejecting partially moved siblings.
+    place_base_depth: usize,
+    /// Nonzero while lowering the target of an assignment.
+    lvalue_depth: usize,
+    /// Last source byte offset where each bare local name is used (for NLL).
+    last_uses: HashMap<String, usize>,
+    /// Lifetime signature metadata of the function currently being checked.
+    lifetime_info: LifetimeInfo,
+    /// Provenance of reference-producing call expressions, keyed by span.
+    call_origins: HashMap<(usize, usize), Vec<RefOrigin>>,
+    /// Provenance of compiler temporaries that hold references.
+    temp_origins: HashMap<String, Vec<RefOrigin>>,
     /// Source span of each active lexical scope (parallel to `scopes`).
     scope_spans: Vec<Span>,
     /// Deferred action bodies for the enclosing function/closure.
@@ -1417,6 +1529,9 @@ impl Checker {
                 init: Some(e),
                 owned: true,
             });
+            self.cur
+                .temp_origins
+                .insert(tmp.clone(), vec![RefOrigin::Local(tmp.clone(), Vec::new())]);
             Ok(TExpr::new(TExprKind::Var(tmp), ty, span))
         } else {
             Ok(e)
@@ -2277,6 +2392,13 @@ impl Checker {
             receiver: None,
             self_ty: None,
             decl: base.decl.clone(),
+            impl_lifetimes: base
+                .decl
+                .generics
+                .lifetimes
+                .iter()
+                .map(|l| l.name.clone())
+                .collect(),
             is_test: base.is_test,
             no_mangle: base.no_mangle,
             exported: base.exported,
@@ -2328,6 +2450,13 @@ impl Checker {
             receiver: m.receiver,
             self_ty: Some(m.self_ty.clone()),
             decl: m.method.clone(),
+            impl_lifetimes: m
+                .impl_block
+                .generics
+                .lifetimes
+                .iter()
+                .map(|l| l.name.clone())
+                .collect(),
             is_test: false,
             no_mangle: false,
             exported: false,
@@ -2358,6 +2487,9 @@ impl Checker {
             .body
             .as_ref()
             .ok_or_else(|| Diagnostic::error("function has no body", inst.decl.name.span))?;
+        let lifetime_info = self.lifetime_info_for(&inst.decl, &inst.impl_lifetimes)?;
+        let mut last_uses = HashMap::new();
+        collect_last_uses_block(body, &mut last_uses, false);
         self.cur = FnState {
             module: inst.module.clone(),
             semantic_module: None,
@@ -2371,6 +2503,12 @@ impl Checker {
             capture_boundary: None,
             loans: Vec::new(),
             pending_moves: Vec::new(),
+            place_base_depth: 0,
+            lvalue_depth: 0,
+            last_uses,
+            lifetime_info: lifetime_info.clone(),
+            call_origins: HashMap::new(),
+            temp_origins: HashMap::new(),
             scope_spans: vec![body.span],
             defers: Vec::new(),
             in_defer: 0,
@@ -2386,6 +2524,9 @@ impl Checker {
                 .map(|p| p.name.span)
                 .unwrap_or(body.span);
             let c_name = self.declare_local(name, ty.clone(), true, param_span);
+            if let Some(Some(label)) = lifetime_info.param_labels.get(index) {
+                self.set_local_origins(&c_name, vec![RefOrigin::Param(label.clone())]);
+            }
             self.record_binding_at(name, ty, false, param_span, true);
             self.record_hover(
                 param_span,
@@ -2403,6 +2544,7 @@ impl Checker {
         let mut block = self.lower_block(body, Some(&inst.ret))?;
         if let Some(tail) = block.tail.take() {
             let coerced = self.coerce_expr(*tail, &inst.ret, body.span)?;
+            self.check_return_lifetime(&coerced, body.span)?;
             if inst.ret == Ty::Unit || coerced.ty.is_never() {
                 block.stmts.push(TStmt::Expr(coerced));
             } else {
@@ -2864,7 +3006,8 @@ impl Checker {
             source: source.to_string(),
             ty,
             mutable,
-            moved: false,
+            place_states: HashMap::new(),
+            origins: Vec::new(),
             def_span,
         };
         if let Some(scope) = self.cur.scopes.last_mut() {
@@ -2886,61 +3029,133 @@ impl Checker {
         None
     }
 
+    fn place_path_from_expr(e: &TExpr) -> Option<(String, Vec<usize>)> {
+        match &e.kind {
+            TExprKind::Var(name) => Some((name.clone(), Vec::new())),
+            TExprKind::Field { base, index } | TExprKind::TupleField { base, index } => {
+                let (root, mut path) = Self::place_path_from_expr(base)?;
+                path.push(*index);
+                Some((root, path))
+            }
+            _ => None,
+        }
+    }
+
+    fn field_type_at_path(&self, ty: &Ty, index: usize) -> Option<Ty> {
+        match ty {
+            Ty::Tuple(items) => items.get(index).cloned(),
+            Ty::Adt { base, args } => {
+                let key = ty.adt_key_of()?;
+                if let Some(def) = self.struct_defs.get(&key) {
+                    return def.fields.get(index).map(|(_, t)| t.clone());
+                }
+                if let Some(def) = self.enum_defs.get(&key) {
+                    // Enum fields are only moved through match subjects.
+                    let _ = def;
+                }
+                let _ = (base, args);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn path_crosses_custom_drop(&self, ty: &Ty, path: &[usize]) -> bool {
+        let mut current = ty.clone();
+        for &idx in path {
+            if let Ty::Adt { base, .. } = &current {
+                if self.custom_drop_bases.contains(base) {
+                    return true;
+                }
+            }
+            let Some(next) = self.field_type_at_path(&current, idx) else {
+                return true;
+            };
+            current = next;
+        }
+        false
+    }
+
+    fn check_place_state(&self, root: &str, path: &[usize], span: Span) -> Result<()> {
+        let Some(local) = self.lookup_local_by_c(root) else {
+            return Ok(());
+        };
+        match local.place_state(path) {
+            MoveState::Live => Ok(()),
+            MoveState::Moved => Err(Diagnostic::error(
+                format!("use of moved value `{}`", self.source_name_for(root)),
+                span,
+            )),
+            MoveState::MaybeMoved => Err(Diagnostic::error(
+                format!(
+                    "use of possibly moved value `{}`",
+                    self.source_name_for(root)
+                ),
+                span,
+            )),
+        }
+    }
+
     /// Mark the value as moved if it is (or contains) a non-Copy local.
     fn consume_value(&mut self, e: &TExpr) -> Result<()> {
         match &e.kind {
-            TExprKind::Var(name) => {
-                let ty = self.lookup_local_by_c(name).map(|l| l.ty.clone());
-                if let Some(ty) = ty {
-                    if self.needs_drop(&ty) || !self.is_copy_ty(&ty) {
-                        if !self.is_copy_ty(&ty) {
-                            if self.cur.loans.iter().any(|l| &l.target == name) {
-                                return Err(Diagnostic::error(
-                                    format!(
-                                        "cannot move `{}` while it is borrowed",
-                                        self.source_name_for(name)
-                                    ),
-                                    e.span,
-                                ));
-                            }
-                            if let Some(local) = self.lookup_local_by_c_mut(name) {
-                                local.moved = true;
-                            }
-                            self.cur.pending_moves.push((name.clone(), ty));
-                        }
-                    }
+            TExprKind::Var(_)
+            | TExprKind::Field { .. }
+            | TExprKind::TupleField { .. } => {
+                if self.is_copy_ty(&e.ty) {
+                    return Ok(());
                 }
+                let Some((root, path)) = Self::place_path_from_expr(e) else {
+                    return Err(Diagnostic::error(
+                        "cannot move an owned value out of a field or reference; clone it or bind the whole value",
+                        e.span,
+                    ));
+                };
+                let Some(local_ty) = self.lookup_local_by_c(&root).map(|l| l.ty.clone()) else {
+                    if matches!(e.kind, TExprKind::Var(_)) {
+                        return Ok(());
+                    }
+                    return Err(Diagnostic::error(
+                        "cannot move an owned value out of a field or reference; clone it or bind the whole value",
+                        e.span,
+                    ));
+                };
+                if matches!(local_ty, Ty::Ref(..) | Ty::RawPtr(..)) {
+                    return Err(Diagnostic::error(
+                        "cannot move an owned value out of a field or reference; clone it or bind the whole value",
+                        e.span,
+                    ));
+                }
+                self.check_place_state(&root, &path, e.span)?;
+                self.check_move_allowed(&root, &path, e.span)?;
+                if let Some(local) = self.lookup_local_by_c_mut(&root) {
+                    local.mark_moved(&path);
+                }
+                self.cur.pending_moves.push(PendingMove {
+                    root,
+                    path,
+                    ty: e.ty.clone(),
+                });
+                Ok(())
             }
-            TExprKind::Field { .. }
-            | TExprKind::TupleField { .. }
-            | TExprKind::Index { .. }
-            | TExprKind::VecIndex { .. }
-            | TExprKind::Deref(_) => {
+            TExprKind::Index { .. } | TExprKind::VecIndex { .. } | TExprKind::Deref(_) => {
                 if !self.is_copy_ty(&e.ty) {
                     return Err(Diagnostic::error(
                         "cannot move an owned value out of a field or reference; clone it or bind the whole value",
                         e.span,
                     ));
                 }
+                Ok(())
             }
-            TExprKind::StructLit { fields, .. } => {
-                for (_, f) in fields {
-                    self.consume_value(f)?;
-                }
-            }
-            TExprKind::EnumLit { fields, .. } => {
-                for f in fields {
-                    self.consume_value(f)?;
-                }
-            }
-            TExprKind::Tuple(items) | TExprKind::ArrayLit(items) => {
-                for i in items {
-                    self.consume_value(i)?;
-                }
-            }
-            _ => {}
+            // Aggregate literals already consumed their field expressions when
+            // they were lowered; consuming them again here would treat the
+            // same move as a second use.
+            TExprKind::StructLit { .. }
+            | TExprKind::EnumLit { .. }
+            | TExprKind::Tuple(_)
+            | TExprKind::ArrayLit(_) => Ok(()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether a value of this type owns resources that must be released.
@@ -2968,8 +3183,13 @@ impl Checker {
         }
     }
 
-    fn check_read_allowed(&self, target: &str, span: Span) -> Result<()> {
-        if self.cur.loans.iter().any(|l| l.target == target && l.mutable) {
+    fn check_read_allowed(&self, target: &str, path: &[usize], span: Span) -> Result<()> {
+        if self
+            .cur
+            .loans
+            .iter()
+            .any(|l| l.target == target && l.mutable && paths_overlap(&l.path, path))
+        {
             return Err(Diagnostic::error(
                 format!(
                     "cannot use `{}` while it is mutably borrowed",
@@ -2981,9 +3201,65 @@ impl Checker {
         Ok(())
     }
 
-    fn check_new_loan(&self, target: &str, mutable: bool, span: Span) -> Result<()> {
+    fn check_move_allowed(&self, target: &str, path: &[usize], span: Span) -> Result<()> {
+        if self
+            .cur
+            .loans
+            .iter()
+            .any(|l| l.target == target && paths_overlap(&l.path, path))
+        {
+            return Err(Diagnostic::error(
+                format!(
+                    "cannot move `{}` while it is borrowed",
+                    self.source_name_for(target)
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_write_allowed(&self, target: &str, path: &[usize], span: Span) -> Result<()> {
+        if self
+            .cur
+            .loans
+            .iter()
+            .any(|l| l.target == target && paths_overlap(&l.path, path))
+        {
+            return Err(Diagnostic::error(
+                format!(
+                    "cannot assign to `{}` while it is borrowed",
+                    self.source_name_for(target)
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_mutation_allowed(&self, place: &TExpr, span: Span) -> Result<()> {
+        if let Some((root, path)) = Self::place_path_from_expr(place) {
+            if self.lookup_local_by_c(&root).is_some() {
+                self.check_write_allowed(&root, &path, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_new_loan(
+        &self,
+        target: &str,
+        path: &[usize],
+        mutable: bool,
+        span: Span,
+    ) -> Result<()> {
         if mutable {
-            if let Some(loan) = self.cur.loans.iter().find(|l| l.target == target) {
+            if let Some(loan) = self
+                .cur
+                .loans
+                .iter()
+                .find(|l| l.target == target && paths_overlap(&l.path, path))
+            {
                 return Err(Diagnostic::error(
                     format!(
                         "cannot borrow `{}` as mutable because it is already borrowed as {}",
@@ -2997,7 +3273,7 @@ impl Checker {
             .cur
             .loans
             .iter()
-            .any(|l| l.target == target && l.mutable)
+            .any(|l| l.target == target && l.mutable && paths_overlap(&l.path, path))
         {
             return Err(Diagnostic::error(
                 format!(
@@ -3025,23 +3301,75 @@ impl Checker {
         self.cur.loans.retain(|l| l.holder.is_some());
     }
 
+    fn release_loans_held_by(&mut self, holder: &str) {
+        self.cur
+            .loans
+            .retain(|l| l.holder.as_deref() != Some(holder));
+    }
+
+    /// NLL-style early release: drop loans whose holder will not be used at or
+    /// after `at_pos` (source byte offset). Loans inside loops stay live to
+    /// avoid unsound early release across back-edges.
+    fn release_expired_loans(&mut self, at_pos: usize) {
+        if self.cur.loop_depth > 0 {
+            return;
+        }
+        let last_uses = self.cur.last_uses.clone();
+        let holders: HashMap<String, usize> = self
+            .cur
+            .loans
+            .iter()
+            .filter_map(|l| l.holder.clone())
+            .map(|h| {
+                let source = self
+                    .lookup_local_by_c(&h)
+                    .map(|v| v.source.clone())
+                    .unwrap_or_else(|| h.clone());
+                let end = last_uses.get(&source).copied().unwrap_or(0);
+                (h, end)
+            })
+            .collect();
+        self.cur.loans.retain(|l| match &l.holder {
+            Some(h) => holders.get(h).copied().unwrap_or(0) > at_pos,
+            None => true,
+        });
+    }
+
     /// Associate temporary borrows created by a `let` initializer with the
     /// local that stores them.
     fn attach_loans(&mut self, e: &TExpr, holder: &str) {
         match &e.kind {
             TExprKind::Ref { expr, mutable } => {
-                if let Some(root) = root_var(expr) {
+                if let Some((root, path)) = Self::place_path_from_expr(expr) {
                     if let Some(loan) = self
                         .cur
                         .loans
                         .iter_mut()
                         .rev()
-                        .find(|l| l.holder.is_none() && l.target == root && l.mutable == *mutable)
+                        .find(|l| {
+                            l.holder.is_none()
+                                && l.target == root
+                                && l.path == path
+                                && l.mutable == *mutable
+                        })
                     {
                         loan.holder = Some(holder.to_string());
                     }
                 }
                 self.attach_loans(expr, holder);
+            }
+            TExprKind::Var(name) => {
+                let copied: Vec<Loan> = self
+                    .cur
+                    .loans
+                    .iter()
+                    .filter(|l| l.holder.as_deref() == Some(name.as_str()))
+                    .cloned()
+                    .collect();
+                for mut loan in copied {
+                    loan.holder = Some(holder.to_string());
+                    self.cur.loans.push(loan);
+                }
             }
             TExprKind::Tuple(items) => {
                 for i in items {
@@ -3053,6 +3381,28 @@ impl Checker {
                     self.attach_loans(f, holder);
                 }
             }
+            TExprKind::Call { .. }
+            | TExprKind::CallIndirect { .. }
+            | TExprKind::DynCall { .. } => {
+                let origins = self.expr_origins(e);
+                for origin in origins {
+                    if let RefOrigin::Local(root, path) = origin {
+                        let already = self.cur.loans.iter().any(|l| {
+                            l.holder.as_deref() == Some(holder)
+                                && l.target == root
+                                && l.path == path
+                        });
+                        if !already {
+                            self.cur.loans.push(Loan {
+                                target: root,
+                                path,
+                                mutable: false,
+                                holder: Some(holder.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
             TExprKind::EnumLit { fields, .. } => {
                 for f in fields {
                     self.attach_loans(f, holder);
@@ -3060,6 +3410,333 @@ impl Checker {
             }
             _ => {}
         }
+    }
+
+    fn ty_contains_ref(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Str | Ty::Ref(..) => true,
+            Ty::Vec(inner)
+            | Ty::Slice(inner)
+            | Ty::Array(inner, _)
+            | Ty::RawPtr(_, inner) => self.ty_contains_ref(inner),
+            Ty::Tuple(items) => items.iter().any(|t| self.ty_contains_ref(t)),
+            Ty::HashMap(k, v) => self.ty_contains_ref(k) || self.ty_contains_ref(v),
+            Ty::Adt { args, .. } => args.iter().any(|t| self.ty_contains_ref(t)),
+            _ => false,
+        }
+    }
+
+    fn borrow_origins_of_expr(&self, e: &TExpr) -> Vec<RefOrigin> {
+        if let TExprKind::Var(name) = &e.kind {
+            if self.lookup_local_by_c(name).is_none() {
+                if let Some(o) = self.cur.temp_origins.get(name) {
+                    return o.clone();
+                }
+            }
+        }
+        if let Some((root, path)) = Self::place_path_from_expr(e) {
+            if let Some(local) = self.lookup_local_by_c(&root) {
+                if matches!(local.ty, Ty::Ref(..) | Ty::RawPtr(..)) {
+                    if !local.origins.is_empty() {
+                        return local.origins.clone();
+                    }
+                    if matches!(local.ty, Ty::RawPtr(..)) {
+                        return vec![RefOrigin::Static];
+                    }
+                } else {
+                    return vec![RefOrigin::Local(root, path)];
+                }
+            }
+        }
+        let origins = self.expr_origins(e);
+        if !origins.is_empty() {
+            return origins;
+        }
+        if matches!(e.kind, TExprKind::Str(_)) {
+            vec![RefOrigin::Static]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn expr_origins(&self, e: &TExpr) -> Vec<RefOrigin> {
+        if !self.ty_contains_ref(&e.ty) {
+            return Vec::new();
+        }
+        match &e.kind {
+            TExprKind::Ref { expr, .. } => self.borrow_origins_of_expr(expr),
+            TExprKind::Str(_) => vec![RefOrigin::Static],
+            TExprKind::Var(name) => {
+                if let Some(local) = self.lookup_local_by_c(name) {
+                    if !local.origins.is_empty() {
+                        return local.origins.clone();
+                    }
+                }
+                self.cur
+                    .temp_origins
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            TExprKind::Field { base, .. } | TExprKind::TupleField { base, .. } => {
+                if matches!(base.ty, Ty::Ref(..)) || self.ty_contains_ref(&base.ty) {
+                    let origins = self.expr_origins(base);
+                    if !origins.is_empty() {
+                        return origins;
+                    }
+                }
+                if let Some((root, path)) = Self::place_path_from_expr(e) {
+                    if let Some(local) = self.lookup_local_by_c(&root) {
+                        if matches!(local.ty, Ty::Ref(..) | Ty::RawPtr(..)) {
+                            if !local.origins.is_empty() {
+                                return local.origins.clone();
+                            }
+                            return vec![RefOrigin::Static];
+                        }
+                        return vec![RefOrigin::Local(root, path)];
+                    }
+                }
+                Vec::new()
+            }
+            TExprKind::EnumLit { fields, .. } => {
+                let mut out = Vec::new();
+                for f in fields {
+                    merge_ref_origins(&mut out, self.expr_origins(f));
+                }
+                out
+            }
+            TExprKind::StructLit { fields, .. } => {
+                let mut out = Vec::new();
+                for (_, f) in fields {
+                    merge_ref_origins(&mut out, self.expr_origins(f));
+                }
+                out
+            }
+            TExprKind::Tuple(items) | TExprKind::ArrayLit(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    merge_ref_origins(&mut out, self.expr_origins(item));
+                }
+                out
+            }
+            TExprKind::Call { .. }
+            | TExprKind::CallIndirect { .. }
+            | TExprKind::DynCall { .. } => self
+                .cur
+                .call_origins
+                .get(&(e.span.start, e.span.end))
+                .cloned()
+                .unwrap_or_default(),
+            TExprKind::Deref(inner) => self.expr_origins(inner),
+            _ => Vec::new(),
+        }
+    }
+
+    fn set_local_origins(&mut self, c_name: &str, origins: Vec<RefOrigin>) {
+        if let Some(local) = self.lookup_local_by_c_mut(c_name) {
+            local.origins = origins;
+        }
+    }
+
+    fn lifetime_info_for(
+        &self,
+        decl: &FnDecl,
+        extra_lifetimes: &[String],
+    ) -> Result<LifetimeInfo> {
+        let mut declared: HashSet<String> = extra_lifetimes.iter().cloned().collect();
+        for l in &decl.generics.lifetimes {
+            declared.insert(l.name.clone());
+        }
+        let mut explicit = Vec::new();
+        for p in &decl.params {
+            if let Some(l) = &p.receiver_lifetime {
+                explicit.push(l.clone());
+            }
+            if let Some(te) = &p.ty {
+                collect_type_expr_explicit_lifetimes(te, &mut explicit);
+            }
+        }
+        if let Some(ret) = &decl.ret {
+            collect_type_expr_explicit_lifetimes(ret, &mut explicit);
+        }
+        for l in explicit {
+            if l != "static" && !declared.contains(&l) {
+                return Err(Diagnostic::error(
+                    format!("use of undeclared lifetime `'{}'`", l),
+                    decl.name.span,
+                ));
+            }
+        }
+        let mut param_labels: Vec<Option<String>> = Vec::new();
+        for (i, p) in decl.params.iter().enumerate() {
+            let label = if let Some(r) = p.receiver {
+                if r == Receiver::Value {
+                    None
+                } else {
+                    Some(
+                        p.receiver_lifetime
+                            .clone()
+                            .unwrap_or_else(|| format!("$self{}", i)),
+                    )
+                }
+            } else if let Some(te) = &p.ty {
+                if type_expr_contains_ref(te) {
+                    let mut refs = Vec::new();
+                    collect_type_expr_ref_lifetimes(te, &mut refs);
+                    let explicit = refs.into_iter().flatten().next();
+                    Some(explicit.unwrap_or_else(|| format!("$param{}", i)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            param_labels.push(label);
+        }
+        let mut ret_ref_like = false;
+        let mut ret_label = None;
+        if let Some(ret) = &decl.ret {
+            if type_expr_contains_ref(ret) {
+                ret_ref_like = true;
+                let mut refs = Vec::new();
+                collect_type_expr_ref_lifetimes(ret, &mut refs);
+                let explicit = refs.into_iter().flatten().next();
+                let label = if let Some(l) = explicit {
+                    l
+                } else {
+                    let recv_label = decl.params.iter().enumerate().find_map(|(i, p)| {
+                        if p.receiver.is_some() {
+                            param_labels.get(i).and_then(|x| x.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(l) = recv_label {
+                        l
+                    } else {
+                        let mut inputs: Vec<String> =
+                            param_labels.iter().flatten().cloned().collect();
+                        inputs.sort();
+                        inputs.dedup();
+                        if inputs.len() == 1 {
+                            inputs[0].clone()
+                        } else if inputs.is_empty() {
+                            "static".to_string()
+                        } else {
+                            return Err(Diagnostic::error(
+                                "missing lifetime specifier for return reference",
+                                ret.span,
+                            ));
+                        }
+                    }
+                };
+                ret_label = Some(label);
+            }
+        }
+        Ok(LifetimeInfo {
+            declared,
+            param_labels,
+            ret_label,
+            ret_ref_like,
+        })
+    }
+
+    fn call_result_origins(
+        &self,
+        decl: &FnDecl,
+        extra_lifetimes: &[String],
+        args: &[TExpr],
+        ret_ty: &Ty,
+    ) -> Result<Vec<RefOrigin>> {
+        if !self.ty_contains_ref(ret_ty) {
+            return Ok(Vec::new());
+        }
+        let info = self.lifetime_info_for(decl, extra_lifetimes)?;
+        if !info.ret_ref_like {
+            return Ok(Vec::new());
+        }
+        let expected = info.ret_label.clone().unwrap_or_else(|| "static".into());
+        if expected == "static" {
+            return Ok(vec![RefOrigin::Static]);
+        }
+        let mut out = Vec::new();
+        for (i, label) in info.param_labels.iter().enumerate() {
+            if label.as_deref() != Some(expected.as_str()) {
+                continue;
+            }
+            let Some(arg) = args.get(i) else {
+                continue;
+            };
+            let origins = if decl.params[i].receiver.is_some() {
+                self.borrow_origins_of_expr(arg)
+            } else {
+                let direct = self.expr_origins(arg);
+                if !direct.is_empty() {
+                    direct
+                } else {
+                    self.borrow_origins_of_expr(arg)
+                }
+            };
+            merge_ref_origins(&mut out, origins);
+        }
+        if out.is_empty() {
+            out.push(RefOrigin::Static);
+        }
+        Ok(out)
+    }
+
+    fn record_call_origins(&mut self, span: Span, origins: Vec<RefOrigin>) {
+        if !origins.is_empty() {
+            self.cur
+                .call_origins
+                .insert((span.start, span.end), origins);
+        }
+    }
+
+    fn record_temp_origins(&mut self, tmp: &TExpr, origins: Vec<RefOrigin>) {
+        if !origins.is_empty() {
+            if let TExprKind::Var(name) = &tmp.kind {
+                self.cur.temp_origins.insert(name.clone(), origins);
+            }
+        }
+    }
+
+    fn check_return_lifetime(&mut self, e: &TExpr, span: Span) -> Result<()> {
+        if !self.ty_contains_ref(&e.ty) {
+            return Ok(());
+        }
+        let info = self.cur.lifetime_info.clone();
+        if !info.ret_ref_like {
+            return Ok(());
+        }
+        let expected = info.ret_label.clone().unwrap_or_else(|| "static".into());
+        let origins = self.expr_origins(e);
+        for origin in origins {
+            match origin {
+                RefOrigin::Local(root, _) => {
+                    return Err(Diagnostic::error(
+                        format!(
+                            "cannot return reference to local value `{}`: its lifetime ends at function exit",
+                            self.source_name_for(&root)
+                        ),
+                        span,
+                    ));
+                }
+                RefOrigin::Param(label) => {
+                    if expected == "static" || label != expected {
+                        return Err(Diagnostic::error(
+                            format!(
+                                "lifetime mismatch: returning reference with lifetime `'{}'` where `'{}'` is required",
+                                label, expected
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                RefOrigin::Static => {}
+            }
+        }
+        Ok(())
     }
 
     fn lookup_local(&self, name: &str) -> Option<&LocalVar> {
@@ -3103,6 +3780,67 @@ impl Checker {
             Some(h) => live.contains(h),
             None => true,
         });
+    }
+
+    fn snapshot_scopes(&self) -> Vec<HashMap<String, LocalVar>> {
+        self.cur.scopes.clone()
+    }
+
+    fn restore_scopes(&mut self, snapshot: Vec<HashMap<String, LocalVar>>) {
+        self.cur.scopes = snapshot;
+    }
+
+    fn local_in_snapshot<'a>(
+        snapshot: &'a [HashMap<String, LocalVar>],
+        c_name: &str,
+    ) -> Option<&'a LocalVar> {
+        snapshot
+            .iter()
+            .flat_map(|s| s.values())
+            .find(|v| v.c_name == c_name)
+    }
+
+    /// Merge ownership states from multiple branch snapshots into `base`.
+    fn merge_ownership_states(
+        &mut self,
+        base: Vec<HashMap<String, LocalVar>>,
+        branches: &[Vec<HashMap<String, LocalVar>>],
+    ) {
+        self.cur.scopes = base;
+        if branches.is_empty() {
+            return;
+        }
+        for scope in &mut self.cur.scopes {
+            for local in scope.values_mut() {
+                let mut keys: BTreeSet<Vec<usize>> = BTreeSet::new();
+                for branch in branches {
+                    if let Some(v) = Self::local_in_snapshot(branch, &local.c_name) {
+                        for key in v.place_states.keys() {
+                            keys.insert(key.clone());
+                        }
+                    }
+                }
+                let mut merged: HashMap<Vec<usize>, MoveState> = HashMap::new();
+                for key in keys {
+                    let mut state: Option<MoveState> = None;
+                    for branch in branches {
+                        let bstate = Self::local_in_snapshot(branch, &local.c_name)
+                            .and_then(|v| v.place_states.get(&key).copied())
+                            .unwrap_or(MoveState::Live);
+                        state = Some(match state {
+                            None => bstate,
+                            Some(prev) => merge_branch_move_states(prev, bstate),
+                        });
+                    }
+                    if let Some(st) = state {
+                        if st != MoveState::Live {
+                            merged.insert(key, st);
+                        }
+                    }
+                }
+                local.place_states = merged;
+            }
+        }
     }
 
     // -----------------------------------------------------------------
@@ -3496,10 +4234,29 @@ impl Checker {
         format!("{}_{}", prefix, self.counter)
     }
 
-    fn flush_pending_moves(&mut self) {
+    fn take_pending_move_stmts(&mut self) -> Vec<TStmt> {
         let pending = std::mem::take(&mut self.cur.pending_moves);
-        for (name, ty) in pending {
-            self.emit(TStmt::Forget { name, ty });
+        let mut out = Vec::new();
+        for mv in pending {
+            if mv.path.is_empty() {
+                out.push(TStmt::Forget {
+                    name: mv.root,
+                    ty: mv.ty,
+                });
+            } else {
+                out.push(TStmt::ForgetPlace {
+                    root: mv.root,
+                    path: mv.path,
+                    ty: mv.ty,
+                });
+            }
+        }
+        out
+    }
+
+    fn flush_pending_moves(&mut self) {
+        for stmt in self.take_pending_move_stmts() {
+            self.emit(stmt);
         }
     }
 
@@ -3532,6 +4289,12 @@ impl Checker {
         let mut tail = None;
         let count = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
+            let stmt_start = match stmt {
+                Stmt::Let { span, .. } | Stmt::Defer { span, .. } => span.start,
+                Stmt::Expr { expr, .. } => expr.span.start,
+                Stmt::Item(item) => item.span.start,
+            };
+            self.release_expired_loans(stmt_start);
             match stmt {
                 Stmt::Let {
                     attrs,
@@ -3572,6 +4335,13 @@ impl Checker {
             }
         }
         let stmts = self.pop_buf();
+        if let Some(t) = &tail {
+            if let Some(exp) = expected {
+                if self.ty_contains_ref(exp) && self.cur.lifetime_info.ret_ref_like {
+                    self.check_return_lifetime(t, t.span)?;
+                }
+            }
+        }
         self.pop_scope();
         self.cur.pending_moves = saved_pending;
         Ok(TBlock { stmts, tail })
@@ -3643,7 +4413,9 @@ impl Checker {
             }
             Some(t) => {
                 let ty = t.ty.clone();
+                let origins = self.expr_origins(&t);
                 let tmp = self.temp_var(&ty, span);
+                self.record_temp_origins(&tmp, origins);
                 self.consume_value(&t)?;
                 stmts.push(TStmt::Assign {
                     target: tmp.clone(),
@@ -3701,6 +4473,7 @@ impl Checker {
         if !pending && self.is_copy_ty(&e.ty) {
             return Ok(e);
         }
+        let origins = self.expr_origins(&e);
         self.consume_value(&e)?;
         let ty = e.ty.clone();
         let tmp = self.fresh("_val");
@@ -3711,7 +4484,9 @@ impl Checker {
             owned: false,
         });
         self.flush_pending_moves();
-        Ok(TExpr::new(TExprKind::Var(tmp), ty, Span::default()))
+        let tmp_expr = TExpr::new(TExprKind::Var(tmp), ty, Span::default());
+        self.record_temp_origins(&tmp_expr, origins);
+        Ok(tmp_expr)
     }
 
     fn lower_let(
@@ -3752,9 +4527,19 @@ impl Checker {
                 TExpr::new(TExprKind::Var(name), t, span)
             }
         };
-        self.consume_value(&value)?;
+        let partial_root = matches!(
+            &pat.kind,
+            PatKind::Tuple(_) | PatKind::Struct { .. }
+        ) && matches!(&value.kind, TExprKind::Var(name) if self
+            .lookup_local_by_c(name)
+            .map(|l| !matches!(l.ty, Ty::Ref(..) | Ty::RawPtr(..)))
+            .unwrap_or(false));
+        if !partial_root {
+            self.consume_value(&value)?;
+        }
         let value_for_loans = value.clone();
-        self.bind_pattern(pat, value)?;
+        let value_origins = self.expr_origins(&value_for_loans);
+        self.bind_pattern(pat, value, partial_root)?;
         if volatile {
             let mut names = Vec::new();
             pattern_bound_names(pat, &mut names);
@@ -3767,30 +4552,36 @@ impl Checker {
         if let PatKind::Binding { name, .. } = &pat.kind {
             if let Some(local) = self.lookup_local(&name.name).cloned() {
                 self.attach_loans(&value_for_loans, &local.c_name);
+                if !value_origins.is_empty() {
+                    self.set_local_origins(&local.c_name, value_origins.clone());
+                }
                 if uninitialized {
                     // `let x: T;` starts uninitialized: clear it and disarm its
                     // drop flag until an assignment initializes it.
                     let (c_name, ty) = (local.c_name.clone(), local.ty.clone());
                     self.emit(TStmt::Forget { name: c_name, ty });
+                    if let Some(local) = self
+                        .cur
+                        .scopes
+                        .iter_mut()
+                        .rev()
+                        .flat_map(|s| s.values_mut())
+                        .find(|v| v.c_name == local.c_name)
+                    {
+                        local.mark_moved(&[]);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn bind_pattern(&mut self, pat: &Pat, value: TExpr) -> Result<()> {
-        if let Ty::Adt { base, .. } = &value.ty {
-            if self.custom_drop_bases.contains(base)
-                && matches!(pat.kind, PatKind::Struct { .. } | PatKind::TupleStruct { .. })
-            {
-                return self.err(
-                    "cannot destructure a type that implements `Drop`; bind the whole value instead",
-                    pat.span,
-                );
-            }
-        }
+    fn bind_pattern(&mut self, pat: &Pat, value: TExpr, partial_root: bool) -> Result<()> {
         match &pat.kind {
             PatKind::Wild => {
+                if partial_root {
+                    return Ok(());
+                }
                 if self.needs_drop(&value.ty) {
                     let ty = value.ty.clone();
                     let tmp = self.fresh("_discard");
@@ -3809,6 +4600,9 @@ impl Checker {
                 Ok(())
             }
             PatKind::Binding { name, mutable } => {
+                if partial_root {
+                    self.consume_value(&value)?;
+                }
                 let ty = value.ty.clone();
                 let c_name = self.declare_local(&name.name, ty.clone(), *mutable, name.span);
                 self.record_binding_at(&name.name, &ty, *mutable, name.span, false);
@@ -3860,7 +4654,7 @@ impl Checker {
                         ty,
                         pat.span,
                     );
-                    self.bind_pattern(item, field)?;
+                    self.bind_pattern(item, field, partial_root)?;
                 }
                 Ok(())
             }
@@ -3910,8 +4704,11 @@ impl Checker {
                         pat.span,
                     );
                     match subpat {
-                        Some(p) => self.bind_pattern(p, field)?,
+                        Some(p) => self.bind_pattern(p, field, partial_root)?,
                         None => {
+                            if partial_root {
+                                self.consume_value(&field)?;
+                            }
                             let c_name = self.declare_local(&name.name, field.ty.clone(), false, name.span);
                             self.record_binding_at(&name.name, &field.ty, false, name.span, false);
                             self.emit(TStmt::Let {
@@ -3929,7 +4726,7 @@ impl Checker {
                         pat.span,
                     );
                 }
-                if *rest {
+                if *rest && !partial_root {
                     for (idx, (_, fty)) in def.fields.iter().enumerate() {
                         if !seen.contains(&idx) && self.needs_drop(fty) {
                             let field = TExpr::new(
@@ -4106,9 +4903,14 @@ impl Checker {
                 let place = self.ensure_place(e)?;
                 let inner_ty = place.ty.clone();
                 if let Some(root) = root_var(&place) {
-                    self.check_new_loan(&root, *mutable, expr.span)?;
+                    let path = Self::place_path_from_expr(&place)
+                        .filter(|(r, _)| r == &root)
+                        .map(|(_, p)| p)
+                        .unwrap_or_default();
+                    self.check_new_loan(&root, &path, *mutable, expr.span)?;
                     self.cur.loans.push(Loan {
                         target: root,
+                        path,
                         mutable: *mutable,
                         holder: None,
                     });
@@ -4137,9 +4939,15 @@ impl Checker {
                 self.flush_pending_moves();
                 self.release_temp_loans();
                 let cond_stmts = self.pop_buf();
+                let pre_scopes = self.snapshot_scopes();
                 self.cur.loop_depth += 1;
                 let b = self.lower_block(body, None)?;
                 self.cur.loop_depth -= 1;
+                let post_scopes = self.snapshot_scopes();
+                self.merge_ownership_states(
+                    pre_scopes.clone(),
+                    &[pre_scopes.clone(), post_scopes],
+                );
                 if cond_stmts.is_empty() {
                     self.emit(TStmt::While { cond: c, body: b });
                 } else {
@@ -4162,9 +4970,15 @@ impl Checker {
                 Ok(TExpr::new(TExprKind::Unit, Ty::Unit, expr.span))
             }
             ExprKind::Loop { body } => {
+                let pre_scopes = self.snapshot_scopes();
                 self.cur.loop_depth += 1;
                 let b = self.lower_block(body, None)?;
                 self.cur.loop_depth -= 1;
+                let post_scopes = self.snapshot_scopes();
+                self.merge_ownership_states(
+                    pre_scopes.clone(),
+                    &[pre_scopes.clone(), post_scopes],
+                );
                 self.emit(TStmt::Loop { body: b });
                 Ok(TExpr::new(TExprKind::Unit, Ty::Unit, expr.span))
             }
@@ -4269,6 +5083,7 @@ impl Checker {
                     }
                 };
                 if let Some(val) = &v {
+                    self.check_return_lifetime(val, expr.span)?;
                     self.consume_value(val)?;
                     if !self.cur.pending_moves.is_empty()
                         && !val.ty.is_unit()
@@ -4637,19 +5452,52 @@ impl Checker {
         value: &Expr,
         span: Span,
     ) -> Result<TExpr> {
+        self.cur.lvalue_depth += 1;
+        let target_res = self.lower_expr(target, None);
+        self.cur.lvalue_depth -= 1;
+        let t = target_res?;
+        if !self.place_is_mutable(&t) {
+            return self.err("cannot assign to an immutable place", target.span);
+        }
+        let target_path = Self::place_path_from_expr(&t);
         if op.is_none() {
-            // Assigning to a whole variable reinitializes it.
-            if let ExprKind::Path(path) = &target.kind {
-                if path.segments.len() == 1 && !path.leading_colons {
-                    if let Some(local) = self.lookup_local_mut(&path.segments[0].name) {
-                        local.moved = false;
+            if let Some((root, path)) = &target_path {
+                if let Some(local) = self.lookup_local_by_c(root).cloned() {
+                    if !path.is_empty() {
+                        for len in 0..path.len() {
+                            match local.exact_state(&path[..len]) {
+                                MoveState::Live => {}
+                                MoveState::Moved => {
+                                    return self.err(
+                                        format!(
+                                            "use of moved value `{}`",
+                                            local.source
+                                        ),
+                                        target.span,
+                                    )
+                                }
+                                MoveState::MaybeMoved => {
+                                    return self.err(
+                                        format!(
+                                            "use of possibly moved value `{}`",
+                                            local.source
+                                        ),
+                                        target.span,
+                                    )
+                                }
+                            }
+                        }
                     }
+                    self.check_write_allowed(root, path, span)?;
                 }
             }
         }
-        let t = self.lower_expr(target, None)?;
-        if !self.place_is_mutable(&t) {
-            return self.err("cannot assign to an immutable place", target.span);
+        if op.is_none() {
+            if let Some((root, path)) = &target_path {
+                if path.is_empty() {
+                    self.release_loans_held_by(root);
+                }
+            }
         }
         let v = self.lower_expr(value, Some(&t.ty))?;
         let v = self.coerce_expr(v, &t.ty, value.span)?;
@@ -4657,11 +5505,26 @@ impl Checker {
             return self.err("compound assignment requires a numeric type", span);
         }
         self.consume_value(&v)?;
+        let v_for_loans = v.clone();
+        let v_origins = self.expr_origins(&v_for_loans);
         self.emit(TStmt::Assign {
             target: t,
             op,
             value: v,
         });
+        if op.is_none() {
+            if let Some((root, path)) = &target_path {
+                if path.is_empty() {
+                    self.attach_loans(&v_for_loans, root);
+                }
+                if let Some(local) = self.lookup_local_by_c_mut(root) {
+                    local.mark_live(path);
+                    if path.is_empty() {
+                        local.origins = v_origins;
+                    }
+                }
+            }
+        }
         Ok(TExpr::new(TExprKind::Unit, Ty::Unit, span))
     }
 
@@ -4693,14 +5556,17 @@ impl Checker {
     ) -> Result<TExpr> {
         let c = self.lower_expr(cond, Some(&Ty::Bool))?;
         self.expect_ty(&c.ty, &Ty::Bool, cond.span)?;
+        let base_scopes = self.snapshot_scopes();
 
         let then_block = self.lower_block(then_branch, expected)?;
+        let then_scopes = self.snapshot_scopes();
         let then_ty = then_block
             .tail
             .as_ref()
             .map(|t| t.ty.clone())
             .unwrap_or(Ty::Unit);
 
+        self.restore_scopes(base_scopes.clone());
         let else_block = match else_branch {
             Some(e) => {
                 let exp = if then_ty == Ty::Unit { None } else { Some(&then_ty) };
@@ -4711,6 +5577,13 @@ impl Checker {
         let else_ty = else_block
             .as_ref()
             .and_then(|b| b.tail.as_ref().map(|t| t.ty.clone()));
+        let else_scopes = self.snapshot_scopes();
+        let branches = if else_branch.is_some() {
+            vec![then_scopes, else_scopes]
+        } else {
+            vec![then_scopes, base_scopes.clone()]
+        };
+        self.merge_ownership_states(base_scopes, &branches);
 
         let ty = match (&else_ty, &then_ty) {
             (None, _) => Ty::Unit,
@@ -4747,7 +5620,15 @@ impl Checker {
         let Some(else_block) = else_block else {
             return self.err("value-producing `if` requires an `else` branch", span);
         };
+        let mut result_origins = Vec::new();
+        if let Some(tail) = &then_block.tail {
+            merge_ref_origins(&mut result_origins, self.expr_origins(tail));
+        }
+        if let Some(tail) = &else_block.tail {
+            merge_ref_origins(&mut result_origins, self.expr_origins(tail));
+        }
         let tmp = self.temp_var(&ty, span);
+        self.record_temp_origins(&tmp, result_origins);
         let then_block = self.coerce_and_assign(then_block, &tmp, span)?;
         let else_block = self.coerce_and_assign(else_block, &tmp, span)?;
         self.emit(TStmt::If {
@@ -4831,6 +5712,7 @@ impl Checker {
             }
             self.expect_ty(&e.ty, &s.ty, span)?;
             let (name, mutable, ty) = self.bind_loop_pat(pat, s.ty.clone())?;
+            let pre_scopes = self.snapshot_scopes();
             self.cur.loop_depth += 1;
             self.push_scope_span(body.span);
             let c_name = self.declare_local(&name.name, ty.clone(), mutable, name.span);
@@ -4838,6 +5720,11 @@ impl Checker {
             let body = self.lower_block(body, None)?;
             self.pop_scope();
             self.cur.loop_depth -= 1;
+            let post_scopes = self.snapshot_scopes();
+            self.merge_ownership_states(
+                pre_scopes.clone(),
+                &[pre_scopes.clone(), post_scopes],
+            );
             self.emit(TStmt::ForRange {
                 var: c_name,
                 ty,
@@ -4892,6 +5779,7 @@ impl Checker {
         }
         let iter_expr = self.borrow_temp(iter_expr)?;
         let iter_place = self.ensure_place(iter_expr)?;
+        let pre_scopes = self.snapshot_scopes();
         self.cur.loop_depth += 1;
         self.push_scope_span(body.span);
         let bind_ty = if by_ref {
@@ -4904,6 +5792,11 @@ impl Checker {
         let body = self.lower_block(body, None)?;
         self.pop_scope();
         self.cur.loop_depth -= 1;
+        let post_scopes = self.snapshot_scopes();
+        self.merge_ownership_states(
+            pre_scopes.clone(),
+            &[pre_scopes.clone(), post_scopes],
+        );
         self.emit(TStmt::ForEach {
             var: c_name,
             elem: elem_ty,
@@ -4987,10 +5880,19 @@ impl Checker {
                         );
                     }
                 }
-                if local.moved {
-                    return self.err(format!("use of moved value `{}`", name), span);
+                if self.cur.place_base_depth == 0 && self.cur.lvalue_depth == 0 {
+                    match local.place_state(&[]) {
+                        MoveState::Live => {}
+                        MoveState::Moved => {
+                            return self.err(format!("use of moved value `{}`", name), span)
+                        }
+                        MoveState::MaybeMoved => {
+                            return self
+                                .err(format!("use of possibly moved value `{}`", name), span)
+                        }
+                    }
+                    self.check_read_allowed(&local.c_name, &[], span)?;
                 }
-                self.check_read_allowed(&local.c_name, span)?;
                 self.record_hover(
                     path.segments[0].span,
                     "variable",
@@ -5083,12 +5985,15 @@ impl Checker {
     }
 
     fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Result<TExpr> {
-        let b = self.lower_expr(base, None)?;
+        self.cur.place_base_depth += 1;
+        let b = self.lower_expr(base, None);
+        self.cur.place_base_depth -= 1;
+        let b = b?;
         let lookup_ty = match &b.ty {
             Ty::Ref(_, inner) => (**inner).clone(),
             other => other.clone(),
         };
-        match lookup_ty {
+        let result = match lookup_ty {
             Ty::Adt { .. } => {
                 let key = lookup_ty.adt_key_of().unwrap();
                 let def = self.struct_defs.get(&key).cloned().ok_or_else(|| {
@@ -5115,14 +6020,14 @@ impl Checker {
                 if let Some(module) = self.struct_bases.get(&def.base).map(|b| b.module.clone()) {
                     self.record_target_def(field.span, &module, field_span, &field.name, "field");
                 }
-                Ok(TExpr::new(
+                TExpr::new(
                     TExprKind::Field {
                         base: Box::new(b),
                         index: idx,
                     },
                     ty,
                     span,
-                ))
+                )
             }
             Ty::Tuple(items) => {
                 let idx: usize = field.name.parse().map_err(|_| {
@@ -5137,20 +6042,29 @@ impl Checker {
                         field.span,
                     )
                 })?;
-                Ok(TExpr::new(
+                TExpr::new(
                     TExprKind::TupleField {
                         base: Box::new(b),
                         index: idx,
                     },
                     ty,
                     span,
-                ))
+                )
             }
-            other => self.err(
-                format!("cannot access field `{}` on `{}`", field.name, other),
-                span,
-            ),
+            other => {
+                return self.err(
+                    format!("cannot access field `{}` on `{}`", field.name, other),
+                    span,
+                )
+            }
+        };
+        if self.cur.place_base_depth == 0 && self.cur.lvalue_depth == 0 {
+            if let Some((root, path)) = Self::place_path_from_expr(&result) {
+                self.check_place_state(&root, &path, span)?;
+                self.check_read_allowed(&root, &path, span)?;
+            }
         }
+        Ok(result)
     }
 
     fn lower_index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<TExpr> {
@@ -5656,6 +6570,7 @@ impl Checker {
         state.capture_boundary = Some(state.scopes.len());
         state.block_bufs = vec![Vec::new()];
         state.fn_c_name = self.fresh("iron_closure");
+        collect_last_uses_expr(body, &mut state.last_uses, false);
         self.cur = state;
         self.push_scope_span(body.span);
 
@@ -5802,6 +6717,9 @@ impl Checker {
         self.ensure_generics_resolved(&sig.generics, &subst, span)?;
         let final_ret = sig.ret.substitute(&subst);
         self.ensure_type(&final_ret)?;
+        let call_origins =
+            self.call_result_origins(&base.decl, &[], &lowered, &final_ret)?;
+        self.record_call_origins(span, call_origins);
         let mut params_text: Vec<String> = sig
             .params
             .iter()
@@ -5967,7 +6885,11 @@ impl Checker {
         if matches!(recv.ty, Ty::Vec(_) | Ty::HashMap(..) | Ty::String) {
             recv = self.borrow_temp(recv)?;
         }
+        let builtin_recv_origins = self.borrow_origins_of_expr(&recv);
         if let Some(result) = self.lower_builtin_method(recv.clone(), &method.name, args, span)? {
+            if self.ty_contains_ref(&result.ty) {
+                self.record_call_origins(span, builtin_recv_origins);
+            }
             self.record_builtin_method_hover(&recv.ty, method, &result, span);
             return Ok(result);
         }
@@ -5983,6 +6905,10 @@ impl Checker {
             if let Some(result) =
                 self.lower_builtin_method(deref, &method.name, args, span)?
             {
+                if self.ty_contains_ref(&result.ty) {
+                    let orig = self.borrow_origins_of_expr(&recv);
+                    self.record_call_origins(span, orig);
+                }
                 self.record_builtin_method_hover(&recv.ty, method, &result, span);
                 return Ok(result);
             }
@@ -6176,6 +7102,16 @@ impl Checker {
         self.ensure_type(&concrete_self)?;
         let final_ret = sig.ret.substitute(&subst);
         self.ensure_type(&final_ret)?;
+        let extra_lifetimes: Vec<String> = m
+            .impl_block
+            .generics
+            .lifetimes
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        let call_origins =
+            self.call_result_origins(&m.method, &extra_lifetimes, &lowered, &final_ret)?;
+        self.record_call_origins(span, call_origins);
         let generic_arg_tys: Vec<Ty> = sig
             .generics
             .iter()
@@ -6274,6 +7210,17 @@ impl Checker {
                 let recv = self.borrow_temp(recv)?;
                 let place = self.ensure_place(recv)?;
                 let ty = place.ty.clone();
+                if let Some((root, path)) = Self::place_path_from_expr(&place) {
+                    if self.lookup_local_by_c(&root).is_some() {
+                        self.check_new_loan(&root, &path, required_mut, span)?;
+                        self.cur.loans.push(Loan {
+                            target: root,
+                            path,
+                            mutable: required_mut,
+                            holder: None,
+                        });
+                    }
+                }
                 Ok(TExpr::new(
                     TExprKind::Ref {
                         mutable: required_mut,
@@ -6314,6 +7261,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot push to an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         let value = self.lower_expr(&args[0].value, Some(&elem))?;
                         let value = self.coerce_expr(value, &elem, args[0].value.span)?;
                         self.consume_value(&value)?;
@@ -6359,6 +7307,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot clear an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         Ok(Some(TExpr::new(
                             TExprKind::Call {
                                 func: format!("{}__clear", c_type_name(&Ty::Vec(Box::new(elem.clone())))),
@@ -6380,6 +7329,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot pop from an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         let opt = self.option_of(elem.clone())?;
                         Ok(Some(TExpr::new(
                             TExprKind::VecPop {
@@ -6438,6 +7388,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot remove from an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         if args.len() != 1 {
                             return self.err("`remove` takes one argument", span);
                         }
@@ -6457,6 +7408,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot insert into an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         if args.len() != 2 {
                             return self.err("`insert` takes two arguments", span);
                         }
@@ -6480,6 +7432,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot truncate an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         if args.len() != 1 {
                             return self.err("`truncate` takes one argument", span);
                         }
@@ -6499,6 +7452,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot reserve on an immutable Vec", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         if args.len() != 1 {
                             return self.err("`reserve` takes one argument", span);
                         }
@@ -6529,6 +7483,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot insert into an immutable HashMap", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         let k = self.lower_expr(&args[0].value, Some(&key_ty))?;
                         let k = self.coerce_expr(k, &key_ty, args[0].value.span)?;
                         let v = self.lower_expr(&args[1].value, Some(&value_ty))?;
@@ -6628,6 +7583,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot remove from an immutable HashMap", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         let k = self.lower_expr(&args[0].value, Some(&key_ty))?;
                         let k = self.coerce_expr(k, &key_ty, args[0].value.span)?;
                         let k = self.borrow_temp(k)?;
@@ -6647,6 +7603,7 @@ impl Checker {
                         if !self.place_is_mutable(&recv) {
                             return self.err("cannot clear an immutable HashMap", span);
                         }
+                        self.check_mutation_allowed(&recv, span)?;
                         Ok(Some(TExpr::new(
                             TExprKind::HashMapClear {
                                 map: Box::new(recv),
@@ -6749,6 +7706,7 @@ impl Checker {
                     if !self.place_is_mutable(&recv) {
                         return self.err("cannot mutate an immutable String", span);
                     }
+                    self.check_mutation_allowed(&recv, span)?;
                     let v = self.lower_expr(&args[0].value, Some(&Ty::Str))?;
                     let v = self.coerce_expr(v, &Ty::Str, args[0].value.span)?;
                     Ok(Some(TExpr::new(
@@ -6767,6 +7725,7 @@ impl Checker {
                     if !self.place_is_mutable(&recv) {
                         return self.err("cannot mutate an immutable String", span);
                     }
+                    self.check_mutation_allowed(&recv, span)?;
                     let v = self.lower_expr(&args[0].value, Some(&Ty::Char))?;
                     let v = self.coerce_expr(v, &Ty::Char, args[0].value.span)?;
                     Ok(Some(TExpr::new(
@@ -6782,6 +7741,7 @@ impl Checker {
                     if !self.place_is_mutable(&recv) {
                         return self.err("cannot mutate an immutable String", span);
                     }
+                    self.check_mutation_allowed(&recv, span)?;
                     Ok(Some(TExpr::new(
                         TExprKind::StringClear {
                             string: Box::new(recv),
@@ -8117,6 +9077,11 @@ impl Checker {
     ) -> Result<TExpr> {
         let scrut = self.lower_expr(scrutinee, None)?;
         let was_ref = matches!(scrut.ty, Ty::Ref(..));
+        let scrutinee_ref_origins = if was_ref {
+            self.expr_origins(&scrut)
+        } else {
+            Vec::new()
+        };
         let (scrut, match_ty) = match scrut.ty.clone() {
             Ty::Ref(_, inner) => (
                 TExpr::new(TExprKind::Deref(Box::new(scrut)), (*inner).clone(), span),
@@ -8127,9 +9092,14 @@ impl Checker {
         if !was_ref {
             self.consume_value(&scrut)?;
         }
+        let base_arm_scopes = self.snapshot_scopes();
+        let base_arm_loans = self.cur.loans.clone();
+        let mut arm_scopes_list: Vec<Vec<HashMap<String, LocalVar>>> = Vec::new();
         let mut result_ty: Option<Ty> = expected.filter(|t| !t.is_unit()).cloned();
         let mut t_arms = Vec::new();
         for arm in arms {
+            self.restore_scopes(base_arm_scopes.clone());
+            self.cur.loans = base_arm_loans.clone();
             self.push_scope_span(arm.body.span);
             let mut bindings = Vec::new();
             let pat = if arm.pats.len() == 1 {
@@ -8141,27 +9111,22 @@ impl Checker {
                 }
                 TPat::Or(alts)
             };
-            if !was_ref {
-                if let Ty::Adt { base, .. } = &match_ty {
-                    if self.custom_drop_bases.contains(base) && tpat_has_binding(&pat) {
-                        return self.err(
-                            "cannot move fields out of a type that implements `Drop` in a pattern; match by reference or use wildcards",
-                            arm.pats[0].span,
-                        );
+            if was_ref && !scrutinee_ref_origins.is_empty() {
+                for (c_name, bty) in &bindings {
+                    if self.ty_contains_ref(bty) {
+                        self.set_local_origins(c_name, scrutinee_ref_origins.clone());
                     }
                 }
             }
             let outer_pending = std::mem::take(&mut self.cur.pending_moves);
-            let guard = match &arm.guard {
+            let (guard, guard_stmts) = match &arm.guard {
                 Some(g) => {
                     let e = self.lower_expr(g, Some(&Ty::Bool))?;
                     self.expect_ty(&e.ty, &Ty::Bool, g.span)?;
-                    if !self.cur.pending_moves.is_empty() {
-                        return self.err("match guards cannot move owned values", g.span);
-                    }
-                    Some(e)
+                    let stmts = self.take_pending_move_stmts();
+                    (Some(e), stmts)
                 }
-                None => None,
+                None => (None, Vec::new()),
             };
             self.push_buf();
             let body_expr = self.lower_expr(&arm.body, result_ty.as_ref())?;
@@ -8190,10 +9155,14 @@ impl Checker {
             t_arms.push(TArm {
                 pat,
                 guard,
+                guard_stmts,
                 body,
             });
             self.pop_scope();
+            arm_scopes_list.push(self.snapshot_scopes());
         }
+        self.merge_ownership_states(base_arm_scopes, &arm_scopes_list);
+        self.cur.loans = base_arm_loans;
         self.check_match_exhaustive(&match_ty, &t_arms, span)?;
         let ty = result_ty.unwrap_or(Ty::Unit);
         if ty == Ty::Unit {
@@ -8209,7 +9178,14 @@ impl Checker {
             });
             return Ok(TExpr::new(TExprKind::Unit, Ty::Unit, span));
         }
+        let mut result_origins = Vec::new();
+        for arm in &t_arms {
+            if let Some(tail) = &arm.body.tail {
+                merge_ref_origins(&mut result_origins, self.expr_origins(tail));
+            }
+        }
         let tmp = self.temp_var(&ty, span);
+        self.record_temp_origins(&tmp, result_origins);
         for arm in &mut t_arms {
             if let Some(tail) = arm.body.tail.take() {
                 if tail.ty.is_never() {
@@ -8313,6 +9289,7 @@ impl Checker {
                 }],
             },
             guard: None,
+            guard_stmts: Vec::new(),
             body: TBlock {
                 stmts: vec![
                     TStmt::Assign {
@@ -8344,6 +9321,7 @@ impl Checker {
                     }],
                 },
                 guard: None,
+                guard_stmts: Vec::new(),
                 body: TBlock {
                     stmts: vec![
                         TStmt::Let {
@@ -8385,6 +9363,7 @@ impl Checker {
                     fields: Vec::new(),
                 },
                 guard: None,
+                guard_stmts: Vec::new(),
                 body: TBlock {
                     stmts: vec![TStmt::Return(Some(TExpr::new(
                         TExprKind::EnumLit {
@@ -10180,6 +11159,282 @@ fn field_list_spans(fields: &FieldList) -> Vec<Span> {
     }
 }
 
+fn record_last_use_name(
+    name: &str,
+    end: usize,
+    map: &mut HashMap<String, usize>,
+    force_end: bool,
+) {
+    if force_end {
+        map.insert(name.to_string(), usize::MAX);
+    } else {
+        let entry = map.entry(name.to_string()).or_insert(0);
+        if end > *entry {
+            *entry = end;
+        }
+    }
+}
+
+fn collect_last_uses_block(block: &Block, map: &mut HashMap<String, usize>, force: bool) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { init, .. } => {
+                if let Some(e) = init {
+                    collect_last_uses_expr(e, map, force);
+                }
+            }
+            Stmt::Expr { expr, .. } => collect_last_uses_expr(expr, map, force),
+            Stmt::Defer { body, .. } => collect_last_uses_block(body, map, true),
+            Stmt::Item(_) => {}
+        }
+    }
+}
+
+fn collect_last_uses_expr(expr: &Expr, map: &mut HashMap<String, usize>, force: bool) {
+    match &expr.kind {
+        ExprKind::Path(path) => {
+            if !path.leading_colons && path.segments.len() == 1 {
+                record_last_use_name(
+                    &path.segments[0].name,
+                    expr.span.end,
+                    map,
+                    force,
+                );
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Field { base: expr, .. }
+        | ExprKind::Deref(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::Await(expr)
+        | ExprKind::Range { start: Some(expr), end: None, .. }
+        | ExprKind::Range { start: None, end: Some(expr), .. } => {
+            collect_last_uses_expr(expr, map, force);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Assign {
+            target: lhs,
+            value: rhs,
+            ..
+        } => {
+            collect_last_uses_expr(lhs, map, force);
+            collect_last_uses_expr(rhs, map, force);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_last_uses_expr(callee, map, force);
+            for arg in args {
+                collect_last_uses_expr(&arg.value, map, force);
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            args,
+            ..
+        } => {
+            collect_last_uses_expr(receiver, map, force);
+            for arg in args {
+                collect_last_uses_expr(&arg.value, map, force);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            collect_last_uses_expr(base, map, force);
+            collect_last_uses_expr(index, map, force);
+        }
+        ExprKind::Ref { expr, .. } => collect_last_uses_expr(expr, map, force),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_last_uses_expr(cond, map, force);
+            collect_last_uses_block(then_branch, map, force);
+            if let Some(e) = else_branch {
+                collect_last_uses_expr(e, map, force);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_last_uses_expr(scrutinee, map, force);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_last_uses_expr(g, map, force);
+                }
+                collect_last_uses_expr(&arm.body, map, force);
+            }
+        }
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            collect_last_uses_block(block, map, force);
+        }
+        ExprKind::While { cond, body } => {
+            collect_last_uses_expr(cond, map, force);
+            collect_last_uses_block(body, map, force);
+        }
+        ExprKind::Loop { body } => collect_last_uses_block(body, map, force),
+        ExprKind::For { iter, body, .. } => {
+            collect_last_uses_expr(iter, map, force);
+            collect_last_uses_block(body, map, force);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_last_uses_expr(s, map, force);
+            }
+            if let Some(e) = end {
+                collect_last_uses_expr(e, map, force);
+            }
+        }
+        ExprKind::StructLit { fields, rest, .. } => {
+            for (_, e) in fields {
+                collect_last_uses_expr(e, map, force);
+            }
+            if let Some(r) = rest {
+                collect_last_uses_expr(r, map, force);
+            }
+        }
+        ExprKind::Tuple(items) | ExprKind::Array(items) => {
+            for e in items {
+                collect_last_uses_expr(e, map, force);
+            }
+        }
+        ExprKind::RepeatArray { value, len } => {
+            collect_last_uses_expr(value, map, force);
+            collect_last_uses_expr(len, map, force);
+        }
+        ExprKind::MacroCall { args, .. } => {
+            for e in args {
+                collect_last_uses_expr(e, map, force);
+            }
+        }
+        // Closures cannot capture outer locals; their bodies are analyzed with
+        // their own function state when lowered.
+        ExprKind::Closure { .. } => {}
+        ExprKind::Return(value) | ExprKind::Break(value) => {
+            if let Some(e) = value {
+                collect_last_uses_expr(e, map, force);
+            }
+        }
+        ExprKind::Int { .. }
+        | ExprKind::Float { .. }
+        | ExprKind::Str(_)
+        | ExprKind::CStr(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Continue
+        | ExprKind::Unit => {}
+    }
+}
+
+fn type_expr_contains_ref(te: &TypeExpr) -> bool {
+    match &te.kind {
+        TypeExprKind::Ref { .. } => true,
+        TypeExprKind::Path { args, .. } => args.iter().any(|a| match a {
+            GenericArg::Type(t) => type_expr_contains_ref(t),
+            _ => false,
+        }),
+        TypeExprKind::RawPtr { inner, .. } => type_expr_contains_ref(inner),
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Slice(elem) => {
+            type_expr_contains_ref(elem)
+        }
+        TypeExprKind::Tuple(items) => items.iter().any(type_expr_contains_ref),
+        TypeExprKind::FnPtr { params, ret } => {
+            params.iter().any(type_expr_contains_ref) || type_expr_contains_ref(ret)
+        }
+        TypeExprKind::Dyn(_)
+        | TypeExprKind::Infer
+        | TypeExprKind::Never
+        | TypeExprKind::Unit => false,
+    }
+}
+
+fn collect_type_expr_ref_lifetimes(te: &TypeExpr, out: &mut Vec<Option<String>>) {
+    match &te.kind {
+        TypeExprKind::Ref {
+            lifetime, inner, ..
+        } => {
+            out.push(lifetime.clone());
+            collect_type_expr_ref_lifetimes(inner, out);
+        }
+        TypeExprKind::Path { args, .. } => {
+            for a in args {
+                if let GenericArg::Type(t) = a {
+                    collect_type_expr_ref_lifetimes(t, out);
+                }
+            }
+        }
+        TypeExprKind::RawPtr { inner, .. } => {
+            collect_type_expr_ref_lifetimes(inner, out);
+        }
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Slice(elem) => {
+            collect_type_expr_ref_lifetimes(elem, out);
+        }
+        TypeExprKind::Tuple(items) => {
+            for item in items {
+                collect_type_expr_ref_lifetimes(item, out);
+            }
+        }
+        TypeExprKind::FnPtr { params, ret } => {
+            for p in params {
+                collect_type_expr_ref_lifetimes(p, out);
+            }
+            collect_type_expr_ref_lifetimes(ret, out);
+        }
+        TypeExprKind::Dyn(_)
+        | TypeExprKind::Infer
+        | TypeExprKind::Never
+        | TypeExprKind::Unit => {}
+    }
+}
+
+fn collect_type_expr_explicit_lifetimes(te: &TypeExpr, out: &mut Vec<String>) {
+    match &te.kind {
+        TypeExprKind::Ref {
+            lifetime, inner, ..
+        } => {
+            if let Some(l) = lifetime {
+                out.push(l.clone());
+            }
+            collect_type_expr_explicit_lifetimes(inner, out);
+        }
+        TypeExprKind::Path { args, .. } => {
+            for a in args {
+                match a {
+                    GenericArg::Type(t) => collect_type_expr_explicit_lifetimes(t, out),
+                    GenericArg::Lifetime(l) => out.push(l.clone()),
+                    GenericArg::Const(_) => {}
+                }
+            }
+        }
+        TypeExprKind::RawPtr { inner, .. } => {
+            collect_type_expr_explicit_lifetimes(inner, out);
+        }
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Slice(elem) => {
+            collect_type_expr_explicit_lifetimes(elem, out);
+        }
+        TypeExprKind::Tuple(items) => {
+            for item in items {
+                collect_type_expr_explicit_lifetimes(item, out);
+            }
+        }
+        TypeExprKind::FnPtr { params, ret } => {
+            for p in params {
+                collect_type_expr_explicit_lifetimes(p, out);
+            }
+            collect_type_expr_explicit_lifetimes(ret, out);
+        }
+        TypeExprKind::Dyn(_)
+        | TypeExprKind::Infer
+        | TypeExprKind::Never
+        | TypeExprKind::Unit => {}
+    }
+}
+
+fn merge_ref_origins(a: &mut Vec<RefOrigin>, b: Vec<RefOrigin>) {
+    for o in b {
+        if !a.contains(&o) {
+            a.push(o);
+        }
+    }
+}
+
 fn generic_names(g: &Generics) -> Vec<String> {
     g.params.iter().map(|p| p.name.name.clone()).collect()
 }
@@ -10445,6 +11700,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
                 }
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
+            TStmt::ForgetPlace { ty, .. } => out.push(ty.clone()),
             TStmt::Drop { value } => collect_expr_types(value, out),
             TStmt::Defer { .. } => {}
             TStmt::Expr(e) => collect_expr_types(e, out),
@@ -10503,6 +11759,14 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
             TStmt::Match { scrutinee, arms, .. } => {
                 collect_expr_types(scrutinee, out);
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_expr_types(g, out);
+                    }
+                    let guard_stmts = TBlock {
+                        stmts: arm.guard_stmts.clone(),
+                        tail: None,
+                    };
+                    collect_block_types(&guard_stmts, out);
                     collect_block_types(&arm.body, out);
                 }
             }

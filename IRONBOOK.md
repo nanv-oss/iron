@@ -812,17 +812,23 @@ Using a non-`Copy` value in an owning position **moves** it:
 - the scrutinee of `match a { ... }` (matching `&a`/`self` borrows instead)
 - destructuring `let (x, y) = pair;`
 
-For a local variable, a move:
+For a local variable (or field/tuple subplace of a local), a move:
 
-1. marks it moved — later uses are the error `use of moved value`;
-2. is rejected while the value is borrowed (`cannot move ... while it is borrowed`);
-3. emits a reset of the source storage to all-zero bytes after the consuming statement. The
-   destination owns the resource; the moved-from variable is also removed from the scope's
-   automatic drop list, so custom destructors do not run on moved values. Resetting happens
-   after the destination is evaluated, so `return s;` returns the owned value and then resets
-   `s` before function-exit drops run.
+1. marks the place moved — later uses are the error `use of moved value` (or `use of
+   possibly moved value` when a conditional branch may have moved it);
+2. is rejected while the place is borrowed (`cannot move ... while it is borrowed`);
+3. emits a reset of the moved-from place to all-zero bytes after the consuming statement and
+   clears its runtime drop flag. The destination owns the resource, so destructors do not run
+   again on moved values. Resetting happens after the destination is evaluated, so
+   `return s;` returns the owned value and then resets `s` before function-exit drops run.
 
-Reassignment (`x = new_value;`) reinitializes a moved variable and re-arms its automatic drop.
+Each owning local has per-place runtime drop flags (`_alive_*`). Moving a field clears only
+that field's flag, so remaining fields still drop normally. Conditional moves inside `if`,
+loop or match arms also update flags at runtime; a value moved on only one path is tracked as
+possibly moved and cannot be used unconditionally afterwards. Reassignment
+(`x = new_value;` or `user.name = new_name;`) reinitializes the place and re-arms its drop
+flags. Dropping a partially moved aggregate skips moved fields, including fields with custom
+`Drop` implementations.
 
 Explicit destruction uses the built-in `drop(value)` function (also available as
 `std::mem::drop(value)`): it takes ownership, runs the destructor immediately, and marks a
@@ -838,20 +844,28 @@ Owned temporaries in expression statements and `let _ = expr;` (for example a di
 `String` or the ignored `Option` returned by `HashMap::insert`) are destroyed immediately at
 the end of the statement instead of waiting for scope exit.
 
-### Rejected moves
+### Partial moves and rejected moves
 
-Moving an owning value out of a place is rejected to prevent aliasing:
+Moving an owning field or tuple field out of an owned local is allowed and tracked with drop
+flags:
 
 ```rust
-let name = user.name;          // error: cannot move an owned value out of a field or reference
+let mut user = User { name: String::from("Ada"), tags: vec![String::from("a")] };
+let name = user.name;          // moves the field; `user.name` is now moved
+println!("{}", user.tags.len()); // sibling fields remain usable
+user.name = String::from("Grace"); // assigning the field reinitializes it
+```
+
+Moving out of a reference or through `&self` remains rejected to prevent aliasing:
+
+```rust
 fn take(&self) {
-    let v = self.vec;          // error
+    let v = self.vec;          // error: cannot move an owned value out of a field or reference
 }
 ```
 
-Use `clone()` (for `String`), bind the whole value, or destructure the whole value
-(`let User { name, age } = user;` copies fields out and resets `user`). Lookup APIs returning
-copies require `Copy` (`Vec::get/first/last`, `HashMap::get`, by-value `for`).
+Lookup APIs returning copies require `Copy` (`Vec::get/first/last`, `HashMap::get`, by-value
+`for`). Use `clone()`, bind the whole value, or borrow the field instead.
 
 ### Borrowed arguments
 
@@ -877,11 +891,13 @@ Drops emit in reverse declaration order for each lexical scope:
   body, then jump.
 - **`return`**: evaluate the return value into a temporary, drop all active scopes (inner
   blocks, loops, parameters and body locals), then return the temporary.
-- **`match`**: an owned scrutinee is copied into a hidden subject. Arm bindings move fields out
-  and zero the source slot; bindings are dropped at arm end; after the arms, the subject is
-  dropped, freeing fields not bound by the pattern.
-- **Assignment** `x = value`: the old value of an owning variable/field/index is dropped before
-  storing the new one. Assigning to a moved variable re-arms its drop.
+- **`match`**: an owned scrutinee is copied into a hidden subject with per-field drop flags.
+  Arm bindings move fields out and clear their flags; guard expressions may move owned values
+  (cleanup after the guard runs only when the guard succeeds); bindings are dropped at arm
+  end; after the arms, the subject is dropped, freeing fields not moved by the pattern.
+- **Assignment** `x = value` or `user.field = value`: the old live part of the place is
+  dropped before storing the new one and its drop flags are re-armed; assigning to a moved
+  variable or field reinitializes it.
 - **Parameters**: owning parameters are dropped at function exit (unless moved out).
 - **Results in `main`**: a returned `Result` is dropped by the wrapper after inspection.
 - **Discarded values**: owning results of expression statements and `let _ = expr;` are dropped
@@ -890,40 +906,63 @@ Drops emit in reverse declaration order for each lexical scope:
   borrowed receivers, temporary map keys, temporary method receivers) are kept in hidden
   droppable locals and released at scope exit.
 - **Custom destructors**: drop glue calls a type's `impl Drop::drop(&mut self)` method first,
-  then drops its fields (or active enum variant fields).
+  then drops its remaining fields (or active enum variant fields) according to per-field drop
+  flags. Owned patterns may move fields out of a `Drop` type; moved fields are skipped and
+  the destructor observes zeroed storage for them.
 - **Explicit drop**: `drop(value)` / `std::mem::drop(value)` runs the destructor immediately;
   the value is consumed and a moved local is reset so it is not dropped twice.
 
 Destructors are generated on demand as functions named `iron_glue_drop_<type>`; custom drop
-methods are monomorphized per concrete type and invoked from that glue. Move zeroing removes
-moved-from locals from active drop scopes, and reassignment restores them, so custom
-destructors execute exactly once.
+methods are monomorphized per concrete type and invoked from that glue. Per-place drop flags,
+conditional branch merging and move zeroing ensure destructors execute exactly once for live
+values and not for moved-out fields.
 
-## 3.4 Borrow checking
+## 3.4 Borrow checking and reference lifetimes
 
-The checker tracks loans on local variables:
+Borrow checking is **NLL-style** and **field-precise**:
 
 - `&x` creates a shared loan; `&mut x` creates a mutable loan.
-- A mutable loan conflicts with any other loan or use of `x`.
-- A shared loan conflicts with `&mut x`, moves and assignments, but allows reads and further
-  shared borrows.
-- Loans stored in a `let` binding (directly or inside aggregates/results) live until the end
-  of the enclosing scope and end when that binding's scope ends.
-- Temporary borrows (function arguments, receivers, conditions) end with the statement/call.
+- Loans track a place path (`x`, `x.field`, `x.field.nested`). Disjoint fields can be
+  borrowed independently — `&mut s.a` and `&s.b` coexist — while operations on the whole value
+  or overlapping paths conflict.
+- A mutable loan conflicts with any overlapping loan or overlapping use. A shared loan
+  conflicts with overlapping mutable borrows, moves and assignments, but allows reads and
+  further shared borrows.
+- Loans stored in a `let` binding (directly or inside aggregates/results) end after the last
+  use of that binding (NLL-style early release), as well as at scope exit. Reassigning a
+  reference variable releases its previous loans. Temporary borrows end with the
+  statement/call. Loop back-edges are treated conservatively so early release is not unsound.
+- Calls returning references propagate borrow origins from the matching input arguments, so
+  mutating a borrowed place before the result's last use is rejected.
+
+Reference lifetimes are checked at function/method boundaries:
+
+- Lifetime parameters (`<'a, 'b>`), `&'a T`, `&'a mut T`, `&'a self`, and `'static` are parsed
+  and validated. Undeclared lifetimes and ambiguous elided return lifetimes are errors.
+- Elision follows the usual rules: a method return reference is tied to the receiver; a free
+  function with one reference input ties it to that input; a function returning a literal with
+  no reference inputs may use `'static` (or an elided return treated as static).
+- Returned references are tracked by origin. Returning a reference to a local value (directly,
+  through a variable, method call, or block result) is rejected. Returning a parameter
+  reference with a different lifetime than the declared return lifetime is a lifetime
+  mismatch.
+- Calls returning references inherit the origins of arguments matching the return lifetime;
+  a returned reference borrowed from a caller's local is rejected if that local dies before
+  the return.
 
 ```rust
 let mut v = 1;
 let r = &v;
-let m = &mut v;   // error: cannot borrow `v` as mutable because it is already borrowed as immutable
-println!("{} {}", r, m);
+println!("{}", r);
+v = 2;            // fine: the borrow ended at the last use of `r`
 
 let mut v = 1;
-{
-    let r = &v;
-    println!("{}", r);
-}
-v = 2;            // fine
-```
+let r = &v;
+v = 2;            // error: `r` is still used below
+println!("{}", r);
+
+fn first<'a>(x: &'a str, _y: &str) -> &'a str { x } // valid
+fn bad() -> &str { let s = String::from("x"); s.as_str() } // error: local reference
 
 ## 3.5 Leak checking
 
@@ -946,20 +985,16 @@ temporaries) asserting zero live allocations. All examples pass the leak check. 
 
 ## 3.6 Limits
 
-- Guards cannot move owned values (they may bind and read/borrow non-`Copy` bindings).
-- Owned `match` patterns cannot move fields out of a type that implements `Drop`; match by
-  reference or use wildcards so the value drops normally. Struct update syntax is likewise not
-  allowed on `Drop` types.
-- Destructors do not run during a panic: panics abort without unwinding.
-- Borrow checking is lexical and conservative; there is no NLL-style early release and only
-  root-variable precision. `&mut dyn Trait` mutability is not tracked precisely.
-- Returning references to locals is not prevented by lifetime analysis; lifetime annotations
-  are parsed and ignored.
+- Destructors do not run during a panic: panics abort without unwinding. Use `Result` for
+  recoverable errors; abort-on-panic is intentional.
+- Struct update syntax (`..base`) is not allowed on types that implement `Drop`; match/owned
+  patterns with moved fields are tracked with drop flags.
+- `&mut dyn Trait` mutability is not tracked precisely.
+- NLL early release is conservative inside loop bodies (loans survive the loop back-edge).
 - `any` is linear (not `Copy`); pass `&any` to inspect.
 - Closures cannot capture; capturing closures are rejected.
-- Partially moving fields out of a non-`Drop` aggregate that has fields with custom `Drop`
-  impls is not tracked with per-field drop flags; the remaining aggregate drop may observe a
-  zeroed field.
+- Reference lifetime checking is boundary-based (parameters, returns, methods and calls);
+  it does not provide full generic lifetime subtyping for arbitrary stored references.
 
 ---
 
@@ -1671,14 +1706,15 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   resolves types (C aliases, trait objects, generic instantiation with placeholder-first
   recursion handling); eagerly checks non-generic functions and instantiates generics on demand
   via unification + trait-bound checks; checks bodies and lowers to TIR; checks patterns and
-  exhaustiveness; tracks moves (`Forget` resets after consuming statements, rejects moves out
-  of places), loans/borrows (lexical, statement-scoped temporaries), expands user-defined
+  exhaustiveness; tracks per-place moves and drop flags (`Forget` / `ForgetPlace` resets
+  after consuming statements, partial field moves, conditional branch state merging),
+  NLL/field-precise loans with reference-origin and lifetime checks, expands user-defined
   macros at call sites (AST parameter placeholders lowered in the caller context, body names
   resolved in the macro's module, cycle/nesting guards), and records semantic info
   (hovers, bindings with scopes, expression types, call signatures, project items, concrete
   type members, enum variants, definition bindings). `check_detailed` returns partial semantic
   info even on error.
-- **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, Assign, If, While, Loop,
+- **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, ForgetPlace, Assign, If, While, Loop,
   ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}` plus an internal
   `Keep` marker for `#[volatile]` locals that is removed after optimization. Built-in
   operations have dedicated `TExpr` variants. Every function, struct/enum, extern and global
@@ -1739,13 +1775,18 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 - Type system: primitives, C aliases, strings, Vec, HashMap, arrays, slices, tuples, refs, raw
   pointers, fn pointers, Option/Result, `?`, generics with monomorphization, traits (bounds,
   default methods, `dyn Trait` vtables), `any` (tagged, owned, matchable), `class` sugar.
-- Ownership: moves with reset and re-armed drops, rejected partial moves, lexical borrow
-  checking, custom `Drop` impls executed before field drops, explicit `drop(x)` /
-  `std::mem::drop(x)`, immediate cleanup of discarded owning results and borrowed temporaries,
-  guards with non-`Copy` bindings, borrowed matches binding non-`Copy` fields by reference,
-  owned-field struct update, generated drop glue, drops on
-  scope/loop/return/break/continue/assignment/match cleanup, `--leak-check`
-  runtime tracking with double-free detection, leak-check e2e tests and all examples clean.
+- Ownership: moves with reset, per-place runtime drop flags for conditional/partial moves
+  (including fields with custom `Drop` impls), customized drop ordering with custom `Drop`
+  impls executing before remaining field drops, explicit `drop(x)` / `std::mem::drop(x)`,
+  immediate cleanup of discarded owning results and borrowed temporaries, guards that can
+  move owned values, borrowed matches binding non-`Copy` fields by reference, owned patterns
+  moving fields out of `Drop` types, owned-field struct update, generated drop glue, drops on
+  scope/loop/return/break/continue/assignment/match cleanup, `--leak-check` runtime tracking
+  with double-free detection, leak-check e2e tests and all examples clean.
+- Borrow checking and lifetimes: NLL-style early loan release after last use, field-precise
+  loans on field/tuple paths, reference-origin tracking across calls and returns, lifetime
+  parameter parsing/validation, elision rules, local-reference return rejection, and
+  lifetime-mismatch diagnostics.
 - Control flow: `defer` actions run in LIFO order at function/closure exit (including early
   returns), with deferred actions in functions and closures.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
@@ -1771,9 +1812,8 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 ## Known limitations
 
 1. Panics abort without unwinding, so destructors do not run for values live at the panic
-   point; borrow checking is lexical with root-variable precision; lifetimes are parsed but
-   ignored; capturing closures and `async`/`await` are unsupported; guards cannot move owned
-   values, and owned patterns cannot move fields out of `Drop` types.
+   point; capturing closures and `async`/`await` are unsupported; struct update syntax is not
+   allowed on `Drop` types.
 2. `i128`/`u128` not supported by the MSVC backend; Iron-level optimization is limited to
    dead-code elimination, redundant-code elimination (unreachable statements, constant branch
    and expression folding, unused pure locals) and codegen fast paths; there is no Iron-level
@@ -1795,15 +1835,13 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 
 ## Roadmap
 
-1. Drop flags for conditional/partial moves (including fields with custom `Drop` impls) and
-   unwinding destructors on panic.
-2. NLL-style and field-precise borrow checking, reference lifetimes.
-3. Capturing closures and async runtime.
-4. Generated C headers for exported APIs and richer C interop helpers.
-5. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
+1. Unwinding destructors on panic (currently abort-on-panic by design).
+2. Capturing closures and async runtime.
+3. Generated C headers for exported APIs and richer C interop helpers.
+4. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
    analyzer features (rename, find references, semantic tokens) and a standard LSP adapter over
    the analyzer server.
-6. Larger standard library: networking, HTTP, crypto, regex, logging, CLI and database modules.
+5. Larger standard library: networking, HTTP, crypto, regex, logging, CLI and database modules.
 
 ---
 

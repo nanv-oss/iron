@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Synthetic unit that carries program-wide metadata (links, trait tables,
 /// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v3";
+const CACHE_MAGIC: &str = "iron-ir-v4";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {
@@ -588,6 +588,10 @@ impl Refs {
                 self.names.insert(name.clone());
                 self.ty(ty);
             }
+            TStmt::ForgetPlace { root, ty, .. } => {
+                self.names.insert(root.clone());
+                self.ty(ty);
+            }
             TStmt::Drop { value } => self.expr(value),
             TStmt::Defer { .. } => {}
             TStmt::Expr(e) => self.expr(e),
@@ -656,6 +660,9 @@ impl Refs {
                     self.pat(&arm.pat);
                     if let Some(g) = &arm.guard {
                         self.expr(g);
+                    }
+                    for s in &arm.guard_stmts {
+                        self.stmt(s);
                     }
                     self.block(&arm.body);
                 }
@@ -1014,6 +1021,9 @@ fn simplify_stmt(stmt: &mut TStmt) {
                 if let Some(g) = &mut arm.guard {
                     simplify_expr(g);
                 }
+                for s in &mut arm.guard_stmts {
+                    simplify_stmt(s);
+                }
                 simplify_block(&mut arm.body);
             }
         }
@@ -1321,6 +1331,9 @@ fn collect_local_usage(
             TStmt::Forget { name, .. } => {
                 used.insert(name.clone());
             }
+            TStmt::ForgetPlace { root, .. } => {
+                used.insert(root.clone());
+            }
             TStmt::Drop { value } => collect_expr_names(value, used),
             TStmt::Expr(e) => collect_expr_names(e, used),
             TStmt::If {
@@ -1369,6 +1382,11 @@ fn collect_local_usage(
                     if let Some(g) = &arm.guard {
                         collect_expr_names(g, used);
                     }
+                    let guard_block = TBlock {
+                        stmts: arm.guard_stmts.clone(),
+                        tail: None,
+                    };
+                    collect_local_usage(&guard_block, keep, used, include_keep);
                     collect_local_usage(&arm.body, keep, used, include_keep);
                 }
             }
@@ -1726,6 +1744,7 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
                 }
             }
             TStmt::Forget { ty, .. } => out.push(ty.clone()),
+            TStmt::ForgetPlace { ty, .. } => out.push(ty.clone()),
             TStmt::Drop { value } => collect_expr_types(value, out),
             TStmt::Defer { .. } => {}
             TStmt::Expr(e) => collect_expr_types(e, out),
@@ -1789,6 +1808,11 @@ fn collect_block_types(block: &TBlock, out: &mut Vec<Ty>) {
                     if let Some(g) = &arm.guard {
                         collect_expr_types(g, out);
                     }
+                    let guard_block = TBlock {
+                        stmts: arm.guard_stmts.clone(),
+                        tail: None,
+                    };
+                    collect_block_types(&guard_block, out);
                     collect_block_types(&arm.body, out);
                 }
             }

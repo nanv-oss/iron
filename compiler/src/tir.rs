@@ -166,6 +166,12 @@ pub enum TStmt {
         name: String,
         ty: Ty,
     },
+    /// Reset a field/tuple subplace of a local after a partial move.
+    ForgetPlace {
+        root: String,
+        path: Vec<usize>,
+        ty: Ty,
+    },
     /// Run the destructor for a place/value immediately (`drop(x)`).
     Drop {
         value: TExpr,
@@ -226,6 +232,10 @@ pub enum TStmt {
 pub struct TArm {
     pub pat: TPat,
     pub guard: Option<TExpr>,
+    /// Statements (such as move cleanups) executed after the guard succeeds
+    /// and before the arm body.
+    #[serde(default)]
+    pub guard_stmts: Vec<TStmt>,
     pub body: TBlock,
 }
 

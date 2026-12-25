@@ -1314,6 +1314,374 @@ fn main() {
 }
 
 #[test]
+fn drop_flags_partial_and_conditional_moves_run() {
+    expect_run_leak_check(
+        "drop_flags_partial",
+        &[(
+            "root.fe",
+            r#"
+struct Inner {
+    name: String,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        println!("drop {}", self.name);
+    }
+}
+struct Outer {
+    a: Inner,
+    b: String,
+    n: i32,
+}
+enum E {
+    A(Inner),
+    B(String),
+}
+fn maybe_move(name: &str, flag: bool) {
+    let item = Inner { name: String::from(name) };
+    if flag {
+        let taken = item;
+        println!("taken {}", taken.name);
+    }
+    println!("after {}", flag);
+}
+fn main() {
+    let mut u = Outer { a: Inner { name: String::from("A") }, b: String::from("B"), n: 1 };
+    let moved_b = u.b;
+    println!("moved_b={} n={}", moved_b, u.n);
+    u.b = String::from("B2");
+    println!("reinit n={}", u.n);
+
+    let mut v = Outer { a: Inner { name: String::from("V") }, b: String::from("W"), n: 2 };
+    if true {
+        let taken = v.a;
+        println!("taken_v={}", taken.name);
+    }
+    v.b = String::from("W2");
+
+    let mut w = Outer { a: Inner { name: String::from("W") }, b: String::from("X"), n: 3 };
+    if false {
+        let taken = w.a;
+        println!("never={}", taken.name);
+    }
+    println!("w_n={}", w.n);
+
+    let p = Outer { a: Inner { name: String::from("P") }, b: String::from("Q"), n: 4 };
+    match p {
+        Outer { a, b, .. } => println!("pat={} {}", a.name, b),
+    }
+
+    let e = E::A(Inner { name: String::from("E") });
+    match e {
+        E::A(inner) => println!("enum={}", inner.name),
+        E::B(text) => println!("enum_b={}", text),
+    }
+
+    let mut r = Outer { a: Inner { name: String::from("R") }, b: String::from("S"), n: 5 };
+    let old = r.a;
+    drop(old);
+    r.a = Inner { name: String::from("R2") };
+    println!("r_n={}", r.n);
+
+    maybe_move("M", true);
+    maybe_move("N", false);
+    println!("done");
+}
+"#,
+        )],
+        &[
+            "moved_b=B n=1",
+            "reinit n=1",
+            "taken_v=V",
+            "drop V",
+            "w_n=3",
+            "pat=P Q",
+            "drop P",
+            "enum=E",
+            "drop E",
+            "drop R",
+            "r_n=5",
+            "taken M",
+            "drop M",
+            "after true",
+            "after false",
+            "drop N",
+            "done",
+            "drop R2",
+            "drop W",
+            "drop A",
+        ],
+    );
+}
+
+#[test]
+fn drop_flags_match_drop_types_and_guard_moves_run() {
+    expect_run_leak_check(
+        "drop_flags_guard",
+        &[(
+            "root.fe",
+            r#"
+struct Tracked {
+    name: String,
+    other: String,
+}
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        println!("drop tracked {}", self.name);
+    }
+}
+fn take_owned(s: String) -> bool {
+    println!("take {}", s);
+    true
+}
+fn main() {
+    let t = Tracked { name: String::from("T"), other: String::from("O") };
+    match t {
+        Tracked { other, .. } => println!("moved {}", other),
+    }
+    let s = String::from("g");
+    match Some(1) {
+        Some(_) if take_owned(s) => println!("arm"),
+        _ => println!("other"),
+    }
+    match Some(String::from("b")) {
+        Some(bound) if take_owned(bound) => println!("bound_arm"),
+        _ => println!("none"),
+    }
+    println!("done");
+}
+"#,
+        )],
+        &[
+            "moved O",
+            "drop tracked T",
+            "take g",
+            "arm",
+            "take b",
+            "bound_arm",
+            "done",
+        ],
+    );
+}
+
+#[test]
+fn nll_field_precise_and_lifetime_run() {
+    expect_run_leak_check(
+        "nll_lifetimes",
+        &[(
+            "root.fe",
+            r#"
+struct Pair {
+    a: String,
+    b: String,
+}
+struct User {
+    name: String,
+    id: i32,
+}
+impl User {
+    fn name(&self) -> &str {
+        self.name.as_str()
+    }
+    fn name_explicit<'a>(&'a self) -> &'a str {
+        self.name.as_str()
+    }
+}
+fn first<'a>(x: &'a str, y: &'a str) -> &'a str {
+    x
+}
+fn pick<'a, 'b>(x: &'a str, y: &'b str) -> &'a str {
+    x
+}
+fn id<'a>(x: &'a str) -> &'a str {
+    x
+}
+fn label() -> &'static str {
+    "ok"
+}
+fn main() {
+    let mut v = 1;
+    let r = &v;
+    println!("r={}", r);
+    v = 2;
+    println!("v={}", v);
+
+    let mut r2 = &v;
+    r2 = &v;
+    println!("r2={}", *r2);
+    v = 3;
+
+    let mut p = Pair { a: String::from("left"), b: String::from("right") };
+    let ra = &p.a;
+    p.b.push_str("!");
+    println!("p_b={} ra={}", p.b, ra);
+    let rb = &mut p.b;
+    rb.push('?');
+    println!("rb={}", rb);
+    p.a.push_str("-");
+    println!("p_a={} rb2={}", p.a, rb);
+
+    let mut u = User { name: String::from("ada"), id: 1 };
+    println!("u={} {} {}", u.name(), u.name_explicit(), u.id);
+    println!("first={} pick={} label={}", first("x", "y"), pick("a", "b"), label());
+
+    let mut s = String::from("base");
+    let rr = id(s.as_str());
+    println!("rr={}", rr);
+    s = String::from("new");
+    println!("s={}", s);
+}
+"#,
+        )],
+        &[
+            "r=1",
+            "v=2",
+            "r2=2",
+            "p_b=right! ra=left",
+            "rb=right!?",
+            "p_a=left- rb2=right!?",
+            "u=ada ada 1",
+            "first=x pick=a label=ok",
+            "rr=base",
+            "s=new",
+        ],
+    );
+}
+
+#[test]
+fn nll_rejects_mutation_while_borrow_live() {
+    expect_error(
+        "nll_live_borrow",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let mut v = 1;
+    let r = &v;
+    v = 2;
+    println!("{}", r);
+}
+"#,
+        )],
+        "while it is borrowed",
+    );
+}
+
+#[test]
+fn nll_rejects_field_borrow_overlap() {
+    expect_error(
+        "nll_field_overlap",
+        &[(
+            "root.fe",
+            r#"
+struct S {
+    a: i32,
+    b: i32,
+}
+fn main() {
+    let mut s = S { a: 1, b: 2 };
+    let ma = &mut s.a;
+    let bad = &s.a;
+    println!("{} {}", ma, bad);
+}
+"#,
+        )],
+        "borrowed",
+    );
+}
+
+#[test]
+fn nll_rejects_call_borrow_mutation() {
+    expect_error(
+        "nll_call_borrow",
+        &[(
+            "root.fe",
+            r#"
+fn id<'a>(x: &'a str) -> &'a str {
+    x
+}
+fn main() {
+    let mut s = String::from("base");
+    let r = id(s.as_str());
+    s = String::from("new");
+    println!("{}", r);
+}
+"#,
+        )],
+        "while it is borrowed",
+    );
+}
+
+#[test]
+fn lifetime_rejects_local_reference_return() {
+    expect_error(
+        "lifetime_local",
+        &[(
+            "root.fe",
+            r#"
+fn bad() -> &str {
+    let s = String::from("x");
+    s.as_str()
+}
+fn main() {
+    println!("{}", bad());
+}
+"#,
+        )],
+        "cannot return reference to local",
+    );
+}
+
+#[test]
+fn lifetime_rejects_mismatch_and_unknown() {
+    expect_error(
+        "lifetime_mismatch",
+        &[(
+            "root.fe",
+            r#"
+fn bad<'a, 'b>(x: &'a str, y: &'b str) -> &'a str {
+    y
+}
+fn main() {
+    println!("{}", bad("a", "b"));
+}
+"#,
+        )],
+        "lifetime mismatch",
+    );
+    expect_error(
+        "lifetime_undeclared",
+        &[(
+            "root.fe",
+            r#"
+fn bad(x: &'a str) -> &'a str {
+    x
+}
+fn main() {
+    println!("{}", bad("a"));
+}
+"#,
+        )],
+        "undeclared lifetime",
+    );
+    expect_error(
+        "lifetime_missing",
+        &[(
+            "root.fe",
+            r#"
+fn bad(x: &str, y: &str) -> &str {
+    x
+}
+fn main() {
+    println!("{}", bad("a", "b"));
+}
+"#,
+        )],
+        "missing lifetime specifier",
+    );
+}
+
+#[test]
 fn rejects_borrow_conflict() {
     expect_error(
         "borrow",

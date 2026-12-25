@@ -30,8 +30,9 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
   `?`, modules, closures, `defer`, `class` sugar and hygienic expression macros.
 - **Types**: `String`/`&str`, `Vec<T>`, `HashMap<K, V>`, arrays, slices, tuples, references,
   raw pointers, function pointers, `Option`/`Result`, `dyn Trait`, `any`.
-- **Memory safety without a GC**: moves, borrow checking, deterministic drops, custom `Drop`,
-  explicit `drop(value)` and `--leak-check` allocation verification.
+- **Memory safety without a GC**: moves with per-place drop flags for conditional/partial
+  moves, NLL-style field-precise borrow checking, checked reference lifetimes, deterministic
+  drops, custom `Drop`, explicit `drop(value)` and `--leak-check` allocation verification.
 - **Standard library**: streaming/recursive file APIs (`std::fs`), JSON (`std::json`),
   C-string and UTF-16 marshaling (`std::marshal`), IO, environment, time, processes and threads,
   plus extended `String`/`str` helpers.
