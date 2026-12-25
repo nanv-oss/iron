@@ -10,7 +10,7 @@ const BALL_SIZE: i32 = 12;
 const BALL_SPEED_X: i32 = 5;
 const BALL_SPEED_Y: i32 = 4;
 
-extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == WM_DESTROY {
         unsafe { PostQuitMessage(0); }
         return 0;
