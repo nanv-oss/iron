@@ -144,15 +144,31 @@ fn tokenize(src: &str) -> Vec<Tok> {
             kind = TokKind::Word;
         } else if c.is_ascii_digit() {
             i += 1;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            if i + 1 < chars.len()
-                && chars[i] == '.'
-                && chars[i + 1].is_ascii_digit()
-            {
+            if c == '0' && i < chars.len() && matches!(chars[i], 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
                 i += 1;
                 while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            } else {
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+                if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+                    i += 1;
+                    if i < chars.len() && matches!(chars[i], '+' | '-') {
+                        i += 1;
+                    }
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+                while i < chars.len() && (chars[i].is_ascii_alphabetic() || chars[i].is_ascii_digit() || chars[i] == '_') {
                     i += 1;
                 }
             }
@@ -602,10 +618,12 @@ mod tests {
 
     #[test]
     fn preserves_generics_and_closures() {
-        let src = "fn apply(f:fn(i32)->i32,x:i32)->i32{f(x)}fn main(){let a=Vec::<i32>::new();let f=fn(v:i32){v+1};}";
+        let src = "fn apply(f:fn(i32)->i32,x:i32)->i32{f(x)}fn main(){let a=Vec::<i32>::new();let f=fn(v:i32){v+1};let r=&mut a;let e=1.0e-22;}";
         let formatted = format_source(src);
         assert!(formatted.contains("fn apply(f: fn(i32) -> i32, x: i32) -> i32 {"));
         assert!(formatted.contains("Vec::<i32>::new()"));
+        assert!(formatted.contains("&mut a"));
+        assert!(formatted.contains("1.0e-22"));
         assert_eq!(formatter_idempotent(src), formatted);
     }
 
