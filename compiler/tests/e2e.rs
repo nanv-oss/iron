@@ -1353,6 +1353,44 @@ fn main() {
 }
 
 #[test]
+fn std_mem_alloc_free_run() {
+    expect_run_leak_check(
+        "std_mem",
+        &[(
+            "root.fe",
+            r#"
+use std::mem;
+
+fn put(ptr: *mut u8, offset: usize, value: u8) {
+    let slot = (ptr as usize + offset) as *mut u8;
+    unsafe {
+        *slot = value;
+    }
+}
+
+fn get(ptr: *const u8, offset: usize) -> u8 {
+    let slot = (ptr as usize + offset) as *const u8;
+    unsafe {
+        *slot
+    }
+}
+
+fn main() {
+    let raw = mem::alloc(4) as *mut u8;
+    println!("nonnull={}", raw != 0 as *mut u8);
+    put(raw, 0, 104);
+    put(raw, 1, 105);
+    println!("bytes={}{}", get(raw as *const u8, 0) as char, get(raw as *const u8, 1) as char);
+    mem::free(raw as *mut c_void);
+    mem::free(0 as *mut c_void);
+}
+"#,
+        )],
+        &["nonnull=true", "bytes=hi"],
+    );
+}
+
+#[test]
 fn drop_flags_partial_and_conditional_moves_run() {
     expect_run_leak_check(
         "drop_flags_partial",

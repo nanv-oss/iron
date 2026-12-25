@@ -34,8 +34,9 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
   moves, NLL-style field-precise borrow checking, checked reference lifetimes, deterministic
   drops, custom `Drop`, explicit `drop(value)` and `--leak-check` allocation verification.
 - **Standard library**: written in Iron over thin C interop — streaming/recursive file APIs
-  (`std::fs`), JSON (`std::json`), C-string and UTF-16 marshaling (`std::marshal`), IO,
-  environment, time, processes and threads, plus extended `String`/`str` helpers.
+  (`std::fs`), JSON (`std::json`), C-string and UTF-16 marshaling (`std::marshal`), low-level
+  allocation (`std::mem`), IO, environment, time, processes and threads, plus extended
+  `String`/`str` helpers.
 - **C interop**: `extern "C"` declarations and exports, C type aliases, `c"..."` strings,
   variadic calls, `--emit-obj`, `--library static|shared` and native library linking.
 - **Tooling**: `ironc` CLI with progress tree and per-file IR cache, dead-code and

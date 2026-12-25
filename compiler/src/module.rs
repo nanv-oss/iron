@@ -97,6 +97,7 @@ pub fn load_project_with_overrides(
         ("thread", include_str!("../../std/thread.fe")),
         ("json", include_str!("../../std/json.fe")),
         ("marshal", include_str!("../../std/marshal.fe")),
+        ("mem", include_str!("../../std/mem.fe")),
     ];
     let base_dir = root_file
         .parent()

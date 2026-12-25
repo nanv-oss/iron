@@ -1,0 +1,23 @@
+//! Low-level heap allocation helpers.
+
+extern "C" {
+    fn iron_alloc(size: usize) -> *mut c_void;
+    fn iron_free(ptr: *mut c_void);
+}
+
+/// Allocate `size` bytes of uninitialized memory.
+///
+/// This is a low-level unchecked operation: the caller is responsible for
+/// initialization, bounds, and lifetime. The returned block must be released
+/// with [`free`]. Allocation failure panics; the runtime leak checker tracks
+/// these blocks under `--leak-check`.
+pub fn alloc(size: usize) -> *mut c_void {
+    iron_alloc(size)
+}
+
+/// Free a block previously returned by [`alloc`].
+///
+/// Passing a null pointer is a no-op.
+pub fn free(ptr: *mut c_void) {
+    iron_free(ptr);
+}

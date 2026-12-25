@@ -119,7 +119,7 @@ fn main() {
 ```
 compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, IR cache/optimizer, codegen, linter, analyzer)
 runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
-std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal)
+std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal, mem)
 editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
 examples/           runnable example programs
 benchmarks/         matched Iron and C benchmarks + run.ps1
@@ -1212,6 +1212,7 @@ is imported into every module.
 | `std::thread` | `thread::JoinHandle` (`join(&self)`), `spawn(f: fn()) -> JoinHandle` |
 | `std::json` | `Json` (`Null`, `Bool(bool)`, `Number(f64)`, `String(String)`, `Array(Vec<Json>)`, `Object(Vec<(String, Json)>)`), `parse(input) -> Result<Json, String>`, `stringify(value) -> String`; accessors `is_null`, `as_bool`, `as_f64`, `as_i64`, `as_str`, `as_array`, `as_object` and methods `parse`, `stringify`, `to_string` |
 | `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |
+| `std::mem` | `alloc(size: usize) -> *mut c_void` for uninitialized heap memory and `free(ptr: *mut c_void)` to release it; low-level unchecked allocation with no use-after-free checking (blocks are tracked by `--leak-check`) |
 
 Example:
 
@@ -1837,7 +1838,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
-7. `std` is compact: prelude, fs, io, env, time, process, thread, json, marshal; no networking/HTTP/async, crypto, regex, logging, CLI or database modules.
+7. `std` is compact: prelude, fs, io, env, time, process, thread, json, marshal, mem; no networking/HTTP/async, crypto, regex, logging, CLI or database modules.
 8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
    `macro_rules!`, derives or attribute macros; parameters evaluate once per use; macro
    bodies are hygienic with respect to caller locals (pass values as arguments); recursive
