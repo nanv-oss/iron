@@ -1,9 +1,18 @@
 extern "C" {
     fn iron_fs_read_to_string(path: &str, out: &mut String) -> bool;
     fn iron_fs_write_string(path: &str, contents: &str) -> bool;
+    fn iron_fs_append_string(path: &str, contents: &str) -> bool;
     fn iron_fs_exists(path: &str) -> bool;
+    fn iron_fs_is_file(path: &str) -> bool;
+    fn iron_fs_is_dir(path: &str) -> bool;
     fn iron_fs_create_dir(path: &str) -> bool;
+    fn iron_fs_create_dir_all(path: &str) -> bool;
     fn iron_fs_remove_file(path: &str) -> bool;
+    fn iron_fs_remove_dir(path: &str) -> bool;
+    fn iron_fs_remove_dir_all(path: &str) -> bool;
+    fn iron_fs_rename(from: &str, to: &str) -> bool;
+    fn iron_fs_copy(from: &str, to: &str) -> bool;
+    fn iron_fs_read_dir(path: &str, out: &mut String) -> bool;
 }
 
 /// Read a whole file as UTF-8 text.
@@ -25,12 +34,38 @@ pub fn write(path: &str, contents: &str) -> Result<(), String> {
     }
 }
 
+/// Append text to a file, creating it if needed.
+pub fn append(path: &str, contents: &str) -> Result<(), String> {
+    if iron_fs_append_string(path, contents) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not append to file: {}", path))
+    }
+}
+
 pub fn exists(path: &str) -> bool {
     iron_fs_exists(path)
 }
 
+pub fn is_file(path: &str) -> bool {
+    iron_fs_is_file(path)
+}
+
+pub fn is_dir(path: &str) -> bool {
+    iron_fs_is_dir(path)
+}
+
 pub fn create_dir(path: &str) -> Result<(), String> {
     if iron_fs_create_dir(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not create directory: {}", path))
+    }
+}
+
+/// Create a directory and any missing parent directories.
+pub fn create_dir_all(path: &str) -> Result<(), String> {
+    if iron_fs_create_dir_all(path) {
         Result::Ok(())
     } else {
         Result::Err(format!("could not create directory: {}", path))
@@ -43,4 +78,60 @@ pub fn remove_file(path: &str) -> Result<(), String> {
     } else {
         Result::Err(format!("could not remove file: {}", path))
     }
+}
+
+/// Remove an empty directory.
+pub fn remove_dir(path: &str) -> Result<(), String> {
+    if iron_fs_remove_dir(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not remove directory: {}", path))
+    }
+}
+
+/// Remove a directory and all of its contents.
+pub fn remove_dir_all(path: &str) -> Result<(), String> {
+    if iron_fs_remove_dir_all(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not remove directory: {}", path))
+    }
+}
+
+/// Rename or move a file or directory.
+pub fn rename(from: &str, to: &str) -> Result<(), String> {
+    if iron_fs_rename(from, to) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not rename {} to {}", from, to))
+    }
+}
+
+/// Copy a file's contents to another path.
+pub fn copy(from: &str, to: &str) -> Result<(), String> {
+    if iron_fs_copy(from, to) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not copy {} to {}", from, to))
+    }
+}
+
+/// List directory entry names, excluding `.` and `..`.
+pub fn read_dir(path: &str) -> Result<Vec<String>, String> {
+    let mut raw = String::new();
+    if !iron_fs_read_dir(path, &mut raw) {
+        return Result::Err(format!("could not read directory: {}", path));
+    }
+    let mut names: Vec<String> = Vec::new();
+    let view = raw.as_str();
+    let mut start = 0;
+    let mut i = 0;
+    while i < view.len() {
+        if view.byte_at(i) == 0 {
+            names.push(view.slice(start, i).to_string());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Result::Ok(names)
 }

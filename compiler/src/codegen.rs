@@ -1381,14 +1381,34 @@ impl<'a> Codegen<'a> {
     ) -> Result<()> {
         self.match_id += 1;
         let id = self.match_id;
-        let subject = format!("_m_{}", id);
-        let matched = format!("_matched_{}", id);
+        let subject_var = format!("_m_{}", id);
         let value = self.emit_expr(scrutinee)?;
         self.indent(out, indent);
         let _ = writeln!(out, "{{");
         self.indent(out, indent + 1);
-        let _ = writeln!(out, "{} {} = {};", self.c_ty(&scrutinee.ty), subject, value);
+        let subject = if owned {
+            let _ = writeln!(
+                out,
+                "{} {} = {};",
+                self.c_ty(&scrutinee.ty),
+                subject_var,
+                value
+            );
+            subject_var.clone()
+        } else {
+            // Borrowing matches inspect the original place; copying the
+            // scrutinee would leave references bound in arm results dangling.
+            let _ = writeln!(
+                out,
+                "{}* {} = &({});",
+                self.c_ty(&scrutinee.ty),
+                subject_var,
+                value
+            );
+            format!("(*{})", subject_var)
+        };
         self.indent(out, indent + 1);
+        let matched = format!("_matched_{}", id);
         let _ = writeln!(out, "bool {} = false;", matched);
         // The subject owns the scrutinee until arm bindings move fields out of
         // it (the moved slots are zeroed); it is dropped after the arms.

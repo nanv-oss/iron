@@ -6,6 +6,8 @@
 
 #include "ironrt.h"
 
+#include <errno.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -114,6 +117,65 @@ bool iron_fs_write_string(IronStr path, IronStr contents) {
     return ok;
 }
 
+bool iron_fs_append_string(IronStr path, IronStr contents) {
+    char* p = dup_str(path);
+    FILE* f = fopen(p, "ab");
+    iron_free(p);
+    if (f == NULL) {
+        return false;
+    }
+    bool ok = true;
+    if (contents.len > 0) {
+        ok = fwrite(contents.data, 1, contents.len, f) == contents.len;
+    }
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+static bool iron_fs_path_is_dir(const char* p) {
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static bool iron_fs_path_is_file(const char* p) {
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static bool iron_fs_mkdir_one(const char* p) {
+#if defined(_WIN32)
+    return _mkdir(p) == 0;
+#else
+    return mkdir(p, 0777) == 0;
+#endif
+}
+
+bool iron_fs_is_file(IronStr path) {
+    char* p = dup_str(path);
+    bool ok = iron_fs_path_is_file(p);
+    iron_free(p);
+    return ok;
+}
+
+bool iron_fs_is_dir(IronStr path) {
+    char* p = dup_str(path);
+    bool ok = iron_fs_path_is_dir(p);
+    iron_free(p);
+    return ok;
+}
+
 bool iron_fs_exists(IronStr path) {
     char* p = dup_str(path);
 #if defined(_WIN32)
@@ -127,13 +189,41 @@ bool iron_fs_exists(IronStr path) {
 
 bool iron_fs_create_dir(IronStr path) {
     char* p = dup_str(path);
-#if defined(_WIN32)
-    int rc = _mkdir(p);
-#else
-    int rc = mkdir(p, 0777);
-#endif
+    int rc = iron_fs_mkdir_one(p) ? 0 : -1;
     iron_free(p);
     return rc == 0;
+}
+
+bool iron_fs_create_dir_all(IronStr path) {
+    char* p = dup_str(path);
+    bool ok = true;
+    if (p[0] == '\0') {
+        iron_free(p);
+        return false;
+    }
+    size_t len = strlen(p);
+    for (size_t i = 1; i <= len; i++) {
+        bool at_sep = i == len || p[i] == '/' || p[i] == '\\';
+        if (!at_sep) {
+            continue;
+        }
+        char saved = p[i];
+        p[i] = '\0';
+        bool skip = p[0] == '\0' || (p[1] == ':' && (p[2] == '\0'));
+        if (!skip && !iron_fs_path_is_dir(p)) {
+            if (!iron_fs_mkdir_one(p) && !iron_fs_path_is_dir(p)) {
+                ok = false;
+                p[i] = saved;
+                break;
+            }
+        }
+        p[i] = saved;
+    }
+    if (ok) {
+        ok = iron_fs_path_is_dir(p);
+    }
+    iron_free(p);
+    return ok;
 }
 
 bool iron_fs_remove_file(IronStr path) {
@@ -141,6 +231,223 @@ bool iron_fs_remove_file(IronStr path) {
     int rc = remove(p);
     iron_free(p);
     return rc == 0;
+}
+
+bool iron_fs_remove_dir(IronStr path) {
+    char* p = dup_str(path);
+#if defined(_WIN32)
+    int rc = _rmdir(p);
+#else
+    int rc = rmdir(p);
+#endif
+    iron_free(p);
+    return rc == 0;
+}
+
+static bool iron_fs_remove_tree(const char* path) {
+    if (iron_fs_path_is_dir(path)) {
+#if defined(_WIN32)
+        size_t plen = strlen(path);
+        char* pattern = (char*)iron_alloc(plen + 3);
+        memcpy(pattern, path, plen);
+        if (plen > 0 && (path[plen - 1] == '\\' || path[plen - 1] == '/')) {
+            pattern[plen] = '*';
+            pattern[plen + 1] = '\0';
+        } else {
+            pattern[plen] = '\\';
+            pattern[plen + 1] = '*';
+            pattern[plen + 2] = '\0';
+        }
+        WIN32_FIND_DATAA data;
+        HANDLE h = FindFirstFileA(pattern, &data);
+        iron_free(pattern);
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        bool ok = true;
+        do {
+            if (strcmp(data.cFileName, ".") == 0 ||
+                strcmp(data.cFileName, "..") == 0) {
+                continue;
+            }
+            size_t nlen = strlen(data.cFileName);
+            char* child = (char*)iron_alloc(plen + nlen + 3);
+            memcpy(child, path, plen);
+            size_t off = plen;
+            if (plen > 0 && path[plen - 1] != '\\' && path[plen - 1] != '/') {
+                child[off++] = '\\';
+            }
+            memcpy(child + off, data.cFileName, nlen + 1);
+            bool okc = iron_fs_remove_tree(child);
+            iron_free(child);
+            if (!okc) {
+                ok = false;
+            }
+        } while (FindNextFileA(h, &data));
+        FindClose(h);
+        if (!ok) {
+            return false;
+        }
+        return _rmdir(path) == 0;
+#else
+        DIR* d = opendir(path);
+        if (d == NULL) {
+            return false;
+        }
+        size_t plen = strlen(path);
+        bool ok = true;
+        struct dirent* ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            size_t nlen = strlen(ent->d_name);
+            char* child = (char*)iron_alloc(plen + nlen + 3);
+            memcpy(child, path, plen);
+            size_t off = plen;
+            if (plen > 0 && path[plen - 1] != '/') {
+                child[off++] = '/';
+            }
+            memcpy(child + off, ent->d_name, nlen + 1);
+            bool okc = iron_fs_remove_tree(child);
+            iron_free(child);
+            if (!okc) {
+                ok = false;
+            }
+        }
+        closedir(d);
+        if (!ok) {
+            return false;
+        }
+        return rmdir(path) == 0;
+#endif
+    }
+    return remove(path) == 0;
+}
+
+bool iron_fs_remove_dir_all(IronStr path) {
+    char* p = dup_str(path);
+    bool ok = iron_fs_remove_tree(p);
+    iron_free(p);
+    return ok;
+}
+
+bool iron_fs_rename(IronStr from, IronStr to) {
+    char* a = dup_str(from);
+    char* b = dup_str(to);
+#if defined(_WIN32)
+    bool ok = MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    bool ok = rename(a, b) == 0;
+#endif
+    iron_free(a);
+    iron_free(b);
+    return ok;
+}
+
+bool iron_fs_copy(IronStr from, IronStr to) {
+    char* a = dup_str(from);
+    char* b = dup_str(to);
+    FILE* in = fopen(a, "rb");
+    if (in == NULL) {
+        iron_free(a);
+        iron_free(b);
+        return false;
+    }
+    FILE* out = fopen(b, "wb");
+    iron_free(a);
+    iron_free(b);
+    if (out == NULL) {
+        fclose(in);
+        return false;
+    }
+    char buf[8192];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in)) {
+        ok = false;
+    }
+    if (fclose(in) != 0) {
+        ok = false;
+    }
+    if (fclose(out) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+bool iron_fs_read_dir(IronStr path, IronString* out) {
+    char* p = dup_str(path);
+#if defined(_WIN32)
+    size_t plen = strlen(p);
+    char* pattern = (char*)iron_alloc(plen + 3);
+    memcpy(pattern, p, plen);
+    if (plen > 0 && (p[plen - 1] == '\\' || p[plen - 1] == '/')) {
+        pattern[plen] = '*';
+        pattern[plen + 1] = '\0';
+    } else {
+        pattern[plen] = '\\';
+        pattern[plen + 1] = '*';
+        pattern[plen + 2] = '\0';
+    }
+    iron_free(p);
+    WIN32_FIND_DATAA data;
+    HANDLE h = FindFirstFileA(pattern, &data);
+    iron_free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    do {
+        if (strcmp(data.cFileName, ".") == 0 ||
+            strcmp(data.cFileName, "..") == 0) {
+            continue;
+        }
+        iron_string_append_str(out, iron_str_cstr(data.cFileName));
+        iron_string_append_char(out, 0);
+    } while (FindNextFileA(h, &data));
+    FindClose(h);
+    return true;
+#else
+    DIR* d = opendir(p);
+    iron_free(p);
+    if (d == NULL) {
+        return false;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        iron_string_append_str(out, iron_str_cstr(ent->d_name));
+        iron_string_append_char(out, 0);
+    }
+    closedir(d);
+    return true;
+#endif
+}
+
+bool iron_str_parse_f64(IronStr s, double* out) {
+    char* p = (char*)iron_alloc(s.len + 1);
+    if (s.len > 0 && s.data != NULL) {
+        memcpy(p, s.data, s.len);
+    }
+    p[s.len] = '\0';
+    char* end = NULL;
+    errno = 0;
+    double v = strtod(p, &end);
+    bool ok = end != NULL && end != p && *end == '\0' && errno != ERANGE &&
+              v == v && v <= DBL_MAX && v >= -DBL_MAX;
+    iron_free(p);
+    if (ok) {
+        *out = v;
+    }
+    return ok;
 }
 
 int64_t iron_time_millis(void) {

@@ -5539,6 +5539,22 @@ impl Checker {
                     span,
                 )))
             }
+            ["String", "with_capacity"] => {
+                if args.len() != 1 {
+                    return self.err("`String::with_capacity` takes one argument", span);
+                }
+                let capacity = self.lower_expr(&args[0].value, Some(&Ty::usize()))?;
+                let capacity =
+                    self.coerce_expr(capacity, &Ty::usize(), args[0].value.span)?;
+                Ok(Some(TExpr::new(
+                    TExprKind::Call {
+                        func: "iron_string_with_capacity".into(),
+                        args: vec![capacity],
+                    },
+                    Ty::String,
+                    span,
+                )))
+            }
             ["Vec", "new"] => {
                 let elem = match expected {
                     Some(Ty::Vec(e)) => (**e).clone(),
@@ -6270,6 +6286,16 @@ impl Checker {
         }
     }
 
+    fn lower_builtin_str_arg(&mut self, args: &[CallArg], index: usize) -> Result<TExpr> {
+        let arg = self.lower_expr(&args[index].value, Some(&Ty::Str))?;
+        self.coerce_expr(arg, &Ty::Str, args[index].value.span)
+    }
+
+    fn lower_builtin_usize_arg(&mut self, args: &[CallArg], index: usize) -> Result<TExpr> {
+        let arg = self.lower_expr(&args[index].value, Some(&Ty::usize()))?;
+        self.coerce_expr(arg, &Ty::usize(), args[index].value.span)
+    }
+
     fn lower_builtin_method(
         &mut self,
         recv: TExpr,
@@ -6796,6 +6822,152 @@ impl Checker {
                         span,
                     )))
                 }
+                "trim_start" | "trim_end" => {
+                    let view = self.string_view(recv, span);
+                    let func = if method == "trim_start" {
+                        "iron_str_trim_start"
+                    } else {
+                        "iron_str_trim_end"
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![view],
+                        },
+                        Ty::Str,
+                        span,
+                    )))
+                }
+                "find" | "rfind" => {
+                    if args.len() != 1 {
+                        return self.err(format!("`{}` takes one argument", method), span);
+                    }
+                    let needle = self.lower_builtin_str_arg(args, 0)?;
+                    let view = self.string_view(recv, span);
+                    let func = if method == "find" {
+                        "iron_str_find"
+                    } else {
+                        "iron_str_rfind"
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![view, needle],
+                        },
+                        Ty::Int(IntTy::I64),
+                        span,
+                    )))
+                }
+                "slice" | "substring" => {
+                    if args.len() != 2 {
+                        return self.err(format!("`{}` takes two arguments", method), span);
+                    }
+                    let start = self.lower_builtin_usize_arg(args, 0)?;
+                    let end = self.lower_builtin_usize_arg(args, 1)?;
+                    let view = self.string_view(recv, span);
+                    let (func, ty) = if method == "slice" {
+                        ("iron_str_slice", Ty::Str)
+                    } else {
+                        ("iron_str_substring", Ty::String)
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![view, start, end],
+                        },
+                        ty,
+                        span,
+                    )))
+                }
+                "replace" => {
+                    if args.len() != 2 {
+                        return self.err("`replace` takes two arguments", span);
+                    }
+                    let from = self.lower_builtin_str_arg(args, 0)?;
+                    let to = self.lower_builtin_str_arg(args, 1)?;
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_replace".into(),
+                            args: vec![view, from, to],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "repeat" => {
+                    if args.len() != 1 {
+                        return self.err("`repeat` takes one argument", span);
+                    }
+                    let count = self.lower_builtin_usize_arg(args, 0)?;
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_repeat".into(),
+                            args: vec![view, count],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "reverse" => {
+                    if !args.is_empty() {
+                        return self.err("`reverse` takes no arguments", span);
+                    }
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_reverse".into(),
+                            args: vec![view],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "char_len" => {
+                    if !args.is_empty() {
+                        return self.err("`char_len` takes no arguments", span);
+                    }
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_char_len".into(),
+                            args: vec![view],
+                        },
+                        Ty::usize(),
+                        span,
+                    )))
+                }
+                "char_at" => {
+                    if args.len() != 1 {
+                        return self.err("`char_at` takes one argument", span);
+                    }
+                    let index = self.lower_builtin_usize_arg(args, 0)?;
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_char_at".into(),
+                            args: vec![view, index],
+                        },
+                        Ty::Int(IntTy::I64),
+                        span,
+                    )))
+                }
+                "byte_at" => {
+                    if args.len() != 1 {
+                        return self.err("`byte_at` takes one argument", span);
+                    }
+                    let index = self.lower_builtin_usize_arg(args, 0)?;
+                    let view = self.string_view(recv, span);
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_byte_at".into(),
+                            args: vec![view, index],
+                        },
+                        Ty::Int(IntTy::U8),
+                        span,
+                    )))
+                }
                 "to_uppercase" | "to_lowercase" => {
                     let view = self.string_view(recv, span);
                     let func = if method == "to_uppercase" {
@@ -6885,6 +7057,143 @@ impl Checker {
                     Ty::Str,
                     span,
                 ))),
+                "trim_start" | "trim_end" => {
+                    let func = if method == "trim_start" {
+                        "iron_str_trim_start"
+                    } else {
+                        "iron_str_trim_end"
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![recv],
+                        },
+                        Ty::Str,
+                        span,
+                    )))
+                }
+                "find" | "rfind" => {
+                    if args.len() != 1 {
+                        return self.err(format!("`{}` takes one argument", method), span);
+                    }
+                    let needle = self.lower_builtin_str_arg(args, 0)?;
+                    let func = if method == "find" {
+                        "iron_str_find"
+                    } else {
+                        "iron_str_rfind"
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![recv, needle],
+                        },
+                        Ty::Int(IntTy::I64),
+                        span,
+                    )))
+                }
+                "slice" | "substring" => {
+                    if args.len() != 2 {
+                        return self.err(format!("`{}` takes two arguments", method), span);
+                    }
+                    let start = self.lower_builtin_usize_arg(args, 0)?;
+                    let end = self.lower_builtin_usize_arg(args, 1)?;
+                    let (func, ty) = if method == "slice" {
+                        ("iron_str_slice", Ty::Str)
+                    } else {
+                        ("iron_str_substring", Ty::String)
+                    };
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: func.into(),
+                            args: vec![recv, start, end],
+                        },
+                        ty,
+                        span,
+                    )))
+                }
+                "replace" => {
+                    if args.len() != 2 {
+                        return self.err("`replace` takes two arguments", span);
+                    }
+                    let from = self.lower_builtin_str_arg(args, 0)?;
+                    let to = self.lower_builtin_str_arg(args, 1)?;
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_replace".into(),
+                            args: vec![recv, from, to],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "repeat" => {
+                    if args.len() != 1 {
+                        return self.err("`repeat` takes one argument", span);
+                    }
+                    let count = self.lower_builtin_usize_arg(args, 0)?;
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_repeat".into(),
+                            args: vec![recv, count],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "reverse" => {
+                    if !args.is_empty() {
+                        return self.err("`reverse` takes no arguments", span);
+                    }
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_string_reverse".into(),
+                            args: vec![recv],
+                        },
+                        Ty::String,
+                        span,
+                    )))
+                }
+                "char_len" => {
+                    if !args.is_empty() {
+                        return self.err("`char_len` takes no arguments", span);
+                    }
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_char_len".into(),
+                            args: vec![recv],
+                        },
+                        Ty::usize(),
+                        span,
+                    )))
+                }
+                "char_at" => {
+                    if args.len() != 1 {
+                        return self.err("`char_at` takes one argument", span);
+                    }
+                    let index = self.lower_builtin_usize_arg(args, 0)?;
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_char_at".into(),
+                            args: vec![recv, index],
+                        },
+                        Ty::Int(IntTy::I64),
+                        span,
+                    )))
+                }
+                "byte_at" => {
+                    if args.len() != 1 {
+                        return self.err("`byte_at` takes one argument", span);
+                    }
+                    let index = self.lower_builtin_usize_arg(args, 0)?;
+                    Ok(Some(TExpr::new(
+                        TExprKind::Call {
+                            func: "iron_str_byte_at".into(),
+                            args: vec![recv, index],
+                        },
+                        Ty::Int(IntTy::U8),
+                        span,
+                    )))
+                }
                 "to_uppercase" | "to_lowercase" => {
                     let func = if method == "to_uppercase" {
                         "iron_string_uppercase"

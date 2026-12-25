@@ -1,0 +1,107 @@
+//! Helpers for C strings and UTF-8 <-> UTF-16 conversion.
+
+extern "C" {
+    fn iron_marshal_cstr_from_str(s: &str) -> *mut c_char;
+    fn iron_marshal_cstr_free(ptr: *mut c_char);
+    fn iron_marshal_string_from_cstr(ptr: *const c_char, out: &mut String) -> bool;
+    fn iron_marshal_str_from_cstr(ptr: *const c_char) -> &str;
+    fn iron_marshal_utf8_to_utf16(s: &str, out: &mut Vec<u16>);
+    fn iron_marshal_utf16_to_utf8(units: &[u16], out: &mut String) -> bool;
+}
+
+/// An owned, NUL-terminated C string.
+///
+/// The buffer is freed automatically when the value is dropped.
+pub struct CString {
+    ptr: *mut c_char,
+}
+
+impl CString {
+    /// Copy `value` into a new NUL-terminated C string.
+    ///
+    /// Returns an error if `value` contains an interior NUL byte.
+    pub fn new(value: &str) -> Result<CString, String> {
+        let ptr = iron_marshal_cstr_from_str(value);
+        if ptr == 0 as *mut c_char {
+            Result::Err(String::from("string contains an interior NUL byte"))
+        } else {
+            Result::Ok(CString { ptr: ptr })
+        }
+    }
+
+    /// Raw pointer to the NUL-terminated buffer.
+    pub fn as_ptr(&self) -> *const c_char {
+        self.ptr as *const c_char
+    }
+
+    /// Borrow the contents without the trailing NUL.
+    pub fn as_str(&self) -> &str {
+        iron_marshal_str_from_cstr(self.ptr as *const c_char)
+    }
+
+    /// Byte length, excluding the trailing NUL.
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    /// True when the C string is empty.
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
+    /// Copy the contents into an owned `String`.
+    pub fn to_string(&self) -> String {
+        let mut out = String::new();
+        if !iron_marshal_string_from_cstr(self.ptr as *const c_char, &mut out) {
+            out.clear();
+        }
+        out
+    }
+
+    /// Consume the C string and return its contents as an owned `String`.
+    pub fn into_string(self) -> String {
+        self.to_string()
+    }
+}
+
+impl Drop for CString {
+    fn drop(&mut self) {
+        iron_marshal_cstr_free(self.ptr);
+    }
+}
+
+/// Copy a NUL-terminated C string into an owned `String`.
+/// Returns `None` for a null pointer.
+pub fn string_from_cstr(ptr: *const c_char) -> Option<String> {
+    let mut out = String::new();
+    if iron_marshal_string_from_cstr(ptr, &mut out) {
+        Option::Some(out)
+    } else {
+        Option::None
+    }
+}
+
+/// Borrow a NUL-terminated C string as a string slice.
+/// A null pointer produces an empty slice.
+pub fn str_from_cstr(ptr: *const c_char) -> &str {
+    iron_marshal_str_from_cstr(ptr)
+}
+
+/// Convert UTF-8 text to UTF-16 code units.
+pub fn utf8_to_utf16(text: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    iron_marshal_utf8_to_utf16(text, &mut out);
+    out
+}
+
+/// Convert UTF-16 code units to UTF-8 text.
+///
+/// Returns an error for unpaired surrogates.
+pub fn utf16_to_utf8(units: &[u16]) -> Result<String, String> {
+    let mut out = String::new();
+    if iron_marshal_utf16_to_utf8(units, &mut out) {
+        Result::Ok(out)
+    } else {
+        Result::Err(String::from("invalid UTF-16 sequence"))
+    }
+}

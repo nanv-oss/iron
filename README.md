@@ -51,6 +51,10 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   into C programs, `--library static|shared` to build static archives or shared libraries
   (with the runtime included; Windows shared builds also install the import library),
   `-l`/`-L` and `#[link("...")]` for native libraries.
+- **Standard library**: prelude `Option`/`Result`, file system (`std::fs` with recursive
+  directory operations and directory listing), environment/process/threads/time, JSON parsing
+  and serialization (`std::json`), C-string/UTF-16 marshaling (`std::marshal`), and extended
+  `String`/`str` search, slicing, replacement, repeat, reverse and Unicode helpers.
 - **Module search paths**: `-M` / `--module-path`, `IRON_PATH`, and an implicit `modules/`
   directory next to the root file, in addition to the declaring file's directory.
 - **Incremental builds & optimization**: each source file's TIR is cached under
@@ -99,10 +103,10 @@ compiler/
   tests/e2e.rs     end-to-end tests (compile, run, leak-check, lint, interop, analyzer)
 runtime/
   include/ironrt.h runtime ABI
-  src/             memory (with optional leak tracking), strings, I/O, any, platform, threads
+  src/             memory (with optional leak tracking), strings, I/O, any, platform, marshal, threads
 std/
   prelude.fe       Option, Result and their methods
-  fs.fe io.fe env.fe time.fe process.fe thread.fe
+  fs.fe io.fe env.fe time.fe process.fe thread.fe json.fe marshal.fe
 editors/vscode/    VS Code extension (IntelliSense, live diagnostics, grammar, snippets, commands)
 examples/          25 runnable Iron programs
 benchmarks/        matched Iron and C programs + run.ps1

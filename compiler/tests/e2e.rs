@@ -937,6 +937,282 @@ fn main() -> Result<(), String> {
 }
 
 #[test]
+fn string_extended_methods_run() {
+    expect_run_leak_check(
+        "string_extended",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let mut s = String::with_capacity(8);
+    s.push_str("  Hello, Iron!  ");
+    println!("trim=[{}]", s.trim());
+    println!("trim_start=[{}]", s.trim_start());
+    println!("trim_end=[{}]", s.trim_end());
+    println!("find={} rfind={}", s.find("l"), s.rfind("l"));
+    println!("slice=[{}] sub=[{}]", s.slice(2, 7), s.substring(2, 7));
+    println!("replace=[{}]", s.replace("Iron", "Rust"));
+    println!("repeat={} reverse={}", "ab".repeat(3), "abc".reverse());
+    let u = "h\u{00e9}llo";
+    println!("chars={} cp1={} b1={}", u.char_len(), u.char_at(1), u.byte_at(1));
+    let t = "Hello";
+    println!("str_find={} out={}", t.find("lo"), t.char_at(99));
+    let rev = u.reverse();
+    println!("rev_chars={} rev_first={}", rev.char_len(), rev.char_at(0));
+    let mut cap = String::with_capacity(4);
+    cap.push_str("xy");
+    println!("cap={}", cap);
+}
+"#,
+        )],
+        &[
+            "trim=[Hello, Iron!]",
+            "trim_start=[Hello, Iron!  ]",
+            "trim_end=[  Hello, Iron!]",
+            "find=4 rfind=5",
+            "slice=[Hello] sub=[Hello]",
+            "replace=[  Hello, Rust!  ]",
+            "repeat=ababab reverse=cba",
+            "chars=5 cp1=233 b1=195",
+            "str_find=3 out=-1",
+            "rev_chars=5 rev_first=111",
+            "cap=xy",
+        ],
+    );
+}
+
+#[test]
+fn string_methods_reject_bad_arguments() {
+    expect_error(
+        "string_method_args",
+        &[(
+            "root.fe",
+            r#"
+fn main() {
+    let s = String::from("abc");
+    let _ = s.slice(1);
+}
+"#,
+        )],
+        "takes two arguments",
+    );
+}
+
+#[test]
+fn std_fs_extended_runs() {
+    expect_run_leak_check(
+        "std_fs_extended",
+        &[(
+            "root.fe",
+            r#"
+use std::fs;
+
+fn main() -> Result<(), String> {
+    let base = "iron_fs_test";
+    if fs::exists(base) {
+        fs::remove_dir_all(base)?;
+    }
+    fs::create_dir_all("iron_fs_test/a/b")?;
+    println!("dir={} file={}", fs::is_dir(base), fs::is_file(base));
+    let p = "iron_fs_test/a/b/data.txt";
+    fs::write(p, "hello")?;
+    fs::append(p, " world")?;
+    println!("content={}", fs::read_to_string(p)?);
+    println!("is_file={} exists={}", fs::is_file(p), fs::exists(p));
+    fs::copy(p, "iron_fs_test/a/b/copy.txt")?;
+    println!("copy={}", fs::read_to_string("iron_fs_test/a/b/copy.txt")?);
+    fs::rename("iron_fs_test/a/b/copy.txt", "iron_fs_test/a/b/moved.txt")?;
+    println!("renamed={} old={}", fs::exists("iron_fs_test/a/b/moved.txt"), fs::exists("iron_fs_test/a/b/copy.txt"));
+    let names = fs::read_dir("iron_fs_test/a/b")?;
+    println!("names={}", names.len());
+    let mut found = false;
+    for name in &names {
+        if name.as_str() == "moved.txt" {
+            found = true;
+        }
+    }
+    println!("found={}", found);
+    fs::remove_file(p)?;
+    fs::remove_file("iron_fs_test/a/b/moved.txt")?;
+    fs::remove_dir("iron_fs_test/a/b")?;
+    fs::remove_dir_all(base)?;
+    println!("done={}", !fs::exists(base));
+    Result::Ok(())
+}
+"#,
+        )],
+        &[
+            "dir=true file=false",
+            "content=hello world",
+            "is_file=true exists=true",
+            "copy=hello world",
+            "renamed=true old=false",
+            "names=2",
+            "found=true",
+            "done=true",
+        ],
+    );
+}
+
+#[test]
+fn std_json_runs() {
+    expect_run_leak_check(
+        "std_json",
+        &[(
+            "root.fe",
+            r#"
+use std::json;
+
+fn main() {
+    let text = "{\"name\":\"Iron\",\"version\":1.5,\"tags\":[\"fast\",\"safe\"],\"ok\":true,\"empty\":null}";
+    match json::parse(text) {
+        Ok(v) => {
+            println!("roundtrip={}", v.to_string());
+            println!("null={} bool={}", v.is_null(), v.as_bool().is_some());
+            match v.as_object() {
+                Some(entries) => {
+                    println!("entries={}", entries.len());
+                    for entry in entries {
+                        println!("key={}", entry.0.as_str());
+                    }
+                }
+                None => println!("no_object"),
+            }
+        }
+        Err(e) => println!("parse_error={}", e),
+    }
+    let n = json::parse("42").unwrap();
+    println!("int={}", n.as_i64().unwrap());
+    let f = json::parse("1.5").unwrap();
+    println!("num={} nonint={}", f.as_f64().unwrap(), f.as_i64().is_none());
+    let b = json::parse("true").unwrap();
+    println!("bool={}", b.as_bool().unwrap());
+    let s = json::parse("\"h\\u00e9\\ud83d\\ude00\"").unwrap();
+    println!("str_chars={} cp1={}", s.as_str().unwrap().char_len(), s.as_str().unwrap().char_at(1));
+    let a = json::parse("[1,2,3]").unwrap();
+    println!("arr_len={}", a.as_array().unwrap().len());
+    let nul = json::parse("null").unwrap();
+    println!("null={}", nul.is_null());
+    let nested = json::parse("{\"a\":[1,2,{\"b\":\"x\"}],\"c\":false}").unwrap();
+    println!("nested={}", json::stringify(&nested));
+    let escaped = json::parse("\"line\\nquote\\\"tab\\t\"").unwrap();
+    println!("escaped={}", escaped.stringify());
+    let manual = json::Json::Object(vec![
+        (String::from("n"), json::Json::Number(0.1)),
+        (String::from("s"), json::Json::String(String::from("ok"))),
+    ]);
+    println!("manual={}", manual.to_string());
+    match json::parse("[1,]") {
+        Ok(_) => println!("trailing=ok"),
+        Err(_) => println!("trailing=err"),
+    }
+    match json::parse("\"\\ud800\"") {
+        Ok(_) => println!("surrogate=ok"),
+        Err(_) => println!("surrogate=err"),
+    }
+    match json::parse("01") {
+        Ok(_) => println!("leading=ok"),
+        Err(_) => println!("leading=err"),
+    }
+}
+"#,
+        )],
+        &[
+            "roundtrip={\"name\":\"Iron\",\"version\":1.5,\"tags\":[\"fast\",\"safe\"],\"ok\":true,\"empty\":null}",
+            "null=false bool=false",
+            "entries=5",
+            "key=name",
+            "key=version",
+            "key=tags",
+            "key=ok",
+            "key=empty",
+            "int=42",
+            "num=1.5 nonint=true",
+            "bool=true",
+            "str_chars=3 cp1=233",
+            "arr_len=3",
+            "null=true",
+            "nested={\"a\":[1,2,{\"b\":\"x\"}],\"c\":false}",
+            "escaped=\"line\\nquote\\\"tab\\t\"",
+            "manual={\"n\":0.1,\"s\":\"ok\"}",
+            "trailing=err",
+            "surrogate=err",
+            "leading=err",
+        ],
+    );
+}
+
+#[test]
+fn std_marshal_runs() {
+    expect_run_leak_check(
+        "std_marshal",
+        &[(
+            "root.fe",
+            r#"
+use std::marshal;
+
+fn main() {
+    match marshal::CString::new("iron") {
+        Ok(c) => {
+            println!("cstr={} len={} empty={}", c.as_str(), c.len(), c.is_empty());
+            println!("owned={}", c.to_string());
+            match marshal::string_from_cstr(c.as_ptr()) {
+                Some(v) => println!("from_ptr={}", v),
+                None => println!("from_ptr=none"),
+            }
+            println!("str_from_ptr={}", marshal::str_from_cstr(c.as_ptr()));
+            let moved = c.into_string();
+            println!("into={}", moved);
+        }
+        Err(_) => println!("err"),
+    }
+    match marshal::CString::new("a\u{0}b") {
+        Ok(_) => println!("nul=ok"),
+        Err(_) => println!("nul=err"),
+    }
+    let null = 0 as *const c_char;
+    match marshal::string_from_cstr(null) {
+        Some(_) => println!("null=some"),
+        None => println!("null=none"),
+    }
+    println!("null_str=[{}]", marshal::str_from_cstr(null));
+    let units = marshal::utf8_to_utf16("A\u{1F600}\u{00e9}");
+    println!("units={} u1={} u2={}", units.len(), units[1], units[2]);
+    match marshal::utf16_to_utf8(&units) {
+        Ok(s) => println!("utf8_len={} cp0={}", s.char_len(), s.char_at(0)),
+        Err(_) => println!("utf8_err"),
+    }
+    let bad = vec![0xD800u16];
+    match marshal::utf16_to_utf8(&bad) {
+        Ok(_) => println!("bad=ok"),
+        Err(_) => println!("bad=err"),
+    }
+    let pair = vec![0xD83Du16, 0xDE00u16];
+    match marshal::utf16_to_utf8(&pair) {
+        Ok(s) => println!("pair_chars={} cp0={}", s.char_len(), s.char_at(0)),
+        Err(_) => println!("pair_err"),
+    }
+}
+"#,
+        )],
+        &[
+            "cstr=iron len=4 empty=false",
+            "owned=iron",
+            "from_ptr=iron",
+            "str_from_ptr=iron",
+            "into=iron",
+            "nul=err",
+            "null=none",
+            "null_str=[]",
+            "units=4 u1=55357 u2=56832",
+            "utf8_len=3 cp0=65",
+            "bad=err",
+            "pair_chars=1 cp0=128512",
+        ],
+    );
+}
+
+#[test]
 fn rejects_borrow_conflict() {
     expect_error(
         "borrow",

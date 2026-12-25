@@ -182,6 +182,18 @@ pub fn builtin_members(ty: &str) -> Option<TypeMembers> {
         methods.push(method(receiver, "ends_with", &["suffix: &str"], "bool", "Check whether the string ends with the suffix."));
         methods.push(method(receiver, "contains", &["needle: &str"], "bool", "Check whether the string contains the substring."));
         methods.push(method(receiver, "trim", &[], "&str", "Trim leading and trailing whitespace."));
+        methods.push(method(receiver, "trim_start", &[], "&str", "Trim leading whitespace."));
+        methods.push(method(receiver, "trim_end", &[], "&str", "Trim trailing whitespace."));
+        methods.push(method(receiver, "find", &["needle: &str"], "i64", "Byte offset of the first occurrence, or -1."));
+        methods.push(method(receiver, "rfind", &["needle: &str"], "i64", "Byte offset of the last occurrence, or -1."));
+        methods.push(method(receiver, "slice", &["start: usize", "end: usize"], "&str", "Borrow a byte range, clamped to the string bounds."));
+        methods.push(method(receiver, "substring", &["start: usize", "end: usize"], "String", "Copy a byte range into an owned string, clamped to bounds."));
+        methods.push(method(receiver, "replace", &["from: &str", "to: &str"], "String", "Replace every occurrence of `from` with `to`."));
+        methods.push(method(receiver, "repeat", &["count: usize"], "String", "Repeat the contents `count` times."));
+        methods.push(method(receiver, "reverse", &[], "String", "Reverse the Unicode scalar values."));
+        methods.push(method(receiver, "char_len", &[], "usize", "Number of Unicode scalar values."));
+        methods.push(method(receiver, "char_at", &["index: usize"], "i64", "Unicode scalar value at a character index, or -1 when out of bounds."));
+        methods.push(method(receiver, "byte_at", &["index: usize"], "u8", "Byte at a byte offset, or 0 when out of bounds."));
         methods.push(method(receiver, "to_uppercase", &[], "String", "Return an uppercase copy."));
         methods.push(method(receiver, "to_lowercase", &[], "String", "Return a lowercase copy."));
         methods.push(method(receiver, "clone", &[], "String", "Deep copy the string."));
@@ -194,6 +206,18 @@ pub fn builtin_members(ty: &str) -> Option<TypeMembers> {
         methods.push(method(receiver, "ends_with", &["suffix: &str"], "bool", "Check whether the slice ends with the suffix."));
         methods.push(method(receiver, "contains", &["needle: &str"], "bool", "Check whether the slice contains the substring."));
         methods.push(method(receiver, "trim", &[], "&str", "Trim leading and trailing whitespace."));
+        methods.push(method(receiver, "trim_start", &[], "&str", "Trim leading whitespace."));
+        methods.push(method(receiver, "trim_end", &[], "&str", "Trim trailing whitespace."));
+        methods.push(method(receiver, "find", &["needle: &str"], "i64", "Byte offset of the first occurrence, or -1."));
+        methods.push(method(receiver, "rfind", &["needle: &str"], "i64", "Byte offset of the last occurrence, or -1."));
+        methods.push(method(receiver, "slice", &["start: usize", "end: usize"], "&str", "Borrow a byte range, clamped to the string bounds."));
+        methods.push(method(receiver, "substring", &["start: usize", "end: usize"], "String", "Copy a byte range into an owned string, clamped to bounds."));
+        methods.push(method(receiver, "replace", &["from: &str", "to: &str"], "String", "Replace every occurrence of `from` with `to`."));
+        methods.push(method(receiver, "repeat", &["count: usize"], "String", "Repeat the contents `count` times."));
+        methods.push(method(receiver, "reverse", &[], "String", "Reverse the Unicode scalar values."));
+        methods.push(method(receiver, "char_len", &[], "usize", "Number of Unicode scalar values."));
+        methods.push(method(receiver, "char_at", &["index: usize"], "i64", "Unicode scalar value at a character index, or -1 when out of bounds."));
+        methods.push(method(receiver, "byte_at", &["index: usize"], "u8", "Byte at a byte offset, or 0 when out of bounds."));
         methods.push(method(receiver, "to_uppercase", &[], "String", "Return an uppercase copy."));
         methods.push(method(receiver, "to_lowercase", &[], "String", "Return a lowercase copy."));
     } else if let Some(args) = generic_args(receiver, "Vec") {

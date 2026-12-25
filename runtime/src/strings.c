@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <ctype.h>
+#include <stdlib.h>
 
 IronStr iron_str(const char* data, size_t len) {
     IronStr s;
@@ -127,6 +128,24 @@ void iron_string_append_f64(IronString* s, double v) {
     iron_string_append_str(s, iron_str(buf, (size_t)n));
 }
 
+void iron_string_append_json_f64(IronString* s, double v) {
+    char buf[64];
+    if (v != v || v > 1.7976931348623157e308 || v < -1.7976931348623157e308) {
+        iron_string_append_cstr(s, "null");
+        return;
+    }
+    for (int prec = 15; prec <= 17; prec++) {
+        snprintf(buf, sizeof(buf), "%.*g", prec, v);
+        char* end = NULL;
+        double parsed = strtod(buf, &end);
+        if (end != NULL && *end == '\0' && parsed == v) {
+            iron_string_append_cstr(s, buf);
+            return;
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.17g", v);
+    iron_string_append_cstr(s, buf);
+}
 void iron_string_append_bool(IronString* s, bool v) {
     if (v) {
         iron_string_append_cstr(s, "true");
@@ -260,6 +279,211 @@ IronString iron_string_lowercase(IronStr s) {
             out.data[i] = (char)(out.data[i] - 'A' + 'a');
         }
     }
+    return out;
+}
+
+int64_t iron_str_find(IronStr s, IronStr needle) {
+    if (needle.len == 0) {
+        return 0;
+    }
+    if (needle.len > s.len || s.data == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i + needle.len <= s.len; i++) {
+        if (memcmp(s.data + i, needle.data, needle.len) == 0) {
+            return (int64_t)i;
+        }
+    }
+    return -1;
+}
+
+int64_t iron_str_rfind(IronStr s, IronStr needle) {
+    if (needle.len == 0) {
+        return (int64_t)s.len;
+    }
+    if (needle.len > s.len || s.data == NULL) {
+        return -1;
+    }
+    size_t i = s.len - needle.len;
+    for (;;) {
+        if (memcmp(s.data + i, needle.data, needle.len) == 0) {
+            return (int64_t)i;
+        }
+        if (i == 0) {
+            break;
+        }
+        i--;
+    }
+    return -1;
+}
+
+IronStr iron_str_trim_start(IronStr s) {
+    size_t start = 0;
+    while (start < s.len && isspace((unsigned char)s.data[start])) {
+        start++;
+    }
+    return iron_str(s.data == NULL ? "" : s.data + start, s.len - start);
+}
+
+IronStr iron_str_trim_end(IronStr s) {
+    size_t end = s.len;
+    while (end > 0 && isspace((unsigned char)s.data[end - 1])) {
+        end--;
+    }
+    return iron_str(s.data == NULL ? "" : s.data, end);
+}
+
+IronStr iron_str_slice(IronStr s, size_t start, size_t end) {
+    if (s.data == NULL) {
+        return iron_str("", 0);
+    }
+    if (start > s.len) {
+        start = s.len;
+    }
+    if (end > s.len) {
+        end = s.len;
+    }
+    if (end < start) {
+        end = start;
+    }
+    return iron_str(s.data + start, end - start);
+}
+
+IronString iron_str_substring(IronStr s, size_t start, size_t end) {
+    return iron_string_from_str(iron_str_slice(s, start, end));
+}
+
+IronString iron_string_replace(IronStr s, IronStr from, IronStr to) {
+    if (from.len == 0 || s.len < from.len || s.data == NULL) {
+        return iron_string_from_str(s);
+    }
+    IronString out = iron_string_new();
+    size_t i = 0;
+    while (i < s.len) {
+        if (i + from.len <= s.len && memcmp(s.data + i, from.data, from.len) == 0) {
+            iron_string_append_str(&out, to);
+            i += from.len;
+        } else {
+            size_t next = i + 1;
+            while (next + from.len <= s.len &&
+                   memcmp(s.data + next, from.data, from.len) != 0) {
+                next++;
+            }
+            iron_string_append_str(&out, iron_str(s.data + i, next - i));
+            i = next;
+        }
+    }
+    return out;
+}
+
+IronString iron_string_repeat(IronStr s, size_t count) {
+    IronString out = iron_string_new();
+    if (s.len == 0 || count == 0 || s.data == NULL) {
+        return out;
+    }
+    for (size_t i = 0; i < count; i++) {
+        iron_string_append_str(&out, s);
+    }
+    return out;
+}
+
+static size_t iron_utf8_decode(const char* data, size_t len, uint32_t* out) {
+    if (len == 0) {
+        *out = 0;
+        return 0;
+    }
+    unsigned char b0 = (unsigned char)data[0];
+    if (b0 < 0x80) {
+        *out = b0;
+        return 1;
+    }
+    uint32_t cp;
+    size_t need;
+    if ((b0 & 0xE0) == 0xC0) {
+        cp = b0 & 0x1F;
+        need = 1;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        cp = b0 & 0x0F;
+        need = 2;
+    } else if ((b0 & 0xF8) == 0xF0) {
+        cp = b0 & 0x07;
+        need = 3;
+    } else {
+        *out = 0xFFFD;
+        return 1;
+    }
+    if (len < need + 1) {
+        *out = 0xFFFD;
+        return 1;
+    }
+    for (size_t i = 0; i < need; i++) {
+        unsigned char b = (unsigned char)data[1 + i];
+        if ((b & 0xC0) != 0x80) {
+            *out = 0xFFFD;
+            return 1;
+        }
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
+        (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+        (cp >= 0xD800 && cp <= 0xDFFF)) {
+        *out = 0xFFFD;
+        return 1;
+    }
+    *out = cp;
+    return need + 1;
+}
+
+size_t iron_str_char_len(IronStr s) {
+    size_t count = 0;
+    size_t i = 0;
+    while (i < s.len) {
+        uint32_t cp = 0;
+        i += iron_utf8_decode(s.data + i, s.len - i, &cp);
+        count++;
+    }
+    return count;
+}
+
+int64_t iron_str_char_at(IronStr s, size_t index) {
+    size_t i = 0;
+    size_t current = 0;
+    while (i < s.len) {
+        uint32_t cp = 0;
+        i += iron_utf8_decode(s.data + i, s.len - i, &cp);
+        if (current == index) {
+            return (int64_t)cp;
+        }
+        current++;
+    }
+    return -1;
+}
+
+uint8_t iron_str_byte_at(IronStr s, size_t index) {
+    if (index >= s.len || s.data == NULL) {
+        return 0;
+    }
+    return (uint8_t)s.data[index];
+}
+
+IronString iron_string_reverse(IronStr s) {
+    if (s.len == 0 || s.data == NULL) {
+        return iron_string_new();
+    }
+    uint32_t* cps = (uint32_t*)iron_alloc(s.len * sizeof(uint32_t));
+    size_t count = 0;
+    size_t i = 0;
+    while (i < s.len) {
+        uint32_t cp = 0;
+        i += iron_utf8_decode(s.data + i, s.len - i, &cp);
+        cps[count++] = cp;
+    }
+    IronString out = iron_string_with_capacity(s.len);
+    while (count > 0) {
+        count--;
+        iron_string_append_utf8(&out, cps[count]);
+    }
+    iron_free(cps);
     return out;
 }
 

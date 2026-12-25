@@ -119,7 +119,7 @@ fn main() {
 ```
 compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, IR cache/optimizer, codegen, linter, analyzer)
 runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
-std/                standard library written in Iron (prelude, fs, io, env, time, process, thread)
+std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal)
 editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
 examples/           runnable example programs
 benchmarks/         matched Iron and C benchmarks + run.ps1
@@ -276,16 +276,30 @@ type Callback = fn(i32) -> i32;
 let borrowed: &str = "hello";
 let shared: &String = &String::from("hi");   // coerces to &str in calls/returns
 let mut s = String::from("Iron");
+let mut buf = String::with_capacity(16);
 s.push_str(" language");     // &str
 s.push('!');                 // char
 s.len(); s.is_empty();
 s.as_str();                  // &str view
 s.starts_with("Iron"); s.ends_with("!"); s.contains("lang");
 s.trim();                    // &str (leading/trailing whitespace removed)
+s.trim_start(); s.trim_end();
+s.find("Iron"); s.rfind("l"); // i64 byte offset, -1 when absent
+s.slice(1, 4);               // &str byte range (clamped to bounds)
+s.substring(1, 4);           // owned String byte range
+s.replace("Iron", "Rust");   // owned String with every occurrence replaced
+"ab".repeat(3);              // owned String
+s.reverse();                 // owned String with Unicode scalar values reversed
+s.char_len();                // Unicode scalar value count
+s.char_at(0);                // i64 Unicode scalar value, or -1 out of bounds
+s.byte_at(0);                // u8 byte, or 0 out of bounds
 s.to_uppercase(); s.to_lowercase();  // owned String
 s.clone(); s.to_string();    // deep copy
 s.clear();
 ```
+
+The same non-mutating methods are available on `str`. `slice` and `substring` take byte
+offsets and clamp out-of-range bounds; `char_len` and `char_at` count Unicode scalar values.
 
 `String` and `&str` compare with `==` / `!=` across both types.
 
@@ -1140,7 +1154,8 @@ ironc root.fe -l sqlite3 -L path/to/lib --run
   struct and pass pointers. Generated C headers for exported APIs are not emitted yet.
 - `bool` maps to C `bool`; do not mix with C `int` booleans.
 - String ownership does not cross automatically (`IronStr`/`IronString` are runtime types).
-  Use `c"..."` for constants and raw pointers for C-allocated buffers.
+  Use `c"..."` for constants and raw pointers for C-allocated buffers; `std::marshal` provides
+  owned NUL-terminated `CString` values and UTF-8/UTF-16 conversion helpers.
 - No C++ interop and no exported globals.
 
 ---
@@ -1153,28 +1168,37 @@ is imported into every module.
 | Module | Contents |
 | --- | --- |
 | `std::prelude` | `Option<T>`, `Result<T, E>` and their methods |
-| `std::fs` | `read_to_string(path) -> Result<String, String>`, `write(path, contents) -> Result<(), String>`, `exists(path) -> bool`, `create_dir(path)`, `remove_file(path)` |
+| `std::fs` | `read_to_string(path)`, `write(path, contents)`, `append(path, contents)`, `exists(path)`, `is_file(path)`, `is_dir(path)`, `create_dir(path)`, `create_dir_all(path)`, `remove_file(path)`, `remove_dir(path)`, `remove_dir_all(path)`, `rename(from, to)`, `copy(from, to)`, `read_dir(path) -> Result<Vec<String>, String>` |
 | `std::io` | `read_line() -> String` (reads stdin without the trailing newline) |
 | `std::env` | `args() -> Vec<String>`, `var(name: &str) -> Option<String>` |
 | `std::time` | `now_millis() -> i64` (Unix epoch ms), `sleep_millis(ms: u64)` |
 | `std::process` | `exit(code: i32)` |
 | `std::thread` | `thread::JoinHandle` (`join(&self)`), `spawn(f: fn()) -> JoinHandle` |
+| `std::json` | `Json` (`Null`, `Bool(bool)`, `Number(f64)`, `String(String)`, `Array(Vec<Json>)`, `Object(Vec<(String, Json)>)`), `parse(input) -> Result<Json, String>`, `stringify(value) -> String`; accessors `is_null`, `as_bool`, `as_f64`, `as_i64`, `as_str`, `as_array`, `as_object` and methods `parse`, `stringify`, `to_string` |
+| `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |
 
 Example:
 
 ```rust
 use std::fs;
+use std::json;
 
 fn main() -> Result<(), String> {
-    fs::write("data.txt", "iron")?;
+    fs::write("data.txt", "{\"iron\": true}")?;
     let text = fs::read_to_string("data.txt")?;
-    println!("read = {}", text);
+    let value = json::parse(text.as_str())?;
+    println!("json = {}", value.to_string());
     fs::remove_file("data.txt")?;
     Ok(())
 }
 ```
 
-Networking, HTTP, JSON, crypto, async, regex, logging, CLI and database modules are not
+`std::json` rejects malformed syntax, invalid escapes, unpaired UTF-16 surrogates, leading
+zeros, trailing commas and out-of-range numbers. `stringify` emits compact JSON and writes
+non-finite `Number` values as `null`; `std::marshal` owns C strings safely and validates UTF-16
+surrogate pairs.
+
+Networking, HTTP, crypto, async, regex, logging, CLI and database modules are not
 implemented yet.
 
 ---
@@ -1736,7 +1760,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
-7. `std` is small: prelude, fs, io, env, time, process, thread; no networking/HTTP/JSON/async.
+7. `std` is compact: prelude, fs, io, env, time, process, thread, json, marshal; no networking/HTTP/async, crypto, regex, logging, CLI or database modules.
 8. User-defined macros are expression-level and call-by-name: no token-tree/pattern-matching
    `macro_rules!`, derives or attribute macros; parameters evaluate once per use; macro
    bodies are hygienic with respect to caller locals (pass values as arguments); recursive
@@ -1753,7 +1777,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 5. Token-tree/pattern-matching macros (`macro_rules!`-style), derive macros, formatter, richer
    analyzer features (rename, find references, semantic tokens) and a standard LSP adapter over
    the analyzer server.
-6. Larger standard library: JSON, networking, HTTP, logging, CLI.
+6. Larger standard library: networking, HTTP, crypto, regex, logging, CLI and database modules.
 
 ---
 
