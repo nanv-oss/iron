@@ -327,19 +327,28 @@ void iron_time_sleep_millis(uint64_t ms) {
 #if defined(_WIN32)
 
 typedef struct IronThreadStart {
-    void (*fn)(void);
+    IronClosure closure;
 } IronThreadStart;
+
+static void iron_closure_call_and_release(IronClosure f) {
+    if (f.invoke != NULL) {
+        ((void (*)(void*))f.invoke)(f.env);
+    }
+    if (f.env != NULL && f.drop_env != NULL) {
+        f.drop_env(f.env);
+    }
+}
 
 static DWORD WINAPI iron_thread_entry(LPVOID arg) {
     IronThreadStart start = *(IronThreadStart*)arg;
     iron_free(arg);
-    start.fn();
+    iron_closure_call_and_release(start.closure);
     return 0;
 }
 
-size_t iron_thread_spawn(void (*f)(void)) {
+size_t iron_thread_spawn(IronClosure f) {
     IronThreadStart* start = (IronThreadStart*)iron_alloc(sizeof(IronThreadStart));
-    start->fn = f;
+    start->closure = f;
     HANDLE handle = CreateThread(NULL, 0, iron_thread_entry, start, 0, NULL);
     if (handle == NULL) {
         iron_free(start);
@@ -357,19 +366,28 @@ void iron_thread_join(size_t handle) {
 #else
 
 typedef struct IronThreadStart {
-    void (*fn)(void);
+    IronClosure closure;
 } IronThreadStart;
+
+static void iron_closure_call_and_release(IronClosure f) {
+    if (f.invoke != NULL) {
+        ((void (*)(void*))f.invoke)(f.env);
+    }
+    if (f.env != NULL && f.drop_env != NULL) {
+        f.drop_env(f.env);
+    }
+}
 
 static void* iron_thread_entry(void* arg) {
     IronThreadStart start = *(IronThreadStart*)arg;
     iron_free(arg);
-    start.fn();
+    iron_closure_call_and_release(start.closure);
     return NULL;
 }
 
-size_t iron_thread_spawn(void (*f)(void)) {
+size_t iron_thread_spawn(IronClosure f) {
     IronThreadStart* start = (IronThreadStart*)iron_alloc(sizeof(IronThreadStart));
-    start->fn = f;
+    start->closure = f;
     pthread_t thread;
     if (pthread_create(&thread, NULL, iron_thread_entry, start) != 0) {
         iron_free(start);

@@ -22,6 +22,13 @@ typedef struct IronString {
     size_t cap;
 } IronString;
 
+/* A callable closure value (`fn(...) -> ...`, possibly capturing). */
+typedef struct IronClosure {
+    void* invoke;
+    void* env;
+    void (*drop_env)(void*);
+} IronClosure;
+
 /* A dynamically typed value (`any`). */
 typedef enum IronAnyTag {
     IRON_ANY_NULL = 0,
@@ -133,7 +140,7 @@ bool iron_fs_stream_seek(void* handle, int64_t offset, int32_t whence);
 int64_t iron_fs_stream_tell(void* handle);
 int64_t iron_time_millis(void);
 void iron_time_sleep_millis(uint64_t ms);
-size_t iron_thread_spawn(void (*f)(void));
+size_t iron_thread_spawn(IronClosure f);
 void iron_thread_join(size_t handle);
 
 /* Grow a dynamic array so it can hold at least `min_cap` elements. */

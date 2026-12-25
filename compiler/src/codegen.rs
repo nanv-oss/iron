@@ -60,6 +60,13 @@ struct Codegen<'a> {
     alive_flag_keys: HashMap<String, HashSet<String>>,
     /// Deferred action bodies of the function currently being emitted.
     cur_defers: Vec<TBlock>,
+    /// C expression for the current closure environment (inside a thunk).
+    cur_closure_env: Option<String>,
+    /// Named function -> generated env-first thunk function name.
+    fn_thunks: HashMap<String, String>,
+    /// Signature key -> generated indirect-call helper name.
+    indirect_calls: HashMap<String, String>,
+    helper_idx: usize,
 }
 
 impl<'a> Codegen<'a> {
@@ -93,6 +100,10 @@ impl<'a> Codegen<'a> {
             alive_vars: HashSet::new(),
             alive_flag_keys: HashMap::new(),
             cur_defers: Vec::new(),
+            cur_closure_env: None,
+            fn_thunks: HashMap::new(),
+            indirect_calls: HashMap::new(),
+            helper_idx: 0,
         }
     }
 
@@ -104,6 +115,33 @@ impl<'a> Codegen<'a> {
         self.emit_type_forward_decls(&mut prelude);
         for node in self.type_order.clone() {
             self.emit_type_node(&node, &mut prelude)?;
+        }
+
+        // Closure environment structs and destructor helpers.
+        for closure in self.program.closures.clone() {
+            let env_ty = closure_env_struct_name(&closure.thunk);
+            let _ = writeln!(prelude, "typedef struct {} {{", env_ty);
+            if closure.captures.is_empty() {
+                let _ = writeln!(prelude, "    uint8_t _dummy;");
+            }
+            for (i, cap) in closure.captures.iter().enumerate() {
+                let _ = writeln!(prelude, "    {} f{};", self.c_ty(&cap.ty), i);
+            }
+            let _ = writeln!(prelude, "}} {};\n", env_ty);
+            let drop_name = closure_drop_env_name(&closure.thunk);
+            self.helper_protos
+                .push(format!("static void {}(void* raw);", drop_name));
+            let mut body = format!(
+                "static void {}(void* raw) {{\n    {}* env = ({}*)raw;\n",
+                drop_name, env_ty, env_ty
+            );
+            for (i, cap) in closure.captures.iter().enumerate() {
+                if let Some(drop_fn) = self.emit_drop_fn(&cap.ty)? {
+                    let _ = writeln!(body, "    {}(&env->f{});", drop_fn, i);
+                }
+            }
+            let _ = writeln!(body, "    iron_free(raw);\n}}");
+            self.helpers.push(body);
         }
 
         // HashMap support functions (hash/eq helpers, operations).
@@ -268,6 +306,11 @@ impl<'a> Codegen<'a> {
         }
         for g in &self.program.globals {
             raw.push(g.ty.clone());
+        }
+        for closure in &self.program.closures {
+            for cap in &closure.captures {
+                raw.push(cap.ty.clone());
+            }
         }
         for ty in raw {
             collect_special_types(&ty, &mut self.special_types);
@@ -539,22 +582,9 @@ impl<'a> Codegen<'a> {
                         }
                         let _ = writeln!(out, "}};\n");
                     }
-                    Ty::FnPtr(params, ret) => {
-                        let ret_ty = self.c_ret_ty(ret);
-                        let params_s = if params.is_empty() {
-                            "void".to_string()
-                        } else {
-                            params
-                                .iter()
-                                .map(|p| self.c_ty(p))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let _ = writeln!(
-                            out,
-                            "typedef {} (*{})({});\n",
-                            ret_ty, name, params_s
-                        );
+                    Ty::FnPtr(..) => {
+                        // Function values use the universal `IronClosure`
+                        // struct declared in ironrt.h.
                     }
                     Ty::HashMap(k, v) => {
                         let map_name = name.clone();
@@ -758,7 +788,7 @@ impl<'a> Codegen<'a> {
                     format!("{}*", self.c_ty(inner))
                 }
             }
-            Ty::FnPtr(..) => c_type_name(ty),
+            Ty::FnPtr(..) => "IronClosure".into(),
             Ty::Param(name) => format!("iron_param_{}", sanitize_ident(name)),
             Ty::Error => "uint8_t".into(),
         }
@@ -802,8 +832,23 @@ impl<'a> Codegen<'a> {
         self.alive_vars.clear();
         self.alive_flag_keys.clear();
         self.cur_defers = f.defers.clone();
+        self.cur_closure_env = None;
         self.drop_scopes.push(Vec::new());
         let mut body = String::new();
+        if f.closure_env.is_some() {
+            let env_ty = closure_env_struct_name(&f.name);
+            let raw = f
+                .params
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "__iron_env".to_string());
+            let _ = writeln!(
+                body,
+                "    {}* __iron_env_ptr = ({}*){};",
+                env_ty, env_ty, raw
+            );
+            self.cur_closure_env = Some("__iron_env_ptr".to_string());
+        }
         for id in 0..f.defers.len() {
             self.indent(&mut body, 1);
             let _ = writeln!(body, "bool {} = false;", defer_flag_name(id));
@@ -825,6 +870,7 @@ impl<'a> Codegen<'a> {
         self.emit_scope_drops(0, &mut body, 1)?;
         self.drop_scopes.pop();
         self.cur_defers.clear();
+        self.cur_closure_env = None;
         out.push_str(&body);
         let _ = writeln!(out, "}}\n");
         Ok(())
@@ -1198,7 +1244,7 @@ impl<'a> Codegen<'a> {
 
     fn type_needs_drop(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any => true,
+            Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any | Ty::FnPtr(..) => true,
             Ty::Tuple(items) => items.iter().any(|t| self.type_needs_drop(t)),
             Ty::Array(inner, _) => self.type_needs_drop(inner),
             Ty::Adt { base, args } => {
@@ -1226,8 +1272,17 @@ impl<'a> Codegen<'a> {
             return Ok(None);
         }
         let cty = self.c_ty(ty);
-        let name = format!("iron_glue_drop_{}", sanitize_ident(&cty));
-        let key = format!("glue_drop:{}", ty);
+        let (name, key) = if matches!(ty, Ty::FnPtr(..)) {
+            (
+                "iron_glue_drop_IronClosure".to_string(),
+                "glue_drop:IronClosure".to_string(),
+            )
+        } else {
+            (
+                format!("iron_glue_drop_{}", sanitize_ident(&cty)),
+                format!("glue_drop:{}", ty),
+            )
+        };
         if !self.emitted_helpers.insert(key) {
             return Ok(Some(name));
         }
@@ -1271,6 +1326,12 @@ impl<'a> Codegen<'a> {
             }
             Ty::Any => {
                 let _ = writeln!(f, "    iron_any_drop(v);");
+            }
+            Ty::FnPtr(..) => {
+                let _ = writeln!(f, "    if (v->env != NULL) {{");
+                let _ = writeln!(f, "        if (v->drop_env != NULL) v->drop_env(v->env);");
+                let _ = writeln!(f, "        v->env = NULL;");
+                let _ = writeln!(f, "    }}");
             }
             Ty::Tuple(items) => {
                 for (i, item) in items.iter().enumerate() {
@@ -2080,6 +2141,17 @@ impl<'a> Codegen<'a> {
             }
             TExprKind::CStr(s) => format!("(const char*){}", c_string_lit(s)),
             TExprKind::Var(name) => name.clone(),
+            TExprKind::EnvField { index, .. } => {
+                let env = self
+                    .cur_closure_env
+                    .as_deref()
+                    .unwrap_or("__iron_env_ptr");
+                format!("{}->f{}", env, index)
+            }
+            TExprKind::FnRef { func } => self.emit_fn_ref(func, &expr.ty)?,
+            TExprKind::ClosureLit { thunk, captures } => {
+                self.emit_closure_lit(thunk, captures)?
+            }
             TExprKind::Unary { op, expr: inner } => {
                 let e = self.emit_expr(inner)?;
                 match op {
@@ -2106,11 +2178,12 @@ impl<'a> Codegen<'a> {
             }
             TExprKind::CallIndirect { callee, args } => {
                 let c = self.emit_expr(callee)?;
-                let mut parts = Vec::new();
+                let mut parts = vec![c];
                 for a in args {
                     parts.push(self.emit_expr(a)?);
                 }
-                format!("{}({})", c, parts.join(", "))
+                let helper = self.emit_indirect_call_helper(&expr.ty, &args.iter().map(|a| a.ty.clone()).collect::<Vec<_>>())?;
+                format!("{}({})", helper, parts.join(", "))
             }
             TExprKind::MakeDyn {
                 value,
@@ -2437,6 +2510,163 @@ impl<'a> Codegen<'a> {
             }
             TExprKind::Unit => "((uint8_t)0)".into(),
         })
+    }
+
+    fn emit_fn_ref(&mut self, func: &str, ty: &Ty) -> Result<String> {
+        let Ty::FnPtr(params, ret) = ty else {
+            return Err(Diagnostic::bare("function reference must have a closure type"));
+        };
+        let thunk = if let Some(existing) = self.fn_thunks.get(func) {
+            existing.clone()
+        } else {
+            self.helper_idx += 1;
+            let thunk = format!("iron_fn_thunk_{}_{}", sanitize_ident(func), self.helper_idx);
+            let mut sig = vec!["void* __env".to_string()];
+            for (i, p) in params.iter().enumerate() {
+                sig.push(format!("{} p{}", self.c_ty(p), i));
+            }
+            let call_args = (0..params.len())
+                .map(|i| format!("p{}", i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret_ty = self.c_ret_ty(ret);
+            let body = if ret.is_unit() {
+                format!(
+                    "static {} {}({}) {{\n    (void)__env;\n    {}({});\n}}\n",
+                    ret_ty,
+                    thunk,
+                    sig.join(", "),
+                    func,
+                    call_args
+                )
+            } else {
+                format!(
+                    "static {} {}({}) {{\n    (void)__env;\n    return {}({});\n}}\n",
+                    ret_ty,
+                    thunk,
+                    sig.join(", "),
+                    func,
+                    call_args
+                )
+            };
+            self.helpers.push(body);
+            self.fn_thunks.insert(func.to_string(), thunk.clone());
+            thunk
+        };
+        Ok(format!(
+            "(IronClosure){{ .invoke = (void*)&{}, .env = NULL, .drop_env = NULL }}",
+            thunk
+        ))
+    }
+
+    fn emit_closure_lit(&mut self, thunk: &str, captures: &[TExpr]) -> Result<String> {
+        if captures.is_empty() {
+            return Ok(format!(
+                "(IronClosure){{ .invoke = (void*)&{}, .env = NULL, .drop_env = NULL }}",
+                thunk
+            ));
+        }
+        let make_name = format!("iron_make_{}", sanitize_ident(thunk));
+        let key = format!("closure_make:{}", thunk);
+        if self.emitted_helpers.insert(key) {
+            let cap_tys = self
+                .program
+                .closures
+                .iter()
+                .find(|c| c.thunk == thunk)
+                .map(|c| c.captures.clone())
+                .unwrap_or_default();
+            let mut sig = Vec::new();
+            for (i, cap) in cap_tys.iter().enumerate() {
+                sig.push(format!("{} p{}", self.c_ty(&cap.ty), i));
+            }
+            let env_ty = closure_env_struct_name(thunk);
+            let drop_name = closure_drop_env_name(thunk);
+            let mut body = format!(
+                "static IronClosure {}({}) {{\n",
+                make_name,
+                if sig.is_empty() {
+                    "void".to_string()
+                } else {
+                    sig.join(", ")
+                }
+            );
+            let _ = writeln!(
+                body,
+                "    {}* env = ({}*)iron_alloc(sizeof({}));",
+                env_ty, env_ty, env_ty
+            );
+            for i in 0..cap_tys.len() {
+                let _ = writeln!(body, "    env->f{} = p{};", i, i);
+            }
+            let _ = writeln!(
+                body,
+                "    return (IronClosure){{ .invoke = (void*)&{}, .env = (void*)env, .drop_env = &{} }};",
+                thunk, drop_name
+            );
+            let _ = writeln!(body, "}}");
+            self.helpers.push(body);
+        }
+        let mut parts = vec![make_name];
+        for c in captures {
+            parts.push(self.emit_expr(c)?);
+        }
+        Ok(format!("{}({})", parts[0], parts[1..].join(", ")))
+    }
+
+    fn emit_indirect_call_helper(&mut self, ret: &Ty, args: &[Ty]) -> Result<String> {
+        let key = format!(
+            "{}|{}",
+            ret,
+            args.iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if let Some(existing) = self.indirect_calls.get(&key) {
+            return Ok(existing.clone());
+        }
+        self.helper_idx += 1;
+        let name = format!("iron_call_{}", self.helper_idx);
+        let ret_ty = self.c_ret_ty(ret);
+        let mut sig = vec!["IronClosure f".to_string()];
+        for (i, ty) in args.iter().enumerate() {
+            sig.push(format!("{} a{}", self.c_ty(ty), i));
+        }
+        let mut params = vec!["void*".to_string()];
+        for ty in args {
+            params.push(self.c_ty(ty));
+        }
+        let fnptr = format!("{} (*)({})", ret_ty, params.join(", "));
+        let mut call_args = vec!["f.env".to_string()];
+        for i in 0..args.len() {
+            call_args.push(format!("a{}", i));
+        }
+        let call = format!(
+            "(({})f.invoke)({})",
+            fnptr,
+            call_args.join(", ")
+        );
+        let body = if ret.is_unit() {
+            format!(
+                "static {} {}({}) {{\n    {};\n}}\n",
+                ret_ty,
+                name,
+                sig.join(", "),
+                call
+            )
+        } else {
+            format!(
+                "static {} {}({}) {{\n    return {};\n}}\n",
+                ret_ty,
+                name,
+                sig.join(", "),
+                call
+            )
+        };
+        self.helpers.push(body);
+        self.indirect_calls.insert(key, name.clone());
+        Ok(name)
     }
 
     fn int_literal(&self, v: i128, ty: &Ty) -> String {
@@ -2794,7 +3024,9 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(f, "    return (uint64_t)(uintptr_t)v;");
             }
             Ty::FnPtr(..) => {
-                let _ = writeln!(f, "    uint64_t x = 0; memcpy(&x, &v, sizeof(v) < sizeof(x) ? sizeof(v) : sizeof(x)); return x;");
+                let _ = writeln!(f, "    uint64_t h = (uint64_t)(uintptr_t)v.invoke;");
+                let _ = writeln!(f, "    h ^= (uint64_t)(uintptr_t)v.env * 0x9e3779b97f4a7c15ULL;");
+                let _ = writeln!(f, "    return h;");
             }
             Ty::Tuple(items) => {
                 let _ = writeln!(f, "    uint64_t h = 1469598103934665603ULL;");
@@ -2898,8 +3130,14 @@ impl<'a> Codegen<'a> {
             Ty::String => {
                 let _ = writeln!(f, "    return iron_string_eq(a, b);");
             }
-            Ty::Ref(..) | Ty::RawPtr(..) | Ty::FnPtr(..) => {
+            Ty::Ref(..) | Ty::RawPtr(..) => {
                 let _ = writeln!(f, "    return a == b;");
+            }
+            Ty::FnPtr(..) => {
+                let _ = writeln!(
+                    f,
+                    "    return a.invoke == b.invoke && a.env == b.env && a.drop_env == b.drop_env;"
+                );
             }
             Ty::Dyn(_) => {
                 let _ = writeln!(f, "    return a.data == b.data && a.vtable == b.vtable;");
@@ -3583,6 +3821,14 @@ fn type_helper_name(ty: &Ty) -> String {
     }
 }
 
+fn closure_env_struct_name(thunk: &str) -> String {
+    format!("IronClosureEnv_{}", sanitize_ident(thunk))
+}
+
+fn closure_drop_env_name(thunk: &str) -> String {
+    format!("iron_closure_drop_env_{}", sanitize_ident(thunk))
+}
+
 fn alive_name(name: &str) -> String {
     format!("_alive_{}", name)
 }
@@ -3785,6 +4031,12 @@ fn collect_expr_tys(e: &TExpr, out: &mut Vec<Ty>) {
             collect_expr_tys(callee, out);
             for a in args {
                 collect_expr_tys(a, out);
+            }
+        }
+        TExprKind::EnvField { .. } | TExprKind::FnRef { .. } => {}
+        TExprKind::ClosureLit { captures, .. } => {
+            for c in captures {
+                collect_expr_tys(c, out);
             }
         }
         TExprKind::MakeDyn { value, .. } => collect_expr_tys(value, out),

@@ -682,6 +682,45 @@ fn main() {
 }
 
 #[test]
+fn capturing_closures_run() {
+    expect_run_leak_check(
+        "capturing_closures",
+        &[(
+            "root.fe",
+            r#"
+fn apply(f: fn(i32) -> i32, value: i32) -> i32 {
+    f(value)
+}
+
+fn main() {
+    let base = 10;
+    let add = fn(x: i32) { x + base };
+    println!("{}", add(5));
+    println!("{}", apply(fn(x: i32) { x + base }, 7));
+
+    let mut counter = 0;
+    let bump = fn(step: i32) -> i32 {
+        counter += step;
+        counter
+    };
+    let first = bump(2);
+    let second = bump(3);
+    println!("{} {}", first, second);
+    println!("outer = {}", counter);
+
+    let name = String::from("Iron");
+    let greet = fn(suffix: &str) {
+        println!("{}{}", name, suffix);
+    };
+    greet("!");
+}
+"#,
+        )],
+        &["15", "17", "2 5", "outer = 0", "Iron!"],
+    );
+}
+
+#[test]
 fn defer_runs_lifo_and_on_early_return() {
     expect_run_leak_check(
         "defer",

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Synthetic unit that carries program-wide metadata (links, trait tables,
 /// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v5";
+const CACHE_MAGIC: &str = "iron-ir-v6";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {
@@ -62,6 +62,7 @@ pub fn split(program: Program) -> Vec<IrUnit> {
         dyn_traits,
         custom_drops,
         links,
+        closures,
     } = program;
 
     let mut units: BTreeMap<String, Program> = BTreeMap::new();
@@ -111,6 +112,7 @@ pub fn split(program: Program) -> Vec<IrUnit> {
     global.dyn_traits = dyn_traits;
     global.custom_drops = custom_drops;
     global.links = links;
+    global.closures = closures;
 
     units
         .into_iter()
@@ -142,6 +144,7 @@ pub fn merge(mut units: Vec<IrUnit>) -> Program {
             }
         }
         out.custom_drops.extend(p.custom_drops);
+        out.closures.extend(p.closures);
         for link in p.links {
             if !out.links.contains(&link) {
                 out.links.push(link);
@@ -686,6 +689,16 @@ impl Refs {
             | TExprKind::Unit => {}
             TExprKind::Var(name) => {
                 self.names.insert(name.clone());
+            }
+            TExprKind::EnvField { .. } => {}
+            TExprKind::FnRef { func } => {
+                self.names.insert(func.clone());
+            }
+            TExprKind::ClosureLit { thunk, captures } => {
+                self.names.insert(thunk.clone());
+                for c in captures {
+                    self.expr(c);
+                }
             }
             TExprKind::Unary { expr, .. } => self.expr(expr),
             TExprKind::Binary { lhs, rhs, .. } => {
@@ -1433,6 +1446,12 @@ fn collect_expr_names(expr: &TExpr, used: &mut HashSet<String>) {
         TExprKind::Var(name) => {
             used.insert(name.clone());
         }
+        TExprKind::EnvField { .. } | TExprKind::FnRef { .. } => {}
+        TExprKind::ClosureLit { captures, .. } => {
+            for c in captures {
+                collect_expr_names(c, used);
+            }
+        }
         TExprKind::Unary { expr, .. } => collect_expr_names(expr, used),
         TExprKind::Binary { lhs, rhs, .. } => {
             collect_expr_names(lhs, used);
@@ -1615,6 +1634,8 @@ fn is_pure_expr(expr: &TExpr) -> bool {
         | TExprKind::Str(_)
         | TExprKind::CStr(_)
         | TExprKind::Var(_)
+        | TExprKind::EnvField { .. }
+        | TExprKind::FnRef { .. }
         | TExprKind::Unit => true,
         TExprKind::Unary { expr, .. } => is_pure_expr(expr),
         TExprKind::Binary { lhs, rhs, .. } => is_pure_expr(lhs) && is_pure_expr(rhs),
@@ -1632,7 +1653,7 @@ fn is_pure_expr(expr: &TExpr) -> bool {
 /// Conservative interpretation of `type_needs_drop` from the C backend.
 fn may_need_drop(ty: &Ty) -> bool {
     match ty {
-        Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any | Ty::Dyn(_) => true,
+        Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any | Ty::Dyn(_) | Ty::FnPtr(..) => true,
         Ty::Tuple(items) => items.iter().any(may_need_drop),
         Ty::Array(inner, _) => may_need_drop(inner),
         Ty::Adt { .. } => true,

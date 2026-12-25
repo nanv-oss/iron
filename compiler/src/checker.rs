@@ -7,8 +7,8 @@ use crate::diag::{Diagnostic, Result};
 use crate::intel::*;
 use crate::module::ModuleTree;
 use crate::tir::{
-    self, AnyTag, FormatPiece, TArm, TBlock, TEnum, TExpr, TExprKind, TFn, TField, TLit, TParam,
-    TPat, TStmt, TStruct, TVariant,
+    self, AnyTag, FormatPiece, TArm, TBlock, TClosure, TEnum, TExpr, TExprKind, TFn, TField, TLit,
+    TParam, TPat, TStmt, TStruct, TVariant,
 };
 use crate::token::Span;
 use crate::types::{FloatTy, IntTy, Ty};
@@ -371,6 +371,13 @@ struct PendingMove {
     ty: Ty,
 }
 
+#[derive(Clone, Debug)]
+struct CaptureVar {
+    source_c_name: String,
+    ty: Ty,
+    mutable: bool,
+}
+
 /// An active borrow of a local variable.
 #[derive(Clone, Debug)]
 struct Loan {
@@ -399,6 +406,8 @@ struct FnState {
     /// Scope index that separates a closure's own bindings from captured
     /// (outer) scopes.
     capture_boundary: Option<usize>,
+    /// Outer locals captured by value by the closure currently being lowered.
+    captures: Vec<CaptureVar>,
     loans: Vec<Loan>,
     /// Locals moved since the last statement boundary; they are zeroed right
     /// after the consuming statement so drops never double-free.
@@ -1508,6 +1517,7 @@ impl Checker {
     fn is_stable_place(&self, e: &TExpr) -> bool {
         match &e.kind {
             TExprKind::Var(name) => self.is_local_c_name(name),
+            TExprKind::EnvField { .. } => true,
             TExprKind::Field { base, .. }
             | TExprKind::TupleField { base, .. }
             | TExprKind::Index { base, .. } => self.is_stable_place(base),
@@ -2501,6 +2511,7 @@ impl Checker {
             loop_depth: 0,
             fn_c_name: inst.c_name.clone(),
             capture_boundary: None,
+            captures: Vec::new(),
             loans: Vec::new(),
             pending_moves: Vec::new(),
             place_base_depth: 0,
@@ -2572,6 +2583,7 @@ impl Checker {
             volatile: inst.volatile,
             unit: self.unit_for_module(&inst.module),
             defers,
+            closure_env: None,
         };
         self.program.fns.push(tf);
         Ok(())
@@ -2887,7 +2899,7 @@ impl Checker {
             Ty::Vec(_) | Ty::String | Ty::HashMap(..) | Ty::Any => false,
             Ty::Array(inner, _) => self.is_copy_ty(inner),
             Ty::Tuple(items) => items.iter().all(|t| self.is_copy_ty(t)),
-            Ty::Ref(..) | Ty::RawPtr(..) | Ty::FnPtr(..) => true,
+            Ty::Ref(..) | Ty::RawPtr(..) => true,
             Ty::Param(_) => false,
             _ => ty.is_copy(),
         }
@@ -3138,8 +3150,11 @@ impl Checker {
                 });
                 Ok(())
             }
-            TExprKind::Index { .. } | TExprKind::VecIndex { .. } | TExprKind::Deref(_) => {
-                if !self.is_copy_ty(&e.ty) {
+            TExprKind::Index { .. }
+            | TExprKind::VecIndex { .. }
+            | TExprKind::Deref(_)
+            | TExprKind::EnvField { .. } => {
+                if !self.is_copy_ty(&e.ty) && !matches!(e.kind, TExprKind::EnvField { .. }) {
                     return Err(Diagnostic::error(
                         "cannot move an owned value out of a field or reference; clone it or bind the whole value",
                         e.span,
@@ -3161,7 +3176,7 @@ impl Checker {
     /// Whether a value of this type owns resources that must be released.
     fn needs_drop(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any => true,
+            Ty::String | Ty::Vec(_) | Ty::HashMap(..) | Ty::Any | Ty::FnPtr(..) => true,
             Ty::Tuple(items) => items.iter().any(|t| self.needs_drop(t)),
             Ty::Array(inner, _) => self.needs_drop(inner),
             Ty::Adt { base, args } => {
@@ -4757,6 +4772,7 @@ impl Checker {
     fn ensure_place(&mut self, value: TExpr) -> Result<TExpr> {
         match &value.kind {
             TExprKind::Var(_)
+            | TExprKind::EnvField { .. }
             | TExprKind::Field { .. }
             | TExprKind::TupleField { .. }
             | TExprKind::Index { .. } => Ok(value),
@@ -5538,6 +5554,7 @@ impl Checker {
                 .lookup_local_by_c(name)
                 .map(|l| l.mutable)
                 .unwrap_or(true),
+            TExprKind::EnvField { mutable, .. } => *mutable,
             TExprKind::Field { base, .. } | TExprKind::TupleField { base, .. } => {
                 self.place_is_mutable(base)
             }
@@ -5854,6 +5871,7 @@ impl Checker {
                 return result;
             }
             let mut found: Option<LocalVar> = None;
+            let mut captured = false;
             let floor = self.active_scope_floor();
             for (idx, scope) in self.cur.scopes.iter().enumerate().rev() {
                 if idx < floor {
@@ -5862,10 +5880,7 @@ impl Checker {
                 if let Some(var) = scope.get(&name) {
                     if let Some(boundary) = self.cur.capture_boundary {
                         if idx < boundary {
-                            return self.err(
-                                "closures that capture variables are not supported yet",
-                                span,
-                            );
+                            captured = true;
                         }
                     }
                     found = Some(var.clone());
@@ -5908,6 +5923,31 @@ impl Checker {
                     },
                 );
                 self.record_local_def(path.segments[0].span, &local, &name);
+                if captured {
+                    let index = if let Some(pos) = self
+                        .cur
+                        .captures
+                        .iter()
+                        .position(|c| c.source_c_name == local.c_name)
+                    {
+                        pos
+                    } else {
+                        self.cur.captures.push(CaptureVar {
+                            source_c_name: local.c_name.clone(),
+                            ty: local.ty.clone(),
+                            mutable: local.mutable,
+                        });
+                        self.cur.captures.len() - 1
+                    };
+                    return Ok(TExpr::new(
+                        TExprKind::EnvField {
+                            index,
+                            mutable: local.mutable,
+                        },
+                        local.ty,
+                        span,
+                    ));
+                }
                 return Ok(TExpr::new(TExprKind::Var(local.c_name), local.ty, span));
             }
         }
@@ -5961,7 +6001,7 @@ impl Checker {
                 }
                 let param_tys: Vec<Ty> = sig.params.iter().map(|p| p.ty.clone()).collect();
                 Ok(TExpr::new(
-                    TExprKind::Var(c_name),
+                    TExprKind::FnRef { func: c_name },
                     Ty::FnPtr(param_tys, Box::new(sig.ret)),
                     span,
                 ))
@@ -6674,15 +6714,62 @@ impl Checker {
         let defers = std::mem::take(&mut self.cur.defers);
         let fn_name = self.cur.fn_c_name.clone();
         let closure_unit = self.unit_for_module(&self.cur.module);
+        let captures = std::mem::take(&mut self.cur.captures);
         self.cur = saved;
+        let capture_params: Vec<TParam> = captures
+            .iter()
+            .enumerate()
+            .map(|(i, c)| TParam {
+                name: format!("f{}", i),
+                ty: c.ty.clone(),
+            })
+            .collect();
+        let mut capture_exprs = Vec::new();
+        for cap in &captures {
+            let capture_expr = if let Some(pos) = self
+                .cur
+                .captures
+                .iter()
+                .position(|outer| outer.source_c_name == cap.source_c_name)
+            {
+                TExpr::new(
+                    TExprKind::EnvField {
+                        index: pos,
+                        mutable: cap.mutable,
+                    },
+                    cap.ty.clone(),
+                    span,
+                )
+            } else {
+                let e = TExpr::new(
+                    TExprKind::Var(cap.source_c_name.clone()),
+                    cap.ty.clone(),
+                    span,
+                );
+                if !self.is_copy_ty(&cap.ty) {
+                    self.consume_value(&e)?;
+                }
+                e
+            };
+            capture_exprs.push(capture_expr);
+        }
+        let mut all_params = vec![TParam {
+            name: "__iron_env".into(),
+            ty: Ty::RawPtr(false, Box::new(Ty::Unit)),
+        }];
+        all_params.extend(tir_params);
         let body_block = TBlock {
             stmts,
             tail: None,
         };
+        self.program.closures.push(TClosure {
+            thunk: fn_name.clone(),
+            captures: capture_params.clone(),
+        });
         self.program.fns.push(TFn {
             name: fn_name.clone(),
             source_name: "<closure>".into(),
-            params: tir_params,
+            params: all_params,
             ret: final_ret.clone(),
             body: body_block,
             is_test: false,
@@ -6691,9 +6778,13 @@ impl Checker {
             volatile: false,
             unit: closure_unit,
             defers,
+            closure_env: Some(capture_params),
         });
         Ok(TExpr::new(
-            TExprKind::Var(fn_name),
+            TExprKind::ClosureLit {
+                thunk: fn_name,
+                captures: capture_exprs,
+            },
             Ty::FnPtr(param_tys, Box::new(final_ret)),
             span,
         ))

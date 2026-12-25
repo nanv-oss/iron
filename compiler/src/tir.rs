@@ -27,6 +27,15 @@ pub struct Program {
     pub custom_drops: HashMap<String, String>,
     /// Native libraries requested with `@link("...")`.
     pub links: Vec<String>,
+    /// Closure environments generated for capturing/anonymous functions.
+    #[serde(default)]
+    pub closures: Vec<TClosure>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TClosure {
+    pub thunk: String,
+    pub captures: Vec<TParam>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +114,9 @@ pub struct TFn {
     /// Deferred action bodies executed at function/closure exit in LIFO order.
     #[serde(default)]
     pub defers: Vec<TBlock>,
+    /// Captured environment fields when this is a closure thunk function.
+    #[serde(default)]
+    pub closure_env: Option<Vec<TParam>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -350,6 +362,20 @@ pub enum TExprKind {
     Str(String),
     CStr(String),
     Var(String),
+    /// Reference to a closure's captured environment field.
+    EnvField {
+        index: usize,
+        mutable: bool,
+    },
+    /// A named function coerced to a closure value.
+    FnRef {
+        func: String,
+    },
+    /// Anonymous/capturing closure value creation.
+    ClosureLit {
+        thunk: String,
+        captures: Vec<TExpr>,
+    },
     Unary {
         op: UnOp,
         expr: Box<TExpr>,
