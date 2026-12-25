@@ -18,12 +18,14 @@ process.
   traits/constants/user-defined macros (`name!`), keywords, built-in types, macros; after `.`
   fields and methods of the receiver's inferred type (structs, enums, generics, `dyn Trait`,
   `String`, `Vec`, `HashMap`, arrays, slices), including chained receivers such as
-  `user.profile.` and `make_outer().inner.`; after `::` enum variants, module items and
-  built-in associated items (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
+  `user.profile.` and `make_outer().inner.` and partially typed members such as
+  `user.profile.na`; after `::` enum variants, module items and built-in associated items
+  (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
   Completion understands half-typed code such as `let x = value.`, `Shape::` and
   `let z = squ`.
 - **Signature help** - parameter names/types and return type inside calls, with the active
-  parameter tracked while typing commas (including nested calls, strings and comments).
+  parameter tracked while typing commas (including nested calls, strings, comments and
+  character literals).
 - **Go to Definition** - `F12` or `Ctrl+click` on a symbol jumps to its declaration across
   files and inline modules: locals, parameters, fields, functions, methods, types, enum
   variants, constants, modules, import path segments, user-defined macro calls and declarations
@@ -31,7 +33,8 @@ process.
 - **Near-inline diagnostics** - compiler errors (types, ownership, names) and linter warnings
   update ~80 ms after typing stops, immediately on open/save, and across all open `.fe` files
   (unsaved buffers are analyzed in memory). Shown as squiggles, in Problems, and in a status
-  bar item with error/warning counts; the "Iron" output channel logs analysis latency.
+  bar item with error/warning counts for the active editor; the "Iron" output channel logs
+  analysis latency.
 - **Robust analyzer process** - requests time out instead of hanging or leaking pending state,
   server restarts never race stale process events, and status-bar diagnostics always reflect
   the active editor.
@@ -85,4 +88,5 @@ with `npx @vscode/vsce package` and install the generated `.vsix`.
 
 There are no npm runtime dependencies; `extension.js` only uses `vscode` and Node built-ins
 (`child_process`, `path`, `fs`). The analyzer protocol is documented in `IRONBOOK.md`
-(section 6.2).
+(section 6.2). See the repository's [CONTRIBUTING.md](../../CONTRIBUTING.md) for project
+layout, coding style and verification commands.

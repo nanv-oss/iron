@@ -124,6 +124,7 @@ editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, comman
 examples/           runnable example programs
 benchmarks/         matched Iron and C benchmarks + run.ps1
 tests/              pass/, compile_fail/, module_path/, c_interop/
+CONTRIBUTING.md     project layout, build commands, coding style and contribution workflow
 ```
 
 ---
@@ -301,7 +302,9 @@ s.clear();
 The same non-mutating methods are available on `str`. `slice` and `substring` take byte
 offsets and clamp out-of-range bounds; `char_len` and `char_at` count Unicode scalar values.
 
-`String` and `&str` compare with `==` / `!=` across both types.
+`String` and `&str` compare with `==` / `!=` across both types. `&str` is a copyable borrowed
+view: its origin and lifetime are tracked by the borrow checker (Section 3.4), so returning a
+view that borrows a local or temporary `String` is rejected.
 
 ## 2.6 Functions, named arguments and closures
 
@@ -677,7 +680,9 @@ optimized IR before code generation (see [Chapter 7](#7-compiler-architecture)).
 function, struct/enum, or local binding `#[volatile]` (or its alias `#[keep]`) to keep it as a
 reachability root or prevent an unused local from being eliminated.
 
-`unsafe { ... }` blocks are parsed and lowered; they do not currently change checking.
+`unsafe { ... }` blocks are parsed and lowered as an explicit boundary marker for foreign or
+raw-pointer code; they do not currently disable or enable ownership/borrow checks. Raw pointer
+operations and `std::mem` allocation remain the programmer's responsibility.
 
 ## 2.17 User-defined macros
 
@@ -778,8 +783,12 @@ A type is **owning** (needs a destructor) if it is, or contains:
 | enum | active variant | switch on tag, drop active variant fields |
 | struct/enum with `impl Drop` | custom destructor | call `drop(&mut self)`, then drop fields |
 
-Everything else (`i*`, `u*`, `f*`, `bool`, `char`, `&str`, references, raw pointers, fn
-pointers, `&dyn Trait`, and structs/enums composed only of these) is `Copy`.
+`Copy` types include primitives (`i*`, `u*`, `f*`, `bool`, `char`, `()` and `!`), `&str`,
+references (`&T`, `&mut T`), raw pointers, function pointers, `&dyn Trait`, slices and other
+borrowed views (such as `&[T]`), and tuples, arrays, structs and enums whose fields are all
+`Copy` and which have no custom `Drop` impl. Copying a reference or slice copies only the
+borrowed view; it does not extend the lifetime of the data it points to. `String`, `Vec<T>`,
+`HashMap<K, V>`, `any`, and every type with a `Drop` impl are owning and not `Copy`.
 
 Custom destructors are declared with the built-in `Drop` trait:
 
@@ -918,7 +927,7 @@ methods are monomorphized per concrete type and invoked from that glue. Per-plac
 conditional branch merging and move zeroing ensure destructors execute exactly once for live
 values and not for moved-out fields.
 
-## 3.4 Borrow checking and reference lifetimes
+## 3.4 Borrow checking, references and slice lifetimes
 
 Borrow checking is **NLL-style** and **field-precise**:
 
@@ -935,8 +944,12 @@ Borrow checking is **NLL-style** and **field-precise**:
   statement/call. Loop back-edges are treated conservatively so early release is not unsound.
 - Calls returning references propagate borrow origins from the matching input arguments, so
   mutating a borrowed place before the result's last use is rejected.
+- References and borrowed slices (`&str`, `&[T]`) are `Copy` views: copying one copies the
+  pointer/length or pointer, not the underlying data. Loans still track the borrowed place,
+  and copying a view does not detach it from lifetime/origin checks.
 
-Reference lifetimes are checked at function/method boundaries:
+Reference and slice lifetimes are checked at function/method boundaries and propagated through
+locals and temporaries:
 
 - Lifetime parameters (`<'a, 'b>`), `&'a T`, `&'a mut T`, `&'a self`, and `'static` are parsed
   and validated. Undeclared lifetimes and ambiguous elided return lifetimes are errors.
@@ -945,13 +958,16 @@ Reference lifetimes are checked at function/method boundaries:
   no reference inputs may use `'static` (or an elided return treated as static).
 - Returned references and borrowed slices (`&str`, `&[T]`) are tracked by origin. Returning one
   that borrows a local value (directly, through a variable or temporary such as
-  `utf8_to_utf16(...).as_slice()`, method call, or block result) is rejected. Returning a
-  parameter reference with a different lifetime than the declared return lifetime is a
-  lifetime mismatch. Temporary owning values promoted to support a local slice stay alive for
-  the enclosing scope; slices are copyable views.
-- Calls returning references inherit the origins of arguments matching the return lifetime;
-  a returned reference borrowed from a caller's local is rejected if that local dies before
-  the return.
+  `utf8_to_utf16(...).as_slice()`, `values.as_slice()`, method call, or block result) is
+  rejected. Returning a parameter reference with a different lifetime than the declared return
+  lifetime is a lifetime mismatch. Temporary owning values promoted to support a local slice
+  stay alive for the enclosing scope.
+- Slice/string-view creation (`Vec::as_slice`, array `as_slice`, `String::as_str`) propagates
+  the origin of its source, and calls returning references or slices inherit the origins of
+  arguments matching the return lifetime. A returned slice or reference borrowed from a
+  caller's local is rejected if that local dies before the return.
+- Copying a slice or reference into a local, aggregate, or call argument keeps the same origin;
+  the copied view is not treated as `'static` or independent of the original owner.
 
 ```rust
 let mut v = 1;
@@ -966,8 +982,44 @@ println!("{}", r);
 
 fn first<'a>(x: &'a str, _y: &str) -> &'a str { x } // valid
 fn bad() -> &str { let s = String::from("x"); s.as_str() } // error: local reference
+fn bad_slice() -> &[u16] { marshal::utf8_to_utf16("x").as_slice() } // error: temporary slice
+```
 
-## 3.5 Leak checking
+## 3.5 Raw allocation with `std::mem`
+
+For low-level code that must manage untyped heap memory directly, `std::mem` exposes thin
+wrappers over the runtime allocator:
+
+```rust
+use std::mem;
+
+fn main() {
+    let raw = mem::alloc(4) as *mut u8;
+    // Initialize, read and write the block manually through raw pointers while it is live.
+    mem::free(raw as *mut c_void);
+    mem::free(0 as *mut c_void); // freeing null is a no-op
+}
+```
+
+- `alloc(size)` returns a pointer to `size` bytes of uninitialized heap memory; allocation
+  failure panics with `out of memory`. `free(ptr)` releases a block previously returned by
+  `alloc`; passing a null pointer is a no-op.
+- These are deliberately **unchecked** low-level operations. The compiler does not track the
+  pointer as an owner, does not run a destructor, and does not check bounds, initialization,
+  casts, use-after-free, or double-free. Passing an invalid pointer to `free` or using a
+  freed pointer is undefined behavior in normal builds.
+- Under `--leak-check`, allocations carry tracking headers, live blocks are counted at exit,
+  and `free` validates the header so invalid/double-free calls panic with
+  `double free or invalid free`. Do not rely on leak-check instrumentation as a safety
+  guarantee.
+- `unsafe { ... }` is the conventional boundary marker for raw-pointer operations; it does
+  not disable or enable ownership/borrow checking. Prefer `String`, `Vec`, `HashMap`, and
+  other owning types unless manual memory layout is genuinely required (for example at an FFI
+  boundary).
+- Explicit destruction of an owned value is `drop(value)` (also accepted as
+  `std::mem::drop(value)`), which is distinct from `std::mem::free(ptr)` for raw allocations.
+
+## 3.6 Leak checking
 
 ```bash
 ironc root.fe --run --leak-check
@@ -976,17 +1028,21 @@ IRON_LEAK_VERBOSE=1 ironc root.fe --run --leak-check   # print success too
 
 With `--leak-check` the runtime is compiled with `IRON_TRACK_ALLOC`:
 
-- every allocation stores a header with size and a magic value,
-- `iron_free` validates the magic (double/invalid free panics immediately),
+- every allocation through `iron_alloc` (owning types such as `String`, `Vec`, `HashMap`,
+  `std::marshal` buffers, and direct `std::mem::alloc` blocks) stores a header with size and
+  a magic value,
+- `iron_free` validates the magic (double/invalid free panics immediately with
+  `double free or invalid free`),
 - an `atexit` handler prints `ironrt: leak check failed: N allocation(s), M byte(s) still live`
-  to stderr if anything is live.
+  to stderr if anything is live; `IRON_LEAK_VERBOSE=1` prints a success message too.
 
-The end-to-end test suite includes a leak-check test (strings, nested
+The end-to-end test suite includes leak-check tests (strings, nested
 `HashMap<String, Vec<String>>`, enums with owned payloads, loops, reassignment, formatting
-temporaries) asserting zero live allocations. All examples pass the leak check. Without
-`--leak-check`, allocations have no header or tracking overhead.
+temporaries and `std::mem::alloc`/`free`) asserting zero live allocations. All examples pass
+the leak check. Without `--leak-check`, allocations have no header or tracking overhead and
+invalid/double frees are unchecked.
 
-## 3.6 Limits
+## 3.7 Limits
 
 - Destructors do not run during a panic: panics abort without unwinding. Use `Result` for
   recoverable errors; abort-on-panic is intentional.
@@ -996,8 +1052,14 @@ temporaries) asserting zero live allocations. All examples pass the leak check. 
 - NLL early release is conservative inside loop bodies (loans survive the loop back-edge).
 - `any` is linear (not `Copy`); pass `&any` to inspect.
 - Closures cannot capture; capturing closures are rejected.
-- Reference lifetime checking is boundary-based (parameters, returns, methods and calls);
-  it does not provide full generic lifetime subtyping for arbitrary stored references.
+- Reference and slice lifetime checking is boundary-based (parameters, returns, methods,
+  slice creation and calls); it does not provide full generic lifetime subtyping for arbitrary
+  stored references.
+- `std::mem::alloc`/`free` are raw unchecked memory operations with no compiler-enforced
+  lifetime, bounds, initialization, or invalid/double-free checks (and no automatic drops).
+- `unsafe { ... }` is parsed and lowered as a boundary marker; it does not currently change
+  which checks are performed. Raw pointers and foreign calls remain the programmer's
+  responsibility.
 
 ---
 
@@ -1049,13 +1111,12 @@ Iron values. Fixed-arity calls keep full type checking and coercion. Variadic de
 supported for `extern` functions; variadic definitions and `ironc`-defined variadic functions
 are rejected.
 
-- Parameter types are required. Parameters may be omitted only if unused? No — each parameter
-  needs a name and a type.
+- Parameter names and types are required (except method `self` receivers).
 - Extern functions have no body and are resolved by the C linker.
 - Mark an extern block `pub extern "C" { ... }` to make its declarations importable from other
   modules; a plain `extern "C"` block stays private to its module.
 - `unsafe { ... }` is the conventional boundary marker; it is accepted without changing
-  checking.
+  ownership/borrow checking. Raw-pointer and `std::mem` memory management remain manual.
 
 C type aliases: `c_char`/`c_schar` → `int8_t`, `c_uchar` → `uint8_t`, `c_short`/`c_ushort` →
 16-bit, `c_int`/`c_uint` → 32-bit, `c_long`/`c_ulong` → host `long` (32-bit Windows, 64-bit
@@ -1216,6 +1277,11 @@ is imported into every module.
 | `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |
 | `std::mem` | `alloc(size: usize) -> *mut c_void` for uninitialized heap memory and `free(ptr: *mut c_void)` to release it; low-level unchecked allocation with no use-after-free checking (blocks are tracked by `--leak-check`) |
 
+`drop(value)` and `std::mem::drop(value)` are compiler-provided explicit-drop operations: they
+consume an owning value and run its destructor immediately. `std::mem::alloc`/`free` are raw,
+unchecked allocator wrappers and are separate from owned values and explicit drop (see
+[3.5 Raw allocation with `std::mem`](#35-raw-allocation-with-stdmem)).
+
 Example:
 
 ```rust
@@ -1237,10 +1303,11 @@ zeros, trailing commas and out-of-range numbers. JSON parsing, decimal parsing a
 formatting are implemented entirely in Iron with no runtime JSON helpers. `stringify` emits
 compact JSON and writes non-finite `Number` values as `null`; `std::marshal` owns C strings
 safely and validates UTF-16 surrogate pairs, with its allocation and conversion logic
-implemented in Iron over the runtime allocator and C-string interop primitives. High-level
-`std::fs` operations (`read_to_string`, `write`, `append`, `copy`, `create_dir_all`,
-`remove_dir_all`), line input, environment lookup/arguments and process exit are also
-implemented in Iron using `extern "C"` interop over thin OS and stream primitives.
+implemented in Iron over the runtime allocator and C-string interop primitives. `std::mem`
+wraps `iron_alloc`/`iron_free` for manual raw allocation without adding safety checks.
+High-level `std::fs` operations (`read_to_string`, `write`, `append`, `copy`,
+`create_dir_all`, `remove_dir_all`), line input, environment lookup/arguments and process exit
+are also implemented in Iron using `extern "C"` interop over thin OS and stream primitives.
 
 File streams are opened with `fs::open` (read-only), `fs::create` (create/truncate for
 writing), `fs::open_append`, `fs::open_read_write`, or `fs::open_mode` with
@@ -1294,7 +1361,7 @@ ironc --analyze-server
 | `--emit-ir` | Write the optimized typed IR (`build/<mode>/generated/<stem>.tir`) |
 | `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
 | `--library <KIND>` | Build a `static` or `shared` library (no `main`; runtime included; Windows shared also installs an import `.lib`) |
-| `--leak-check` | Build runtime with allocation tracking; report leaks/double frees at exit |
+| `--leak-check` | Build runtime with allocation tracking (including `std::mem` blocks); report leaks and invalid/double frees at exit |
 | `-M, --module-path <DIR>` | Add a `mod name;` search directory (repeatable) |
 | `-l, --link-lib <NAME>` | Link a native library (repeatable) |
 | `-L, --link-path <DIR>` | Native library search directory (repeatable) |
@@ -1765,12 +1832,14 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   Release optimizations: macOS/Linux `-O3 -flto`, MSVC `/O2 /GL` + `/LTCG`; inlined Vec push
   capacity check, pointer-based Vec index, no dead unit statements.
 - **Runtime (`ironrt`)**: `memory.c` (allocator + vector growth + optional leak tracking under
-  `IRON_TRACK_ALLOC`), `strings.c` (IronStr/IronString, formatting, search/trim/case, debug
-  escaping, C-string view), `io.c`, `panic.c`, `any.c` (tagged values + drop), `platform.c`
-  (low-level OS/file-stream, env, time and thread primitives: Win32 and POSIX paths). Standard
-  library logic lives in `std/*.fe`; JSON, marshaling, UTF-8/UTF-16 conversion, line input, env
-  arguments/variables, process exit and high-level filesystem operations use `extern "C"`
-  interop over these thin primitives.
+  `IRON_TRACK_ALLOC`; `std::mem::alloc/free` wrap `iron_alloc`/`iron_free`), `strings.c`
+  (IronStr/IronString, formatting, search/trim/case, debug escaping, C-string view), `io.c`,
+  `panic.c`, `any.c` (tagged values + drop), `platform.c` (low-level OS/file-stream, env, time
+  and thread primitives: Win32 and POSIX paths). Standard library logic lives in `std/*.fe`;
+  JSON, marshaling, UTF-8/UTF-16 conversion, line input, env arguments/variables, process exit
+  and high-level filesystem operations use `extern "C"` interop over these thin primitives.
+  Without `--leak-check`, the allocator does no header or liveness validation; `std::mem`
+  pointers are entirely caller-managed.
 - **Analyzer server** (`analyzer.rs`, `json.rs`): persistent JSON-lines process implementing
   `analyze`, `complete` and `definition` using the compiler front end with in-memory overrides
   and patched completion text.
@@ -1808,11 +1877,14 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   move owned values, borrowed matches binding non-`Copy` fields by reference, owned patterns
   moving fields out of `Drop` types, owned-field struct update, generated drop glue, drops on
   scope/loop/return/break/continue/assignment/match cleanup, `--leak-check` runtime tracking
-  with double-free detection, leak-check e2e tests and all examples clean.
+  for runtime and direct `std::mem::alloc` blocks, invalid/double-free detection under
+  leak checking, leak-check e2e tests and all examples clean. Raw `std::mem::alloc/free`
+  blocks are unchecked and caller-managed outside leak-check instrumentation.
 - Borrow checking and lifetimes: NLL-style early loan release after last use, field-precise
-  loans on field/tuple paths, reference-origin tracking across calls and returns, lifetime
-  parameter parsing/validation, elision rules, local-reference return rejection, and
-  lifetime-mismatch diagnostics.
+  loans on field/tuple paths, reference-origin tracking across calls, locals, temporaries and
+  slice creation (`Vec::as_slice`, array `as_slice`), lifetime parameter parsing/validation,
+  elision rules, local-reference and local/temporary slice return rejection, copyable borrowed
+  views, and lifetime-mismatch diagnostics.
 - Control flow: `defer` actions run in LIFO order at function/closure exit (including early
   returns), with deferred actions in functions and closures.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
@@ -1858,6 +1930,10 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
    bodies are hygienic with respect to caller locals (pass values as arguments); recursive
    expansion is rejected and nesting is capped at 8 active expansions. Built-in/prelude `std`
    modules have no source file, so Go to Definition is unavailable for them.
+9. `std::mem::alloc/free` are raw unchecked operations: the compiler does not enforce
+   lifetimes, bounds, initialization, or use-after-free/double-free safety for those pointers
+   (invalid frees and leaks are only diagnosed in `--leak-check` builds). `unsafe { ... }` is
+   a boundary marker and does not change checking.
 
 ## Roadmap
 

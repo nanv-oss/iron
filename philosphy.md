@@ -177,19 +177,35 @@ framework. If a program does not use a feature, whole-program compilation can re
 
 Iron gives you memory safety without a garbage collector.
 
-Owning values are moved rather than silently copied. The compiler tracks ownership and lexical
-borrows, rejects use-after-move and conflicting borrows, and inserts destructive cleanup at the
-right scope exits. `Drop` implementations run deterministically, and explicit `drop(value)`
-gives you immediate control when scope-based cleanup is not precise enough. The optional
-`--leak-check` build instruments runtime allocations and reports leaks and invalid frees.
+Owning values are moved rather than silently copied. The compiler tracks moves and per-place
+drop flags (including conditional and partial moves), NLL-style field-precise borrows,
+reference and slice origins, and lifetimes, then inserts deterministic cleanup at the right
+scope exits. `Drop` implementations run before their remaining fields are dropped, and
+explicit `drop(value)` gives you immediate control when scope-based cleanup is not precise
+enough. Returned references and slices are checked against the locals and temporaries they
+borrow from, so a view cannot outlive its storage. The optional `--leak-check` build
+instruments runtime allocations—including `std::mem::alloc` blocks—and reports leaks and
+invalid frees.
 
 Safety is not an add-on. It is the reason the language can be both expressive and predictable:
 
 - You can pass ownership explicitly and know exactly when resources are released.
-- You can borrow data without copying it and have the compiler reject conflicting accesses.
+- You can move whole values or individual fields; moved-out places are tracked and dropped at
+  most once.
+- You can borrow data without copying it and have the compiler reject conflicting accesses,
+  including overlapping field borrows, and release loans after their last use.
+- You can return references and borrowed slices when their origin is valid, while local values
+  and temporaries cannot escape as borrowed views.
 - You can write generic, reusable code without giving up static checks.
 - You can inspect and test cleanup behavior with leak checking.
 - You can combine ordinary safe Iron with explicit low-level code at the boundary.
+
+`std::mem::alloc` and `std::mem::free` are explicit escape hatches for untyped heap memory.
+They are unchecked: the compiler does not track pointer lifetimes, run destructors, check
+bounds or initialization, or diagnose use-after-free and double-free in ordinary builds.
+`unsafe { ... }` marks that boundary in source but does not change which checks run. Raw
+pointers and manual allocation are available when the machine requires them, but they are
+deliberately outside the default ownership guarantees.
 
 Safety does not mean hiding the machine forever. It means the default path is safe, and leaving
 the default path is deliberate.
@@ -213,8 +229,8 @@ Iron tries to keep ceremony low:
 
 When you need to go lower, Iron gives you explicit tools instead of a lecture:
 
-- raw pointers and pointer casts;
-- `unsafe { ... }` at explicit foreign or low-level boundaries;
+- raw pointers and pointer casts, plus `std::mem::alloc`/`free` for manual untyped memory;
+- `unsafe { ... }` as an explicit boundary marker around foreign or low-level code;
 - `extern "C"` declarations and exported functions;
 - C string literals and C type aliases;
 - variadic C declarations when the platform API requires them;
@@ -222,6 +238,8 @@ When you need to go lower, Iron gives you explicit tools instead of a lecture:
 
 Those tools are intentionally visible. They localize risk: a careful block of foreign calls or
 pointer manipulation is auditable, while the rest of the program remains ordinary checked Iron.
+Raw allocation is not made safe by syntax: it is an explicit hand-off of lifetime and bounds
+responsibility to the programmer.
 
 The philosophy is not "safety at any cost to usefulness." It is "safe by default, controllable
 by explicit request." The compiler should tell you clearly when something is checked, and it
@@ -242,12 +260,15 @@ Iron's standard library is deliberately modest and written in Iron wherever it c
 covers the core things a program usually needs—`Option` and `Result`, file-system access
 including streaming file handles, IO, environment, time, processes, threads, JSON, string and
 C-string/UTF-16 helpers—without pretending to be an entire operating system abstraction.
+High-level filesystem, JSON, marshaling, IO and environment logic lives in Iron over thin
+`extern "C"` primitives; `std::mem` exposes the runtime allocator's raw `alloc`/`free` pair
+for explicit low-level work, while ordinary owning types remain the default.
 
 Everything in it follows the source-first rule. The standard library and runtime are compiled
 into the program with the same settings, target, and optimization pipeline. If your program
 does not use JSON, JSON does not belong in the final executable. If you build with leak
-checking, the runtime's allocation paths participate. If you target a different platform, the
-same source is rebuilt for that platform.
+checking, the runtime's allocation paths—including direct `std::mem` allocations—participate.
+If you target a different platform, the same source is rebuilt for that platform.
 
 A small library is not a limitation for its own sake. It keeps the core understandable, makes
 bugs fixable at the source level, keeps build times reasonable, and leaves room for the
@@ -337,11 +358,15 @@ addresses the cost with per-file IR caching, whole-program optimization, dead-co
 small runtime, and a compiler designed to be invoked directly on a project root.
 
 Iron is also still growing. It does not yet have a package manager, capturing closures,
-async/await, full NLL lifetimes, or generated C headers; its borrow checker is lexical, its
-panic model aborts without unwinding, and its standard library is intentionally compact. Those
-are current limits, documented in [The Iron Book](IRONBOOK.md), not permanent excuses. The
-direction is clear: add capability without sacrificing the source-first model or the safety
-defaults.
+async/await, generated C headers, or full generic lifetime subtyping. Its borrow checker is
+NLL-style and field-precise, loans are released after their last use, and reference/slice
+origins are checked at function boundaries and through calls and temporaries; early release is
+conservative across loop back-edges. Panics abort without unwinding, so destructors do not run
+at panic points. `std::mem::alloc` and `free` are unchecked raw operations with no compiler
+use-after-free or bounds guarantees, and invalid frees are only diagnosed in `--leak-check`
+builds. The standard library is intentionally compact. Those are current limits, documented in
+[The Iron Book](IRONBOOK.md), not permanent excuses. The direction is clear: add capability
+without sacrificing the source-first model or the safety defaults.
 
 ---
 
