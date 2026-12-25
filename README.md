@@ -64,3 +64,6 @@ Intel i5-9600KF, MSVC 19.52 x64:
 **[The Iron Book](IRONBOOK.md)** is the complete reference: language guide, ownership and drop
 rules, C interoperability, standard library, compiler architecture, CLI and analyzer protocol,
 limits and roadmap.
+
+See also: **[The Iron Philosophy](philosphy.md)** for the design principles behind the
+language and its source-first build model.
