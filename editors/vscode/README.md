@@ -88,5 +88,5 @@ with `npx @vscode/vsce package` and install the generated `.vsix`.
 
 There are no npm runtime dependencies; `extension.js` only uses `vscode` and Node built-ins
 (`child_process`, `path`, `fs`). The analyzer protocol is documented in `IRONBOOK.md`
-(section 6.2). See the repository's [CONTRIBUTING.md](../../CONTRIBUTING.md) for project
-layout, coding style and verification commands.
+(section 6.2). See the repository's `CONTRIBUTING.md` for project layout, coding style and
+verification commands.
