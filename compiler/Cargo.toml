@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "ironlint"
 path = "src/bin/ironlint.rs"
 
+[[bin]]
+name = "ironfmt"
+path = "src/bin/ironfmt.rs"
+
 [dependencies]
 bincode = "1.3"
 serde = { version = "1", features = ["derive"] }

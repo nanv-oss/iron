@@ -8,6 +8,7 @@ pub mod checker;
 pub mod codegen;
 pub mod diag;
 pub mod driver;
+pub mod formatter;
 pub mod intel;
 pub mod ir;
 pub mod json;
