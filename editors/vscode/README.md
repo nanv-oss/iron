@@ -6,40 +6,46 @@ process.
 
 ## Features
 
-- **Syntax highlighting** — keywords, primitive/C/built-in types, user types, functions, macro
-  definitions (`macro name`) and macro calls, attributes (`#[link]`, `#[no_mangle]`, ...),
-  line/doc/block comments, strings with format placeholders, `c"..."` C strings, characters and
-  lifetimes, numeric literals with bases and suffixes, operators.
-- **Hover** — inferred types for variables, parameters and pattern bindings; field types;
+- **Syntax highlighting** - keywords, primitive/C/built-in types, user types, functions, macro
+  definitions (`macro name`) and macro calls, attributes (`#[link]`, `#[no_mangle]`,
+  `#[volatile]`, `#[keep]`, ...), line/doc/block comments, strings with format placeholders,
+  `c"..."` C strings, characters and lifetimes, numeric literals with bases and suffixes,
+  operators.
+- **Hover** - inferred types for variables, parameters and pattern bindings; field types;
   function, method, trait-method, built-in and macro signatures (including user-defined
   macros) with short documentation.
-- **Completion** — locals and parameters in scope with types, project functions/structs/enums/
+- **Completion** - locals and parameters in scope with types, project functions/structs/enums/
   traits/constants/user-defined macros (`name!`), keywords, built-in types, macros; after `.`
   fields and methods of the receiver's inferred type (structs, enums, generics, `dyn Trait`,
-  `String`, `Vec`, `HashMap`, arrays, slices); after `::` enum variants and module items.
+  `String`, `Vec`, `HashMap`, arrays, slices), including chained receivers such as
+  `user.profile.` and `make_outer().inner.`; after `::` enum variants, module items and
+  built-in associated items (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
   Completion understands half-typed code such as `let x = value.`, `Shape::` and
   `let z = squ`.
-- **Signature help** — parameter names/types and return type inside calls, with the active
-  parameter tracked while typing commas.
-- **Go to Definition** — `F12` or `Ctrl+click` on a symbol jumps to its declaration across files
-  and inline modules: locals, parameters, fields, functions, methods, types, enum variants,
-  constants, modules, import path segments, user-defined macro calls and declarations
+- **Signature help** - parameter names/types and return type inside calls, with the active
+  parameter tracked while typing commas (including nested calls, strings and comments).
+- **Go to Definition** - `F12` or `Ctrl+click` on a symbol jumps to its declaration across
+  files and inline modules: locals, parameters, fields, functions, methods, types, enum
+  variants, constants, modules, import path segments, user-defined macro calls and declarations
   themselves.
-- **Near-inline diagnostics** — compiler errors (types, ownership, names) and linter warnings
+- **Near-inline diagnostics** - compiler errors (types, ownership, names) and linter warnings
   update ~80 ms after typing stops, immediately on open/save, and across all open `.fe` files
   (unsaved buffers are analyzed in memory). Shown as squiggles, in Problems, and in a status
   bar item with error/warning counts; the "Iron" output channel logs analysis latency.
-- **Commands** (Command Palette → "Iron"):
+- **Robust analyzer process** - requests time out instead of hanging or leaking pending state,
+  server restarts never race stale process events, and status-bar diagnostics always reflect
+  the active editor.
+- **Commands** (Command Palette -> "Iron"):
   - `Iron: Analyze File`
   - `Iron: Restart Analyzer Server`
-  - `Iron: Check Program` — `ironc --check`
-  - `Iron: Build (release)` — `ironc --release`
-  - `Iron: Build and Run` — `ironc --run`
+  - `Iron: Check Program` - `ironc --check`
+  - `Iron: Build (release)` - `ironc --release`
+  - `Iron: Build and Run` - `ironc --run`
   Commands run in an "Iron" terminal using the nearest `root.fe` above the active file and
   append configured module paths and build args.
-- **Snippets** — `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
-  `for`, `println`, `class`, `extern`.
-- **Editing behavior** — bracket matching/auto-closing, `//` and `/* */` comment toggling,
+- **Snippets** - `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
+  `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
+- **Editing behavior** - bracket matching/auto-closing, `//` and `/* */` comment toggling,
   indentation rules, folding markers.
 
 ## Requirements
@@ -65,7 +71,7 @@ start, a one-time warning is shown; fix the path and run `Iron: Restart Analyzer
 | Setting | Default | Description |
 | --- | --- | --- |
 | `iron.compilerPath` | `ironc` | `ironc` executable (compiler commands and analyzer server) |
-| `iron.modulePaths` | `[]` | Directories passed as `--module-path` to `ironc` commands |
+| `iron.modulePaths` | `[]` | Directories passed as `--module-path` to analyzer requests and `ironc` commands |
 | `iron.lintOnOpen` | `true` | Analyze on open |
 | `iron.lintOnSave` | `true` | Analyze on save |
 | `iron.lintOnType` | `true` | Analyze while typing |

@@ -1371,7 +1371,8 @@ Request:
   "root": "D:/app/root.fe",
   "file": "D:/app/models/user.fe",
   "text": "<current buffer text>",
-  "overrides": { "D:/app/models/user.fe": "<current buffer text>" }
+  "overrides": { "D:/app/models/user.fe": "<current buffer text>" },
+  "modulePaths": ["D:/app/shared"]
 }
 ```
 
@@ -1379,6 +1380,7 @@ Request:
   analyzes `file` as its own root.
 - `overrides` maps file paths to in-memory contents for unsaved buffers; the active `text` is
   applied to `file` automatically.
+- `modulePaths` (optional) adds module search directories, matching `--module-path`.
 
 Response:
 
@@ -1458,12 +1460,14 @@ Response:
 Completion kinds and behaviour:
 
 - After `.`: the server patches the cursor with a placeholder expression, re-analyzes,
-  discovers the receiver's inferred type from the semantic model, and returns its fields and
-  methods. Works for structs, enums, generic ADTs, trait objects (`dyn Trait`), `String`,
-  `str`, `Vec<T>`, `HashMap<K, V>`, arrays and slices. Built-in methods include signatures and
-  short documentation.
-- After `::`: enum variants for the named enum and items directly inside the qualifier module
-  (for example `fs::` → `std::fs` functions).
+  discovers the receiver expression's inferred type from the semantic model, and returns its
+  fields and methods. Works for structs, enums, generic ADTs, trait objects (`dyn Trait`),
+  `String`, `str`, `Vec<T>`, `HashMap<K, V>`, arrays and slices, including chained receivers
+  such as `user.profile.` and `make_outer().inner.` and partially typed member prefixes such as
+  `user.profile.na`. Built-in methods include signatures and short documentation.
+- After `::`: enum variants for the named enum, items directly inside the qualifier module
+  (for example `fs::` → `std::fs` functions), and built-in associated items such as
+  `String::from`, `Vec::new`, `HashMap::new`, `Option::Some` and `Result::Ok`.
 - Otherwise: locals and parameters in scope (with declared/inferred types and mutability),
   project functions/structs/enums/traits/type aliases/constants, user-defined macros
   (`name!`), keywords, built-in types and built-in macros, filtered by the typed prefix.
@@ -1515,15 +1519,16 @@ ironlint --deny unused_variable --allow non_snake_case src/
 
 Directories are scanned recursively for `.fe` files (skipping `build/`, `target/`, hidden
 directories). Options: `--deny <LINT>` (promote to error, exit 1), `--allow <LINT>`,
-`--json` (JSON array), `-q/--quiet`, `--version`, `--help`.
+`--json` (JSON array), `--list` / `--rules` (list rule codes and descriptions),
+`-q/--quiet`, `--version`, `--help`.
 
 | Code | Severity | Reports |
 | --- | --- | --- |
 | `unused_variable` | warning | Unused `let`/match/closure binding or parameter (names starting with `_` exempt) |
-| `unused_mut` | warning | `mut` binding never mutated (writes, `&mut`, mutating methods count as mutation) |
+| `unused_mut` | warning | `mut` binding never mutated (writes, `&mut`, mutating methods and user methods with `&mut self` count; read-only methods do not) |
 | `unused_import` | warning | `use` import whose name is never referenced (globs not checked) |
 | `unused_function` | warning | Private free function never called or used as a value (`main`, `#[test]`, exported and methods exempt) |
-| `unreachable_code` | warning | Statement after `return`/`break`/`continue` in a block |
+| `unreachable_code` | warning | Statement after `return`/`break`/`continue` or `panic!` in a block |
 | `non_snake_case` | warning | Functions, methods, fields, modules, macros with non-snake_case names |
 | `non_camel_case_types` | warning | Structs, enums, variants, traits, aliases, classes or generic parameters not CamelCase |
 | `non_upper_case_globals` | warning | `const` / extern `static` not SCREAMING_SNAKE_CASE |
@@ -1537,10 +1542,14 @@ JSON output item:
 
 The linter recognizes enum variants parsed as bindings (`None` is not reported as an unused
 variable), function values passed as arguments, methods inside `impl`/trait/class blocks,
-shorthand struct patterns, exported functions and `#[test]` functions. Macro definitions are
-checked for naming style and their bodies are linted (`unused_variable`, `unused_mut`,
-unreachable code, ...) with parameters treated as used. Exit codes: `0` no
-errors, `1` an error-level finding or a file that failed to parse/read, `2` usage error.
+shorthand struct patterns, exported functions and `#[test]` functions. Method receivers are
+pre-scanned across the file: calls to `&self` / value-receiver methods and read-only built-in
+methods mark the receiver as used but not mutated, while `&mut self` and mutating built-in
+methods mark the root local as mutated (including field/index receivers and assignment
+targets). Macro definitions are checked for naming style and their bodies are linted
+(`unused_variable`, `unused_mut`, unreachable code, ...) with parameters treated as used.
+Exit codes: `0` no errors, `1` an error-level finding or a file that failed to parse/read,
+`2` usage error.
 
 ## 6.4 Test runner
 
@@ -1617,9 +1626,12 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
   - *Completion* lists locals/parameters in scope with types, project items (functions,
     structs, enums, traits, aliases, constants, user-defined macros as `name!`), keywords,
     built-in types and macros; after `.` it lists fields and methods of the receiver's
-    inferred type; after `::` it lists enum variants or module items.
+    inferred type, including chained expressions such as `user.profile.` and
+    `make_outer().inner.`; after `::` it lists enum variants, module items and built-in
+    associated items (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
   - *Signature help* pops up inside calls (free functions, methods, trait-object methods,
-    built-in methods) with the active parameter tracked while typing commas.
+    built-in methods) with the active parameter tracked across nested calls, strings and
+    comments.
   - *Go to Definition* (`F12` or `Ctrl+click`) on a symbol jumps to its declaration: locals and
     parameters, fields, functions, methods, types, enum variants, constants, modules, import
     path segments, user-defined macro calls and declaration identifiers themselves, across
@@ -1630,7 +1642,7 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
   terminal using the nearest `root.fe` above the active file and append configured
   `modulePaths` and `buildArgs`.
 - **Snippets**: `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
-  `for`, `println`, `class`, `extern`.
+  `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
 - **Editing**: bracket matching/auto-closing, `//` and `/* */` comment toggle, indentation,
   folding markers.
 
@@ -1639,7 +1651,7 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
 | Setting | Default | Description |
 | --- | --- | --- |
 | `iron.compilerPath` | `ironc` | `ironc` executable (also starts `ironc --analyze-server`) |
-| `iron.modulePaths` | `[]` | Extra `--module-path` directories for compiler commands |
+| `iron.modulePaths` | `[]` | Extra module search directories for analyzer requests and compiler commands |
 | `iron.lintOnOpen` | `true` | Analyze on open |
 | `iron.lintOnSave` | `true` | Analyze on save |
 | `iron.lintOnType` | `true` | Analyze while typing |

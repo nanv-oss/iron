@@ -108,7 +108,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Extra module search paths passed to `ironc` as `--module-path`."
+          "description": "Extra module search paths passed to analyzer requests and `ironc` as `--module-path`."
         },
         "iron.lintOnOpen": {
           "type": "boolean",

@@ -123,5 +123,32 @@
       "}"
     ],
     "description": "Extern C declarations"
+  },
+  "User macro": {
+    "prefix": "macro",
+    "body": [
+      "macro ${1:name}(${2:args}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Hygienic expression macro definition"
+  },
+  "Deferred action": {
+    "prefix": "defer",
+    "body": [
+      "defer {",
+      "    $0",
+      "}"
+    ],
+    "description": "Run cleanup when the current scope exits"
+  },
+  "Unsafe block": {
+    "prefix": "unsafe",
+    "body": [
+      "unsafe {",
+      "    $0",
+      "}"
+    ],
+    "description": "Unsafe block for raw pointer and extern operations"
   }
 }

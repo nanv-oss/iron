@@ -32,7 +32,19 @@ struct LintOptions {
     allow: HashSet<String>,
     json: bool,
     quiet: bool,
+    list: bool,
 }
+
+const LINT_RULES: &[(&str, &str)] = &[
+    ("unused_variable", "unused let/match/closure binding or parameter"),
+    ("unused_mut", "mut binding that is never mutated"),
+    ("unused_import", "use import whose name is never referenced"),
+    ("unused_function", "private free function that is never called or used"),
+    ("unreachable_code", "statement after a diverging expression"),
+    ("non_snake_case", "function, method, field, module or macro name is not snake_case"),
+    ("non_camel_case_types", "type, variant or generic parameter is not CamelCase"),
+    ("non_upper_case_globals", "constant or extern static is not SCREAMING_SNAKE_CASE"),
+];
 
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,6 +54,7 @@ pub fn run() -> i32 {
         allow: HashSet::new(),
         json: false,
         quiet: false,
+        list: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -56,6 +69,7 @@ pub fn run() -> i32 {
             }
             "--json" => options.json = true,
             "--quiet" | "-q" => options.quiet = true,
+            "--list" | "--rules" => options.list = true,
             "--deny" => {
                 i += 1;
                 match args.get(i) {
@@ -87,6 +101,12 @@ pub fn run() -> i32 {
             path => options.paths.push(PathBuf::from(path)),
         }
         i += 1;
+    }
+    if options.list {
+        for (code, description) in LINT_RULES {
+            println!("{}: {}", code, description);
+        }
+        return 0;
     }
     if options.paths.is_empty() {
         print_usage();
@@ -194,6 +214,7 @@ fn print_usage() {
          \x20   --deny <LINT>    Promote a lint to an error\n\
          \x20   --allow <LINT>   Suppress a lint\n\
          \x20   --json           Machine-readable output\n\
+         \x20   --list           List available lint rules\n\
          \x20   -q, --quiet      Only print findings\n\
          \x20   --version        Print the linter version\n\
          \x20   --help           Show this help\n",
@@ -282,6 +303,10 @@ struct Linter {
     imports: Vec<(String, Span)>,
     declared_fns: Vec<(String, Span, bool)>,
     called_fns: HashSet<String>,
+    /// Method names declared with a `&mut self` receiver.
+    mutating_methods: HashSet<String>,
+    /// Method names declared only with `&self` / `self` receivers.
+    readonly_methods: HashSet<String>,
     /// True while visiting methods inside an impl/trait/class.
     in_impl: bool,
 }
@@ -295,8 +320,47 @@ impl Linter {
             imports: Vec::new(),
             declared_fns: Vec::new(),
             called_fns: HashSet::new(),
+            mutating_methods: HashSet::new(),
+            readonly_methods: HashSet::new(),
             in_impl: false,
         }
+    }
+
+    /// Collect method receiver kinds before checking bodies so callers can be
+    /// checked even when the impl block appears later in the file.
+    fn collect_method_kinds(&mut self, items: &[Item]) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    if let Some(receiver) = f.params.iter().find_map(|p| p.receiver) {
+                        if receiver == Receiver::RefMut {
+                            self.mutating_methods.insert(f.name.name.clone());
+                        } else if !self.mutating_methods.contains(&f.name.name) {
+                            self.readonly_methods.insert(f.name.name.clone());
+                        }
+                    }
+                }
+                ItemKind::Impl(imp) => self.collect_method_kinds(&imp.items),
+                ItemKind::Trait(trait_decl) => self.collect_method_kinds(&trait_decl.items),
+                ItemKind::Mod(module) => {
+                    if let Some(inner) = &module.items {
+                        self.collect_method_kinds(inner);
+                    }
+                }
+                ItemKind::Class(class) => self.collect_method_kinds(&class.methods),
+                _ => {}
+            }
+        }
+    }
+
+    fn method_is_readonly(&self, name: &str) -> bool {
+        if self.mutating_methods.contains(name) {
+            return false;
+        }
+        if self.readonly_methods.contains(name) {
+            return true;
+        }
+        is_builtin_readonly_method(name)
     }
 
     fn warn(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
@@ -313,6 +377,7 @@ impl Linter {
     // -----------------------------------------------------------------
 
     fn file_items(&mut self, items: &[Item]) {
+        self.collect_method_kinds(items);
         for item in items {
             self.item(item);
         }
@@ -763,6 +828,24 @@ impl Linter {
         }
     }
 
+    fn assign_target(&mut self, target: &Expr) {
+        match &target.kind {
+            ExprKind::Path(path)
+                if path.segments.len() == 1 && !path.leading_colons =>
+            {
+                self.mark_mutated(&path.segments[0].name);
+            }
+            ExprKind::Path(path) => self.ast_path(path),
+            ExprKind::Field { base, .. } => self.assign_target(base),
+            ExprKind::Index { base, index } => {
+                self.assign_target(base);
+                self.expr(index);
+            }
+            ExprKind::Deref(inner) => self.expr(inner),
+            _ => self.expr(target),
+        }
+    }
+
     fn mark_used(&mut self, name: &str) {
         self.referenced.insert(name.to_string());
         for frame in self.frames.iter_mut().rev() {
@@ -814,24 +897,7 @@ impl Linter {
                 self.expr(rhs);
             }
             ExprKind::Assign { target, value, .. } => {
-                let mut root = Some(target.as_ref());
-                while let Some(expr) = root {
-                    match &expr.kind {
-                        ExprKind::Path(path)
-                            if path.segments.len() == 1 && !path.leading_colons =>
-                        {
-                            self.mark_mutated(&path.segments[0].name);
-                            break;
-                        }
-                        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
-                            root = Some(base.as_ref());
-                        }
-                        _ => {
-                            self.expr(target);
-                            break;
-                        }
-                    }
-                }
+                self.assign_target(target);
                 self.expr(value);
             }
             ExprKind::Cast { expr, ty } => {
@@ -856,15 +922,11 @@ impl Linter {
                 ..
             } => {
                 self.called_fns.insert(method.name.clone());
-                if let ExprKind::Path(path) = &receiver.kind {
-                    if path.segments.len() == 1 && !path.leading_colons {
-                        // A method call may mutate through `&mut self`.
-                        self.mark_mutated(&path.segments[0].name);
-                    } else {
-                        self.expr(receiver);
+                self.expr(receiver);
+                if !self.method_is_readonly(&method.name) {
+                    if let Some(name) = root_binding_name(receiver) {
+                        self.mark_mutated(name);
                     }
-                } else {
-                    self.expr(receiver);
                 }
                 for arg in args {
                     self.expr(&arg.value);
@@ -1054,9 +1116,82 @@ fn stmt_span(stmt: &Stmt) -> Span {
 }
 
 fn expr_diverges(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue => true,
+        ExprKind::MacroCall { path, .. } => path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.name == "panic"),
+        _ => false,
+    }
+}
+
+fn root_binding_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 && !path.leading_colons => {
+            Some(&path.segments[0].name)
+        }
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+            root_binding_name(base)
+        }
+        _ => None,
+    }
+}
+
+fn is_builtin_readonly_method(name: &str) -> bool {
     matches!(
-        expr.kind,
-        ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue
+        name,
+        "len"
+            | "is_empty"
+            | "as_str"
+            | "as_slice"
+            | "as_ptr"
+            | "starts_with"
+            | "ends_with"
+            | "contains"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "find"
+            | "rfind"
+            | "slice"
+            | "substring"
+            | "replace"
+            | "repeat"
+            | "reverse"
+            | "char_len"
+            | "char_at"
+            | "byte_at"
+            | "to_uppercase"
+            | "to_lowercase"
+            | "clone"
+            | "to_string"
+            | "get"
+            | "first"
+            | "last"
+            | "contains_key"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "ok"
+            | "err"
+            | "ok_or"
+            | "map"
+            | "map_err"
+            | "or"
+            | "unwrap"
+            | "unwrap_or"
+            | "unwrap_err"
+            | "expect"
+            | "is_null"
+            | "as_bool"
+            | "as_f64"
+            | "as_i64"
+            | "as_array"
+            | "as_object"
+            | "stringify"
+            | "is_open"
     )
 }
 
@@ -1163,6 +1298,50 @@ mod tests {
     fn flags_unused_function() {
         let lints = codes("fn helper() {}\nfn main() {}\n");
         assert!(lints.contains(&"unused_function"), "{:?}", lints);
+    }
+
+    #[test]
+    fn readonly_method_calls_do_not_mark_mutated() {
+        let lints = codes(
+            "fn main() {\n    let mut s = String::from(\"abc\");\n    println!(\"{}\", s.len());\n}\n",
+        );
+        assert!(lints.contains(&"unused_mut"), "{:?}", lints);
+    }
+
+    #[test]
+    fn mutating_method_calls_mark_mutated() {
+        let lints = codes(
+            "fn main() {\n    let mut s = String::from(\"abc\");\n    s.push('!');\n    println!(\"{}\", s);\n}\n",
+        );
+        assert!(!lints.contains(&"unused_mut"), "{:?}", lints);
+    }
+
+    #[test]
+    fn tracks_user_method_receivers() {
+        let lints = codes(
+            "struct S { value: i32 }\nimpl S {\n    fn get(&self) -> i32 { self.value }\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    println!(\"{}\", s.get());\n}\n",
+        );
+        assert!(lints.contains(&"unused_mut"), "{:?}", lints);
+        let used = codes(
+            "struct S { value: i32 }\nimpl S {\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    s.bump();\n    println!(\"{}\", s.value);\n}\n",
+        );
+        assert!(!used.contains(&"unused_mut"), "{:?}", used);
+    }
+
+    #[test]
+    fn index_in_assignment_counts_as_used() {
+        let lints = codes(
+            "fn main() {\n    let index = 0;\n    let mut values = [1, 2];\n    values[index] = 3;\n    println!(\"{}\", values[0]);\n}\n",
+        );
+        assert!(!lints.contains(&"unused_variable"), "{:?}", lints);
+    }
+
+    #[test]
+    fn flags_unreachable_after_panic() {
+        let lints = codes(
+            "fn main() {\n    panic!(\"stop\");\n    let x = 1;\n}\n",
+        );
+        assert!(lints.contains(&"unreachable_code"), "{:?}", lints);
     }
 
     #[test]

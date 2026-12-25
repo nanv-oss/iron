@@ -56,7 +56,7 @@
             { "include": "#strings" },
             {
               "name": "entity.other.attribute-name.iron",
-              "match": "\\b(link|derive|test|no_mangle|repr|cfg|inline|deprecated|allow|deny|warn)\\b"
+              "match": "\\b(link|derive|test|no_mangle|repr|cfg|inline|deprecated|allow|deny|warn|volatile|keep)\\b"
             }
           ]
         }

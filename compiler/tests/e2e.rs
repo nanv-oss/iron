@@ -2676,6 +2676,162 @@ fn main() {
 }
 
 #[test]
+fn analyzer_completion_for_chained_receivers_and_builtins() {
+    let dir = project(
+        "analyzer_completion_advanced",
+        &[(
+            "root.fe",
+            r#"
+struct Inner {
+    value: i32,
+}
+
+struct Outer {
+    inner: Inner,
+}
+
+fn make_outer() -> Outer {
+    Outer { inner: Inner { value: 7 } }
+}
+"#,
+        )],
+    );
+    let root = dir.join("root.fe");
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let make_text = |x_line: &str, y_line: &str, z_line: &str| -> String {
+        format!(
+            "{}\nfn main() {{\n    let o = Outer {{ inner: Inner {{ value: 3 }} }};\n    {}\n    {}\n    {}\n}}\n",
+            std::fs::read_to_string(&root).unwrap(),
+            x_line,
+            y_line,
+            z_line
+        )
+    };
+    let completion_req = |id: u32, text: &str, needle: &str| -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let idx = lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing line containing {}", needle));
+        let line = lines[idx];
+        let byte_col = line.find(needle).unwrap() + needle.len();
+        let col = line[..byte_col].chars().count() as u32 + 1;
+        format!(
+            "{{\"id\":{},\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id,
+            root_json,
+            root_json,
+            jstr(text),
+            idx as u32 + 1,
+            col
+        )
+    };
+    let first_text = make_text(
+        "let x = o.inner.",
+        "let y = make_outer().inner.value;",
+        "let z = String::from(\"ok\");",
+    );
+    let second_text = make_text(
+        "let x = o.inner.value;",
+        "let y = make_outer().inner.",
+        "let z = String::from(\"ok\");",
+    );
+    let third_text = make_text(
+        "let x = o.inner.value;",
+        "let y = make_outer().inner.value;",
+        "let z = String::",
+    );
+    let fourth_text = make_text(
+        "let x = o.inner.va",
+        "let y = make_outer().inner.value;",
+        "let z = String::from(\"ok\");",
+    );
+    let requests = [
+        completion_req(1, &first_text, "let x = o.inner."),
+        completion_req(2, &second_text, "let y = make_outer().inner."),
+        completion_req(3, &third_text, "let z = String::"),
+        completion_req(4, &fourth_text, "let x = o.inner.va"),
+    ];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    assert!(
+        lines[0].contains("\"label\":\"value\""),
+        "missing field completion for field chain: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"label\":\"value\""),
+        "missing field completion for call chain: {}",
+        lines[1]
+    );
+    for label in ["from", "new", "with_capacity"] {
+        assert!(
+            lines[2].contains(&format!("\"label\":\"{}\"", label)),
+            "missing String::{} completion: {}",
+            label,
+            lines[2]
+        );
+    }
+    assert!(
+        lines[3].contains("\"label\":\"value\""),
+        "missing prefixed member completion: {}",
+        lines[3]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn analyzer_module_paths_work() {
+    let dir = project(
+        "analyzer_module_paths",
+        &[
+            (
+                "root.fe",
+                "mod shared;\nuse shared::answer;\nfn main() {\n    println!(\"{}\", answer());\n}\n",
+            ),
+            ("libs/shared.fe", "pub fn answer() -> i32 { 42 }\n"),
+        ],
+    );
+    let root = dir.join("root.fe");
+    let libs = dir.join("libs");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let body_json = jstr(&text);
+    let libs_json = jstr(&libs.display().to_string());
+    let request = format!(
+        "{{\"id\":1,\"method\":\"analyze\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}},\"modulePaths\":[\"{}\"]}}\n",
+        root_json, root_json, body_json, libs_json
+    );
+    let output = run_analyzer(server, &[&request]);
+    assert!(
+        output.contains("\"ok\":true"),
+        "expected analysis with module path to succeed: {}",
+        output
+    );
+    assert!(
+        output.contains("\"diagnostics\":[]"),
+        "expected no diagnostics with module path: {}",
+        output
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyzer_go_to_definition() {
     let dir = project(
         "analyzer_def",

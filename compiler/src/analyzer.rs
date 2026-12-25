@@ -2,8 +2,8 @@
 //!
 //! `ironc --analyze-server` speaks newline-delimited JSON on stdin/stdout:
 //!
-//! Request:  {"id":1,"method":"analyze","root":"...","file":"...","text":"...","overrides":{...}}
-//!           {"id":2,"method":"complete","root":"...","file":"...","text":"...","line":3,"column":5,"overrides":{...}}
+//! Request:  {"id":1,"method":"analyze","root":"...","file":"...","text":"...","overrides":{...},"modulePaths":[...]}
+//!           {"id":2,"method":"complete","root":"...","file":"...","text":"...","line":3,"column":5,"overrides":{...},"modulePaths":[...]}
 //! Response: {"id":1,"diagnostics":[...],"model":{...}}
 //!           {"id":2,"items":[{"label":"...","kind":"...","detail":"...","documentation":"..."}]}
 //!
@@ -128,6 +128,20 @@ fn overrides_from(req: &Json) -> HashMap<PathBuf, String> {
         }
     }
     map
+}
+
+fn module_paths_from(req: &Json) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for key in ["modulePaths", "module_paths"] {
+        if let Some(Json::Arr(items)) = req.get(key) {
+            for item in items {
+                if let Some(path) = item.as_str() {
+                    out.push(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 0-based char offset for a 1-based (line, char column).
@@ -303,6 +317,7 @@ fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
     let root_raw = req.get("root").and_then(|v| v.as_str()).unwrap_or(file_raw);
     let file = normalize(Path::new(file_raw));
     let given_root = normalize(Path::new(root_raw));
+    let module_paths = module_paths_from(req);
     let mut overrides = overrides_from(req);
     let text = if let Some((f, t)) = &patched {
         overrides.insert(f.clone(), t.clone());
@@ -342,13 +357,14 @@ fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
 
     // Load the project. If the requested root does not contain the active
     // file (or fails to load), fall back to analysing the active file as root.
-    let mut tree = module::load_project_with_overrides(&given_root, &[], &overrides);
+    let mut tree =
+        module::load_project_with_overrides(&given_root, &module_paths, &overrides);
     if let Ok(t) = &tree {
         if find_active_module(t, &file).is_none() && given_root != file {
-            tree = module::load_project_with_overrides(&file, &[], &overrides);
+            tree = module::load_project_with_overrides(&file, &module_paths, &overrides);
         }
     } else if given_root != file {
-        tree = module::load_project_with_overrides(&file, &[], &overrides);
+        tree = module::load_project_with_overrides(&file, &module_paths, &overrides);
     }
     let tree = match tree {
         Ok(t) => t,
@@ -829,6 +845,40 @@ fn members_to_completion(m: &TypeMembers) -> Vec<CompletionItem> {
     out
 }
 
+fn builtin_associated_items(qualifier: &str) -> Vec<CompletionItem> {
+    let entries: &[(&str, &str, &str)] = match qualifier {
+        "String" => &[
+            ("from", "fn from(&str) -> String", "Create an owned String from a string slice."),
+            ("new", "fn new() -> String", "Create an empty String."),
+            ("with_capacity", "fn with_capacity(cap: usize) -> String", "Create an empty String with reserved capacity."),
+        ],
+        "Vec" => &[("new", "fn new() -> Vec<T>", "Create an empty Vec.")],
+        "HashMap" => &[("new", "fn new() -> HashMap<K, V>", "Create an empty HashMap.")],
+        "Option" => &[
+            ("Some", "Option::Some(value)", "Wrap a present value."),
+            ("None", "Option::None", "Represent an absent value."),
+        ],
+        "Result" => &[
+            ("Ok", "Result::Ok(value)", "Wrap a success value."),
+            ("Err", "Result::Err(error)", "Wrap an error value."),
+        ],
+        _ => &[],
+    };
+    entries
+        .iter()
+        .map(|(label, detail, documentation)| CompletionItem {
+            label: (*label).to_string(),
+            kind: if matches!(*label, "Some" | "None" | "Ok" | "Err") {
+                "enumMember"
+            } else {
+                "function"
+            },
+            detail: (*detail).to_string(),
+            documentation: (*documentation).to_string(),
+        })
+        .collect()
+}
+
 fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
     let file_raw = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
     let file = normalize(Path::new(file_raw));
@@ -860,66 +910,67 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
         .collect();
     let before_prefix_trimmed = before_prefix.trim_end();
 
-    // 1. Member completion after `.`
-    if let Some(dot_stripped) = trimmed_before.strip_suffix('.') {
-        // Find the receiver identifier directly before the dot.
-        let receiver: String = dot_stripped
-            .chars()
+    // 1. Member completion after `.`. The receiver may be any expression
+    // (`p`, `p.field`, `make()`, `values[0]`, ...) and the user may already
+    // have typed a member prefix (`p.fi`). Patching the cursor with a synthetic
+    // field access lets the checker record the receiver's type.
+    let member_dot = before_prefix_trimmed
+        .strip_suffix('.')
+        .filter(|before_dot| !before_dot.chars().last().is_some_and(|c| c.is_ascii_digit()));
+    if member_dot.is_some() {
+        let c: Vec<char> = text.chars().collect();
+        let insert_at = c
+            .iter()
+            .enumerate()
+            .take(cursor)
             .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if !receiver.is_empty() {
-            let c: Vec<char> = text.chars().collect();
-            let insert_at = c
-                .iter()
-                .enumerate()
-                .take(cursor)
-                .rev()
-                .find(|(_, ch)| !ch.is_whitespace())
-                .map(|(i, _)| i + 1)
-                .unwrap_or(cursor);
-            let mut patched: String = c[..insert_at].iter().collect();
-            patched.push_str("__iron_complete");
-            patched.extend(c[insert_at..].iter());
-            let mut analysis = analyze_request(req, Some((file.clone(), patched)));
-            if analysis.active_module.is_none() {
-                let mut patched_retry: String = c[..insert_at].iter().collect();
-                patched_retry.push_str("__iron_complete;");
-                patched_retry.extend(c[insert_at..].iter());
-                analysis = analyze_request(req, Some((file.clone(), patched_retry)));
-            }
-            if let Some(module) = &analysis.active_module {
-                // Locate the receiver expression's recorded type by matching the
-                // end of the identifier before the dot.
-                let recv_len = receiver.chars().count() as u32;
-                // 1-based column of the '.' immediately after the receiver.
-                let dot_col = trimmed_before.chars().count() as u32;
-                let recv_end_col = dot_col;
-                let recv_start_col = recv_end_col - recv_len;
-                let mut best: Option<&str> = None;
-                for et in analysis.info.expr_types.iter().filter(|e| &e.module == module) {
-                    if et.span.line != line {
-                        continue;
-                    }
-                    let end_col = et.span.col + (et.span.end.saturating_sub(et.span.start) as u32);
-                    if end_col == recv_end_col && et.span.col == recv_start_col {
-                        best = Some(&et.ty);
-                    }
-                }
-                if let Some(ty) = best {
-                    if let Some(members) = lookup_members(&analysis.info, ty) {
-                        let items = members_to_completion(&members);
-                        if !items.is_empty() {
-                            return items;
-                        }
-                    }
-                }
-            }
-            return Vec::new();
+            .find(|(_, ch)| !ch.is_whitespace())
+            .map(|(i, _)| i + 1)
+            .unwrap_or(cursor);
+        let mut patched: String = c[..insert_at].iter().collect();
+        patched.push_str("__iron_complete");
+        patched.extend(c[insert_at..].iter());
+        let mut analysis = analyze_request(req, Some((file.clone(), patched)));
+        if analysis.active_module.is_none() {
+            let mut patched_retry: String = c[..insert_at].iter().collect();
+            patched_retry.push_str("__iron_complete;");
+            patched_retry.extend(c[insert_at..].iter());
+            analysis = analyze_request(req, Some((file.clone(), patched_retry)));
         }
+        if let Some(module) = &analysis.active_module {
+            // 1-based column of the '.' immediately after the receiver.
+            let dot_col = before_prefix_trimmed.chars().count() as u32;
+            let mut best: Option<(&str, usize)> = None;
+            let source = &analysis.active_source;
+            for et in analysis.info.expr_types.iter().filter(|e| &e.module == module) {
+                let Some((start, end)) = span_bounds(source, et.span) else {
+                    continue;
+                };
+                let end_pos = line_col_at(source, end);
+                if end_pos.0 != line || end_pos.1 != dot_col {
+                    continue;
+                }
+                let size = end.saturating_sub(start);
+                if best.map_or(true, |(_, best_size)| size < best_size) {
+                    best = Some((&et.ty, size));
+                }
+            }
+            if let Some((ty, _)) = best {
+                if let Some(members) = lookup_members(&analysis.info, ty) {
+                    let mut items = members_to_completion(&members);
+                    if !prefix.is_empty() {
+                        let lower_prefix = prefix.to_lowercase();
+                        items.retain(|item| {
+                            item.label.to_lowercase().starts_with(&lower_prefix)
+                        });
+                    }
+                    if !items.is_empty() {
+                        return items;
+                    }
+                }
+            }
+        }
+        return Vec::new();
     }
 
     // 2. Path-qualified completion after `::`
@@ -962,7 +1013,17 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
                 if item.path.ends_with(&full)
                     && item.label.to_lowercase().starts_with(&lower_prefix)
                 {
-                    out.push(project_item_to_completion(item));
+                    if !out.iter().any(|existing| existing.label == item.label) {
+                        out.push(project_item_to_completion(item));
+                    }
+                }
+            }
+            // Built-in associated functions and variants.
+            for item in builtin_associated_items(&qualifier) {
+                if item.label.to_lowercase().starts_with(&lower_prefix)
+                    && !out.iter().any(|existing| existing.label == item.label)
+                {
+                    out.push(item);
                 }
             }
             if !out.is_empty() {
@@ -1037,7 +1098,9 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
     }
 
     for static_item in static_items() {
-        if prefix.is_empty() || static_item.label.to_lowercase().starts_with(&lower_prefix) {
+        if (prefix.is_empty() || static_item.label.to_lowercase().starts_with(&lower_prefix))
+            && !out.iter().any(|existing| existing.label == static_item.label)
+        {
             out.push(static_item);
         }
     }
