@@ -2755,9 +2755,10 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(f, "static uint64_t {}({} v) {{", name, cty);
         match ty {
             Ty::Int(_) | Ty::Char => {
-                let _ = writeln!(f, "    uint64_t x = (uint64_t)v;");
-                let _ = writeln!(f, "    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;");
-                let _ = writeln!(f, "    return x;");
+                // Multiplicative (Fibonacci) hashing: one multiply spreads
+                // sequential integer keys evenly across the low index bits.
+                let _ = writeln!(f, "    uint64_t x = (uint64_t)v * 0x9E3779B97F4A7C15ULL;");
+                let _ = writeln!(f, "    return x >> 32;");
             }
             Ty::Bool => {
                 let _ = writeln!(

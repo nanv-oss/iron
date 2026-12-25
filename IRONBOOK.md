@@ -548,7 +548,8 @@ counts.len(); counts.is_empty(); counts.clear();
 
 - Open addressing with linear probing; grows at 75% load.
 - Hashing and equality helpers are generated per concrete key type (integers, floats, bool,
-  char, strings, tuples, arrays, `Vec`, `HashMap`, structs, enums, `any`).
+  char, strings, tuples, arrays, `Vec`, `HashMap`, structs, enums, `any`). Integer and char
+  keys use fast multiplicative hashing.
 - Keys and values with destructors are dropped correctly on replace, remove and map drop.
 - Keys are passed by value for lookups (`get`/`contains_key`/`remove`); owned temporary key
   arguments are freed automatically.
@@ -1569,20 +1570,21 @@ typical run on Windows 11, Intel i5-9600KF, MSVC 19.52 x64:
 
 | benchmark | Iron (ms) | C (ms) | Iron/C |
 | --- | ---: | ---: | ---: |
-| fib (recursive) | 105.0 | 101.8 | 1.03 |
-| loop_sum (200M iterations) | 103.2 | 88.7 | 1.16 |
-| vec_sum (5M push + sum) | 70.1 | 69.4 | 1.01 |
-| sieve (primes below 1M) | 48.6 | 46.8 | 1.04 |
-| hashmap (1M get/insert) | 57.4 | 56.6 | 1.02 |
-| string_build (2MB appends) | 45.5 | 46.6 | 0.98 |
-| insertion_sort (10k) | 58.0 | 56.5 | 1.03 |
+| fib (recursive) | 81.7 | 86.9 | 0.94 |
+| loop_sum (200M iterations) | 58.4 | 64.8 | 0.90 |
+| vec_sum (5M push + sum) | 55.2 | 54.8 | 1.01 |
+| sieve (primes below 1M) | 33.3 | 33.0 | 1.01 |
+| hashmap (1M get/insert) | 34.2 | 39.6 | 0.86 |
+| string_build (2MB appends) | 31.1 | 31.4 | 0.99 |
+| insertion_sort (10k) | 42.9 | 42.5 | 1.01 |
 
-`ironc --check` on the multi-module example takes about 49 ms per process invocation
-(release). Performance features include monomorphization, release LTO, an inlined fast path for
-`Vec::push` growth, pointer-based `Vec` indexing helpers, per-key-type hash/equality helpers,
-per-file IR caching for incremental builds, dead-code and redundant-code elimination
-(including constant expression folding) before code generation, and removing dead unit
-statements. Benchmarks are indicative single-machine measurements.
+`ironc --check` on the multi-module example takes about 39 ms per cached process invocation
+(release); a cold cache adds one full check. Performance features include monomorphization,
+release LTO, an inlined fast path for `Vec::push` growth, pointer-based `Vec` indexing helpers,
+per-key-type hash/equality helpers (fast multiplicative hashing for integer/char keys),
+per-file IR caching for incremental builds and cached `--check` runs, dead-code and
+redundant-code elimination (including constant expression folding) before code generation, and
+removing dead unit statements. Benchmarks are indicative single-machine measurements.
 
 ## 6.6 VS Code extension
 
@@ -1723,7 +1725,8 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   `build/<mode>/.iron-cache/ir/<hash>.ir` keyed by source and configuration fingerprints,
   reuses cached units with matching IR hashes, and merges units back into a `Program` before
   code generation. If all inputs and configuration are unchanged, the checker is skipped and
-  cached IR is merged and optimized directly. The optimizer performs:
+  cached IR is reused: `--check` exits successfully without merging or optimizing, while builds
+  merge and optimize the cached units (reusing generated C when present). The optimizer performs:
   - **dead-code elimination**: unreachable functions, structs/enums (including their trait
     tables and drop methods), globals and unused trait definitions are removed based on
     reachability from `main`, `#[test]` functions (in test builds), exported/no-mangle

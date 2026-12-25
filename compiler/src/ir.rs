@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Synthetic unit that carries program-wide metadata (links, trait tables,
 /// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v4";
+const CACHE_MAGIC: &str = "iron-ir-v5";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {

@@ -52,13 +52,13 @@ Intel i5-9600KF, MSVC 19.52 x64:
 
 | benchmark | Iron (ms) | C (ms) | Iron/C |
 | --- | ---: | ---: | ---: |
-| fib (recursive) | 105.0 | 101.8 | 1.03 |
-| loop_sum (200M iterations) | 103.2 | 88.7 | 1.16 |
-| vec_sum (5M push + sum) | 70.1 | 69.4 | 1.01 |
-| sieve (primes below 1M) | 48.6 | 46.8 | 1.04 |
-| hashmap (1M get/insert) | 57.4 | 56.6 | 1.02 |
-| string_build (2MB appends) | 45.5 | 46.6 | 0.98 |
-| insertion_sort (10k) | 58.0 | 56.5 | 1.03 |
+| fib (recursive) | 81.7 | 86.9 | 0.94 |
+| loop_sum (200M iterations) | 58.4 | 64.8 | 0.90 |
+| vec_sum (5M push + sum) | 55.2 | 54.8 | 1.01 |
+| sieve (primes below 1M) | 33.3 | 33.0 | 1.01 |
+| hashmap (1M get/insert) | 34.2 | 39.6 | 0.86 |
+| string_build (2MB appends) | 31.1 | 31.4 | 0.99 |
+| insertion_sort (10k) | 42.9 | 42.5 | 1.01 |
 
 ## Documentation
 

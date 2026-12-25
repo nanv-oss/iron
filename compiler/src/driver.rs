@@ -567,9 +567,10 @@ fn build(options: Options) -> Result<i32, String> {
     let mut program: crate::tir::Program;
     let mut units_loaded_from_cache = false;
 
-    if all_sources_hit && c_path.exists() {
-        // Fast incremental path: reload every per-file IR unit from cache,
-        // merge and optimize, and reuse the generated C.
+    if all_sources_hit {
+        // Fast incremental path: reload every per-file IR unit from cache.
+        // A `--check` run can stop here; builds merge and optimize the cached
+        // units before regenerating C if the generated file is missing.
         let mut loaded_ok = true;
         let mut loaded = Vec::new();
         for unit in &source_units {
@@ -606,6 +607,13 @@ fn build(options: Options) -> Result<i32, String> {
                 StepState::Cached,
                 &format!("Compile \"{}\" (cache hit)", unit.display),
             );
+        }
+        if options.check_only && !options.emit_ir {
+            new_cache.save(&cache_path)?;
+            ui.finish(src_prefix, true);
+            println!();
+            println!("Check successful.");
+            return Ok(0);
         }
         program = ir::merge(units.clone());
         ir::optimize_for_build(&mut program, options.test_mode);

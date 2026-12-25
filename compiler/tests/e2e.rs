@@ -2053,6 +2053,45 @@ fn memory_manager_error_cases() {
 }
 
 #[test]
+fn check_cache_rechecks_changed_sources() {
+    let dir = project(
+        "check_cache",
+        &[(
+            "root.fe",
+            "fn main() {\n    let value: i32 = 1;\n    println!(\"{}\", value);\n}\n",
+        )],
+    );
+    let first = ironc(&dir, &["root.fe", "--check"]);
+    assert!(
+        first.status.success(),
+        "first check failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&first),
+        stderr(&first)
+    );
+    assert!(stdout(&first).contains("cache miss"));
+    let cached = ironc(&dir, &["root.fe", "--check"]);
+    assert!(
+        cached.status.success(),
+        "cached check failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&cached),
+        stderr(&cached)
+    );
+    assert!(stdout(&cached).contains("cache hit"));
+    std::fs::write(
+        dir.join("root.fe"),
+        "fn main() {\n    let s = String::from(\"x\");\n    drop(s);\n    println!(\"{}\", s);\n}\n",
+    )
+    .unwrap();
+    let broken = ironc(&dir, &["root.fe", "--check"]);
+    assert!(
+        !broken.status.success(),
+        "cached check did not recheck changed source"
+    );
+    assert!(stderr(&broken).contains("use of moved value"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn module_paths_resolve_mod_files() {
     if !c_compiler_available() {
         eprintln!("skipping module path test: no C compiler available");
