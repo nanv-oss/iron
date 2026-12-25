@@ -2971,6 +2971,139 @@ fn analyzer_completion_lists_new_syntax_keywords() {
 }
 
 #[test]
+fn analyzer_references_rename_and_semantic_tokens() {
+    let text = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\nfn main() {\n    let result = add(1, 2);\n    let copy = result + 1;\n    println!(\"{}\", copy);\n}\n";
+    let dir = project("analyzer_refactor", &[("root.fe", text)]);
+    let root = dir.join("root.fe");
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let body = jstr(text);
+    let req = |id: u32, method: &str, extra: &str| {
+        format!(
+            "{{\"id\":{},\"method\":\"{}\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}}{}}}\n",
+            id, method, root_json, root_json, body, extra
+        )
+    };
+    let refs_req = req(1, "references", ",\"line\":6,\"column\":16");
+    let prep_req = req(2, "prepareRename", ",\"line\":6,\"column\":16");
+    let rename_req = req(
+        3,
+        "rename",
+        ",\"line\":6,\"column\":16,\"newName\":\"total\"",
+    );
+    let sem_req = req(4, "semanticTokens", "");
+    let requests = [refs_req, prep_req, rename_req, sem_req];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    assert!(
+        lines[0].contains("\"line\":5,\"column\":9")
+            && lines[0].contains("\"line\":6,\"column\":16"),
+        "missing references: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"line\":6,\"column\":16")
+            && lines[1].contains("\"name\":\"result\""),
+        "bad prepareRename: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("\"newText\":\"total\"")
+            && lines[2].contains("\"line\":5,\"column\":9")
+            && lines[2].contains("\"line\":6,\"column\":16"),
+        "missing rename edits: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("\"type\":\"keyword\""),
+        "missing keyword semantic tokens: {}",
+        lines[3]
+    );
+    assert!(
+        lines[3].contains("\"type\":\"function\""),
+        "missing function semantic tokens: {}",
+        lines[3]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lsp_adapter_basic_protocol() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = project(
+        "lsp_basic",
+        &[(
+            "root.fe",
+            "fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() { let x = add(1, 2); println!(\"{}\", x); }\n",
+        )],
+    );
+    let root = dir.join("root.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let uri = format!("file:///{}", root.display().to_string().replace('\\', "/"));
+    let messages = [
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":{},\"capabilities\":{{}}}}}}",
+            serde_json_quote(&format!("file:///{}", dir.display().to_string().replace('\\', "/")))
+        ),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}".to_string(),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"iron\",\"version\":1,\"text\":{}}}}}}}",
+            serde_json_quote(&uri),
+            serde_json_quote(&text)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":1,\"character\":22}},\"context\":{{\"includeDeclaration\":true}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}".to_string(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}".to_string(),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironlsp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ironlsp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for msg in &messages {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", msg.len(), msg).unwrap();
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("capabilities"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("publishDiagnostics"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("\"data\""), "stdout:\n{}", stdout);
+    assert!(stdout.contains("\"newText\""), "stdout:\n{}", stdout);
+    assert!(stdout.contains("\"uri\""), "stdout:\n{}", stdout);
+    assert!(output.status.success(), "stderr:\n{}", String::from_utf8_lossy(&output.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn serde_json_quote(s: &str) -> String {
+    ironc::json::quote(s)
+}
+
+#[test]
 fn analyzer_module_paths_work() {
     let dir = project(
         "analyzer_module_paths",

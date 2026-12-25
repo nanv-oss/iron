@@ -65,6 +65,9 @@ pub fn run() -> i32 {
     if args.first().map(|s| s.as_str()) == Some("--analyze-server") {
         return crate::analyzer::run_server();
     }
+    if args.first().map(|s| s.as_str()) == Some("--lsp") {
+        return crate::lsp::run_lsp_server();
+    }
     let options = match parse_args(&args) {
         Ok(Some(options)) => options,
         Ok(None) => return 0,

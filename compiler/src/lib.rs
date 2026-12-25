@@ -14,6 +14,7 @@ pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod linter;
+pub mod lsp;
 pub mod module;
 pub mod parser;
 pub mod tir;

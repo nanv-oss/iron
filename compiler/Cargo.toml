@@ -20,6 +20,10 @@ path = "src/bin/ironlint.rs"
 name = "ironfmt"
 path = "src/bin/ironfmt.rs"
 
+[[bin]]
+name = "ironlsp"
+path = "src/bin/ironlsp.rs"
+
 [dependencies]
 bincode = "1.3"
 serde = { version = "1", features = ["derive"] }

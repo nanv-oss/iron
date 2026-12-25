@@ -128,7 +128,20 @@ function activate(context) {
             "(",
             ","
         ),
-        vscode.languages.registerDefinitionProvider("iron", { provideDefinition })
+        vscode.languages.registerDefinitionProvider("iron", { provideDefinition }),
+        vscode.languages.registerReferenceProvider("iron", { provideReferences }),
+        vscode.languages.registerRenameProvider("iron", {
+            provideRenameEdits,
+            prepareRename,
+        }),
+        vscode.languages.registerDocumentSemanticTokensProvider(
+            "iron",
+            { provideDocumentSemanticTokens },
+            SEMANTIC_LEGEND
+        ),
+        vscode.languages.registerDocumentFormattingEditProvider("iron", {
+            provideDocumentFormattingEdits,
+        })
     );
 
     startServer(context);
@@ -859,6 +872,216 @@ function provideSignatureHelp(document, position) {
     help.activeSignature = 0;
     help.activeParameter = Math.max(0, Math.min(active, Math.max(0, parameters.length - 1)));
     return help;
+}
+
+// ---------------------------------------------------------------------------
+// References, rename, semantic tokens and formatting
+// ---------------------------------------------------------------------------
+
+function fileLines(file) {
+    const openDoc = vscode.workspace.textDocuments.find(
+        (d) =>
+            d.uri.scheme === "file" &&
+            path.normalize(d.uri.fsPath).toLowerCase() ===
+                path.normalize(file).toLowerCase()
+    );
+    if (openDoc) {
+        return lineTexts(openDoc);
+    }
+    try {
+        return fs.readFileSync(file, "utf8").split(/\r?\n/);
+    } catch (_) {
+        return [];
+    }
+}
+
+function rangeForLocation(file, line1, col1, endLine1, endCol1) {
+    const lines = fileLines(file);
+    const colAt = (line, col) => {
+        const idx = Math.max(0, (line || 1) - 1);
+        const raw = lines[Math.min(idx, Math.max(0, lines.length - 1))] || "";
+        return charColToUtf16(raw, (col || 1) - 1);
+    };
+    const sl = Math.max(0, (line1 || 1) - 1);
+    const el = Math.max(0, (endLine1 || line1 || 1) - 1);
+    const sc = colAt(line1, col1);
+    let ec = colAt(endLine1, endCol1);
+    if (el === sl && ec <= sc) {
+        ec = sc + 1;
+    }
+    return new vscode.Range(sl, sc, el, ec);
+}
+
+async function provideReferences(document, position) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return [];
+    }
+    const pos = cursorAsServerPos(document, position);
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, {
+                method: "references",
+                line: pos.line,
+                column: pos.column,
+            }),
+            3000
+        );
+    } catch (_) {
+        return [];
+    }
+    const locations = response.locations || [];
+    return locations.map(
+        (loc) =>
+            new vscode.Location(
+                vscode.Uri.file(loc.file),
+                rangeForLocation(loc.file, loc.line, loc.column, loc.endLine, loc.endColumn)
+            )
+    );
+}
+
+async function prepareRename(document, position) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return null;
+    }
+    const pos = cursorAsServerPos(document, position);
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, {
+                method: "prepareRename",
+                line: pos.line,
+                column: pos.column,
+            }),
+            2000
+        );
+    } catch (_) {
+        return null;
+    }
+    if (!response || !response.range) {
+        return null;
+    }
+    const r = response.range;
+    return {
+        range: toRange(document, r.line, r.column, r.endLine, r.endColumn),
+        placeholder: response.name,
+    };
+}
+
+async function provideRenameEdits(document, position, newName) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return null;
+    }
+    const pos = cursorAsServerPos(document, position);
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, {
+                method: "rename",
+                line: pos.line,
+                column: pos.column,
+                newName,
+            }),
+            3000
+        );
+    } catch (_) {
+        return null;
+    }
+    if (response.error) {
+        throw new Error(response.error);
+    }
+    const edit = new vscode.WorkspaceEdit();
+    for (const item of response.edits || []) {
+        edit.replace(
+            vscode.Uri.file(item.file),
+            rangeForLocation(item.file, item.line, item.column, item.endLine, item.endColumn),
+            item.newText
+        );
+    }
+    return edit;
+}
+
+const SEMANTIC_TOKEN_TYPES = [
+    "keyword",
+    "type",
+    "class",
+    "function",
+    "method",
+    "variable",
+    "parameter",
+    "property",
+    "namespace",
+    "enumMember",
+    "macro",
+    "string",
+    "number",
+    "comment",
+    "operator",
+];
+const SEMANTIC_LEGEND = {
+    tokenTypes: SEMANTIC_TOKEN_TYPES,
+    tokenModifiers: [],
+};
+
+function charLenToUtf16(line, charCol1, charLen) {
+    const chars = Array.from(line || "");
+    const start = Math.max(0, (charCol1 || 1) - 1);
+    return chars
+        .slice(start, start + Math.max(0, charLen || 0))
+        .join("").length;
+}
+
+async function provideDocumentSemanticTokens(document) {
+    const builder = new vscode.SemanticTokensBuilder(SEMANTIC_LEGEND);
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return builder.build();
+    }
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, { method: "semanticTokens" }),
+            5000
+        );
+    } catch (_) {
+        return builder.build();
+    }
+    const lines = lineTexts(document);
+    for (const tok of response.tokens || []) {
+        const typeIndex = SEMANTIC_TOKEN_TYPES.indexOf(tok.type);
+        if (typeIndex < 0) {
+            continue;
+        }
+        const lineIdx = Math.max(0, (tok.line || 1) - 1);
+        const lineStr = lines[Math.min(lineIdx, Math.max(0, lines.length - 1))] || "";
+        const utf16Col = charColToUtf16(lineStr, (tok.column || 1) - 1);
+        const utf16Len = charLenToUtf16(lineStr, tok.column || 1, tok.length || 0);
+        builder.push(lineIdx, utf16Col, utf16Len, typeIndex, 0);
+    }
+    return builder.build();
+}
+
+async function provideDocumentFormattingEdits(document) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return [];
+    }
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, { method: "format" }),
+            5000
+        );
+    } catch (_) {
+        return [];
+    }
+    const text = response && response.text;
+    if (typeof text !== "string" || text === document.getText()) {
+        return [];
+    }
+    const fullRange = new vscode.Range(
+        document.positionAt(0),
+        document.positionAt(document.getText().length)
+    );
+    return [vscode.TextEdit.replace(fullRange, text)];
 }
 
 // ---------------------------------------------------------------------------

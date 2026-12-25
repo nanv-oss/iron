@@ -74,7 +74,7 @@ fn analyze_patched_completion(req: &Json, file: &Path, text: &str, cursor: usize
     analyze_with_placeholder(req, file, text, cursor, ";")
 }
 
-fn handle_request(req: &Json) -> String {
+pub fn handle_request(req: &Json) -> String {
     let id = req.get("id").and_then(|v| v.as_u32()).unwrap_or(0);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     match method {
@@ -94,12 +94,153 @@ fn handle_request(req: &Json) -> String {
             let location = definition_location(req, line, column);
             build_definition_response(id, location)
         }
-        other => format!(
-            "{{\"id\":{},\"error\":{}}}",
-            id,
-            json::quote(&format!("unknown method `{}`", other))
-        ),
+        "references" => {
+            let line = req.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+            let column = req.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+            match reference_locations(req, line, column) {
+                Some(locations) => build_locations_response(id, &locations),
+                None => build_error_response(id, "no symbol at position"),
+            }
+        }
+        "prepareRename" | "prepare_rename" => {
+            let line = req.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+            let column = req.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+            build_prepare_rename_response(req, id, line, column)
+        }
+        "rename" => {
+            let line = req.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+            let column = req.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+            let new_name = req.get("newName").and_then(|v| v.as_str()).unwrap_or("");
+            match rename_edits(req, line, column, new_name) {
+                Ok(edits) => build_rename_response(id, &edits),
+                Err(message) => build_error_response(id, &message),
+            }
+        }
+        "semanticTokens" | "semantic_tokens" => {
+            let tokens = semantic_tokens(req);
+            build_semantic_tokens_response(id, &tokens)
+        }
+        "format" => {
+            let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let formatted = crate::formatter::format_source(text);
+            format!(
+                "{{\"id\":{},\"text\":{}}}",
+                id,
+                json::quote(&formatted)
+            )
+        }
+        other => build_error_response(id, &format!("unknown method `{}`", other)),
     }
+}
+
+fn build_error_response(id: u32, message: &str) -> String {
+    format!("{{\"id\":{},\"error\":{}}}", id, json::quote(message))
+}
+
+fn build_locations_response(id: u32, locations: &[OccurrenceOut]) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+    b.raw(",\"locations\":");
+    b.begin_arr();
+    for (i, loc) in locations.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f = true;
+        b.kv_str(&mut f, "file", &loc.file);
+        b.kv_u32(&mut f, "line", loc.start.0);
+        b.kv_u32(&mut f, "column", loc.start.1);
+        b.kv_u32(&mut f, "endLine", loc.end.0);
+        b.kv_u32(&mut f, "endColumn", loc.end.1);
+        b.kv_str(&mut f, "name", &loc.name);
+        b.kv_str(&mut f, "kind", &loc.kind);
+        b.end_obj();
+    }
+    b.end_arr();
+    b.end_obj();
+    b.finish()
+}
+
+fn build_rename_response(id: u32, edits: &[RenameEditOut]) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+    b.raw(",\"edits\":");
+    b.begin_arr();
+    for (i, edit) in edits.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f = true;
+        b.kv_str(&mut f, "file", &edit.file);
+        b.kv_u32(&mut f, "line", edit.start.0);
+        b.kv_u32(&mut f, "column", edit.start.1);
+        b.kv_u32(&mut f, "endLine", edit.end.0);
+        b.kv_u32(&mut f, "endColumn", edit.end.1);
+        b.kv_str(&mut f, "newText", &edit.new_text);
+        b.end_obj();
+    }
+    b.end_arr();
+    b.end_obj();
+    b.finish()
+}
+
+fn build_prepare_rename_response(req: &Json, id: u32, line: u32, column: u32) -> String {
+    if let Some(loc) = prepare_rename_occurrence(req, line, column) {
+        let mut b = Builder::new();
+        b.begin_obj();
+        let mut f = true;
+        b.kv_u32(&mut f, "id", id);
+        b.raw(",\"range\":");
+        b.begin_obj();
+        let mut r = true;
+        b.kv_u32(&mut r, "line", loc.start.0);
+        b.kv_u32(&mut r, "column", loc.start.1);
+        b.kv_u32(&mut r, "endLine", loc.end.0);
+        b.kv_u32(&mut r, "endColumn", loc.end.1);
+        b.end_obj();
+        b.kv_str(&mut f, "name", &loc.name);
+        b.end_obj();
+        b.finish()
+    } else {
+        let mut b = Builder::new();
+        b.begin_obj();
+        let mut f = true;
+        b.kv_u32(&mut f, "id", id);
+        b.kv_raw(&mut f, "range", "null");
+        b.end_obj();
+        b.finish()
+    }
+}
+
+fn build_semantic_tokens_response(id: u32, tokens: &[SemTok]) -> String {
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut first = true;
+    b.kv_u32(&mut first, "id", id);
+    b.raw(",\"tokens\":");
+    b.begin_arr();
+    for (i, tok) in tokens.iter().enumerate() {
+        if i > 0 {
+            b.raw(",");
+        }
+        b.begin_obj();
+        let mut f = true;
+        b.kv_u32(&mut f, "line", tok.line);
+        b.kv_u32(&mut f, "column", tok.col);
+        b.kv_u32(&mut f, "length", tok.len);
+        b.kv_str(&mut f, "type", &tok.ty);
+        b.raw(",\"modifiers\":[]");
+        b.end_obj();
+    }
+    b.end_arr();
+    b.end_obj();
+    b.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -196,10 +337,15 @@ struct Analysis {
     diagnostics: Vec<DiagOut>,
     info: SemanticInfo,
     active_module: Option<String>,
+    active_file: String,
     /// All module keys whose spans live in the active file (including inline
     /// modules nested inside the active file module).
     active_modules: HashSet<String>,
     active_source: String,
+    /// Module key -> normalized source file path.
+    module_files: HashMap<String, String>,
+    /// Normalized source path -> source text.
+    file_sources: HashMap<String, String>,
     ok: bool,
 }
 
@@ -278,6 +424,508 @@ fn definition_location(req: &Json, line: u32, column: u32) -> Option<DefOut> {
     Some(DefOut { file, start, end })
 }
 
+#[derive(Clone)]
+struct RefTarget {
+    file: String,
+    span: Span,
+    name: String,
+    kind: String,
+}
+
+struct OccurrenceOut {
+    file: String,
+    start: (u32, u32),
+    end: (u32, u32),
+    name: String,
+    kind: String,
+}
+
+struct RenameEditOut {
+    file: String,
+    start: (u32, u32),
+    end: (u32, u32),
+    new_text: String,
+}
+
+struct SemTok {
+    line: u32,
+    col: u32,
+    len: u32,
+    ty: String,
+}
+
+fn source_for_file(analysis: &Analysis, file: &str) -> Option<String> {
+    let key = norm_file_key(file);
+    if let Some(src) = analysis.file_sources.get(&key) {
+        return Some(src.clone());
+    }
+    std::fs::read_to_string(&key).ok()
+}
+
+fn def_target_matches(file: &str, span: Span, name: &str, target: &RefTarget) -> bool {
+    norm_file_key(file) == norm_file_key(&target.file)
+        && span.line == target.span.line
+        && span.col == target.span.col
+        && name == target.name
+}
+
+fn symbol_at_cursor(
+    analysis: &Analysis,
+    line: u32,
+    column: u32,
+) -> Option<(RefTarget, Span)> {
+    let source = &analysis.active_source;
+    let cursor = char_offset(source, line, column);
+    let mut best: Option<(usize, RefTarget, Span)> = None;
+    for d in &analysis.info.defs {
+        if !analysis.active_modules.contains(&d.module) {
+            continue;
+        }
+        let Some((s, e)) = span_bounds(source, d.span) else {
+            continue;
+        };
+        if cursor < s || cursor > e {
+            continue;
+        }
+        let size = e.saturating_sub(s);
+        if best.as_ref().map_or(true, |(best_size, _, _)| size < *best_size) {
+            best = Some((
+                size,
+                RefTarget {
+                    file: norm_file_key(&d.file),
+                    span: d.target_span,
+                    name: d.name.clone(),
+                    kind: d.kind.clone(),
+                },
+                d.span,
+            ));
+        }
+    }
+    for b in &analysis.info.bindings {
+        if !analysis.active_modules.contains(&b.module) {
+            continue;
+        }
+        let Some((s, e)) = span_bounds(source, b.span) else {
+            continue;
+        };
+        if cursor < s || cursor > e {
+            continue;
+        }
+        let size = e.saturating_sub(s);
+        if best.as_ref().map_or(true, |(best_size, _, _)| size < *best_size) {
+            best = Some((
+                size,
+                RefTarget {
+                    file: norm_file_key(&analysis.active_file),
+                    span: b.span,
+                    name: b.name.clone(),
+                    kind: if b.is_param {
+                        "parameter".to_string()
+                    } else {
+                        "variable".to_string()
+                    },
+                },
+                b.span,
+            ));
+        }
+    }
+    best.map(|(_, target, span)| (target, span))
+}
+
+fn collect_occurrences(analysis: &Analysis, target: &RefTarget) -> Vec<OccurrenceOut> {
+    let target_file_key = norm_file_key(&target.file);
+    let mut raw: Vec<(String, Span, String, String)> = Vec::new();
+    raw.push((
+        target_file_key.clone(),
+        target.span,
+        target.name.clone(),
+        target.kind.clone(),
+    ));
+    for d in &analysis.info.defs {
+        if def_target_matches(&d.file, d.target_span, &d.name, target) {
+            let file = analysis
+                .module_files
+                .get(&d.module)
+                .cloned()
+                .unwrap_or_else(|| analysis.active_file.clone());
+            raw.push((norm_file_key(&file), d.span, d.name.clone(), d.kind.clone()));
+        }
+    }
+    for b in &analysis.info.bindings {
+        if norm_file_key(&analysis.active_file) == target_file_key
+            && b.span.line == target.span.line
+            && b.span.col == target.span.col
+            && b.name == target.name
+        {
+            raw.push((
+                norm_file_key(&analysis.active_file),
+                b.span,
+                b.name.clone(),
+                if b.is_param {
+                    "parameter".to_string()
+                } else {
+                    "variable".to_string()
+                },
+            ));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    raw.sort_by(|a, b| {
+        (a.0.as_str(), a.1.line, a.1.col, a.1.end)
+            .cmp(&(b.0.as_str(), b.1.line, b.1.col, b.1.end))
+    });
+    for (file, span, name, kind) in raw {
+        if span.line == 0 {
+            continue;
+        }
+        let key = (file.clone(), span.line, span.col, span.end);
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(source) = source_for_file(analysis, &file) else {
+            continue;
+        };
+        let Some((s, e)) = span_bounds(&source, span) else {
+            continue;
+        };
+        if s == e {
+            continue;
+        }
+        let start = line_col_at(&source, s);
+        let end = line_col_at(&source, e);
+        out.push(OccurrenceOut {
+            file,
+            start,
+            end,
+            name,
+            kind,
+        });
+    }
+    out
+}
+
+fn reference_locations(req: &Json, line: u32, column: u32) -> Option<Vec<OccurrenceOut>> {
+    let analysis = analyze_request(req, None);
+    let (target, _) = symbol_at_cursor(&analysis, line, column)?;
+    Some(collect_occurrences(&analysis, &target))
+}
+
+fn prepare_rename_occurrence(req: &Json, line: u32, column: u32) -> Option<OccurrenceOut> {
+    let analysis = analyze_request(req, None);
+    let (target, usage_span) = symbol_at_cursor(&analysis, line, column)?;
+    let source = &analysis.active_source;
+    let (s, e) = span_bounds(source, usage_span)?;
+    Some(OccurrenceOut {
+        file: norm_file_key(&analysis.active_file),
+        start: line_col_at(source, s),
+        end: line_col_at(source, e.max(s + 1)),
+        name: target.name,
+        kind: target.kind,
+    })
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_alphabetic()) {
+        return false;
+    }
+    if !chars.all(|c| c == '_' || c.is_alphanumeric()) {
+        return false;
+    }
+    !KEYWORDS.contains(&name) && name != "macro_rules"
+}
+
+fn rename_edits(
+    req: &Json,
+    line: u32,
+    column: u32,
+    new_name: &str,
+) -> std::result::Result<Vec<RenameEditOut>, String> {
+    if !is_valid_identifier(new_name) {
+        return Err(format!("`{}` is not a valid identifier", new_name));
+    }
+    let analysis = analyze_request(req, None);
+    let Some((target, _)) = symbol_at_cursor(&analysis, line, column) else {
+        return Err("no symbol at position".to_string());
+    };
+    if target.file.starts_with('(') {
+        return Err("cannot rename standard library declarations".to_string());
+    }
+    let occurrences = collect_occurrences(&analysis, &target);
+    if occurrences.is_empty() {
+        return Err("no occurrences found for symbol".to_string());
+    }
+    Ok(occurrences
+        .into_iter()
+        .map(|occ| RenameEditOut {
+            file: occ.file,
+            start: occ.start,
+            end: occ.end,
+            new_text: new_name.to_string(),
+        })
+        .collect())
+}
+
+fn semantic_tokens(req: &Json) -> Vec<SemTok> {
+    let analysis = analyze_request(req, None);
+    let source = &analysis.active_source;
+    let mut sem: HashMap<(u32, u32), String> = HashMap::new();
+    let map_kind = |kind: &str| -> String {
+        match kind {
+            "function" => "function",
+            "method" => "method",
+            "field" => "property",
+            "variant" | "enumMember" => "enumMember",
+            "module" => "namespace",
+            "macro" => "macro",
+            "struct" | "enum" | "trait" | "type" | "alias" | "class" => "type",
+            "parameter" => "parameter",
+            _ => "variable",
+        }
+        .to_string()
+    };
+    for d in &analysis.info.defs {
+        if analysis.active_modules.contains(&d.module) {
+            sem.insert((d.span.line, d.span.col), map_kind(&d.kind));
+        }
+    }
+    for b in &analysis.info.bindings {
+        if analysis.active_modules.contains(&b.module) {
+            sem.insert(
+                (b.span.line, b.span.col),
+                if b.is_param { "parameter" } else { "variable" }.to_string(),
+            );
+        }
+    }
+    for c in &analysis.info.calls {
+        if analysis.active_modules.contains(&c.module) {
+            sem.insert(
+                (c.name_span.line, c.name_span.col),
+                if c.receiver.is_some() {
+                    "method"
+                } else {
+                    "function"
+                }
+                .to_string(),
+            );
+        }
+    }
+    for h in &analysis.info.hovers {
+        if analysis.active_modules.contains(&h.module) {
+            sem.insert((h.span.line, h.span.col), map_kind(&h.kind));
+        }
+    }
+
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut col = 1u32;
+    let push_tok = |out: &mut Vec<SemTok>, line: u32, col: u32, len: u32, ty: &str| {
+        if len > 0 {
+            out.push(SemTok {
+                line,
+                col,
+                len,
+                ty: ty.to_string(),
+            });
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            col = 1;
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            let start_col = col;
+            let start_line = line;
+            let mut len = 0u32;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+                col += 1;
+                len += 1;
+            }
+            push_tok(&mut out, start_line, start_col, len, "comment");
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let mut depth = 1usize;
+            i += 2;
+            col += 2;
+            let mut start_line = line;
+            let mut start_col = col - 2;
+            let mut len = 2u32;
+            while i < chars.len() && depth > 0 {
+                if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                    col += 2;
+                    len += 2;
+                } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                    col += 2;
+                    len += 2;
+                    if depth == 0 {
+                        push_tok(&mut out, start_line, start_col, len, "comment");
+                    }
+                } else if chars[i] == '\n' {
+                    push_tok(&mut out, start_line, start_col, len, "comment");
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                    start_line = line;
+                    start_col = 1;
+                    len = 0;
+                } else {
+                    i += 1;
+                    col += 1;
+                    len += 1;
+                }
+            }
+            continue;
+        }
+        if (c == 'c' && i + 1 < chars.len() && chars[i + 1] == '"') || c == '"' {
+            let start_line = line;
+            let start_col = col;
+            let mut len = 0u32;
+            if c == 'c' {
+                i += 1;
+                col += 1;
+                len += 1;
+            }
+            i += 1;
+            col += 1;
+            len += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    col += 2;
+                    len += 2;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    col += 1;
+                    len += 1;
+                    break;
+                } else if chars[i] == '\n' {
+                    break;
+                } else {
+                    i += 1;
+                    col += 1;
+                    len += 1;
+                }
+            }
+            push_tok(&mut out, start_line, start_col, len, "string");
+            continue;
+        }
+        if c == '\'' {
+            let start_line = line;
+            let start_col = col;
+            if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                i += 3;
+                col += 3;
+                push_tok(&mut out, start_line, start_col, 3, "string");
+                continue;
+            }
+            if i + 1 < chars.len() && chars[i + 1] == '\\' {
+                let mut j = i + 2;
+                while j < chars.len() && chars[j] != '\'' && chars[j] != '\n' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '\'' {
+                    let len = (j + 1 - i) as u32;
+                    i = j + 1;
+                    col += len;
+                    push_tok(&mut out, start_line, start_col, len, "string");
+                    continue;
+                }
+            }
+            i += 1;
+            col += 1;
+            let mut len = 1u32;
+            while i < chars.len() && (chars[i] == '_' || chars[i].is_alphanumeric()) {
+                i += 1;
+                col += 1;
+                len += 1;
+            }
+            push_tok(&mut out, start_line, start_col, len, "type");
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start_line = line;
+            let start_col = col;
+            let mut len = 0u32;
+            i += 1;
+            col += 1;
+            len += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+                col += 1;
+                len += 1;
+            }
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                i += 1;
+                col += 1;
+                len += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                    col += 1;
+                    len += 1;
+                }
+            }
+            push_tok(&mut out, start_line, start_col, len, "number");
+            continue;
+        }
+        if c == '_' || c.is_alphabetic() {
+            let start_line = line;
+            let start_col = col;
+            let start_i = i;
+            i += 1;
+            col += 1;
+            while i < chars.len() && (chars[i] == '_' || chars[i].is_alphanumeric()) {
+                i += 1;
+                col += 1;
+            }
+            let text: String = chars[start_i..i].iter().collect();
+            let ty = if text == "macro_rules" || KEYWORDS.contains(&text.as_str()) {
+                "keyword".to_string()
+            } else if let Some(kind) = sem.get(&(start_line, start_col)) {
+                kind.clone()
+            } else {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '!' {
+                    "macro".to_string()
+                } else if text.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    "type".to_string()
+                } else {
+                    "variable".to_string()
+                }
+            };
+            push_tok(&mut out, start_line, start_col, (i - start_i) as u32, &ty);
+            continue;
+        }
+        // Skip operators and punctuation for compact semantic token streams.
+        i += 1;
+        col += 1;
+    }
+    out
+}
+
 struct DiagOut {
     file: String,
     start: (u32, u32),
@@ -342,8 +990,11 @@ fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
         diagnostics: Vec::new(),
         info: SemanticInfo::default(),
         active_module: None,
+        active_file: file_string.clone(),
         active_modules: HashSet::new(),
         active_source: text.clone(),
+        module_files: HashMap::new(),
+        file_sources: HashMap::new(),
         ok: false,
     };
 
@@ -389,6 +1040,19 @@ fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
     let active_module = find_active_module(&tree, &file).map(|m| m.path.join("::"));
     result.active_module = active_module;
     result.active_modules = active_module_keys(&tree, &file);
+    collect_analysis_sources(
+        &tree.root,
+        None,
+        &mut result.module_files,
+        &mut result.file_sources,
+    );
+    let active_key = norm_file_key(&file_string);
+    result
+        .file_sources
+        .insert(active_key.clone(), text.clone());
+    result
+        .module_files
+        .insert("".to_string(), active_key);
 
     let (program, diag, info) = checker::check_detailed(&tree);
     result.info = info;
@@ -483,6 +1147,42 @@ fn active_module_keys(tree: &ModuleTree, file: &Path) -> HashSet<String> {
 
 fn module_source_for(tree: &ModuleTree, file: &Path) -> Option<String> {
     find_active_module(tree, &normalize(file)).map(|m| m.source.clone())
+}
+
+fn norm_file_key(file: &str) -> String {
+    if file.starts_with('(') {
+        return file.to_string();
+    }
+    normalize(Path::new(file)).display().to_string()
+}
+
+fn collect_analysis_sources(
+    module: &Module,
+    inherited_file: Option<String>,
+    module_files: &mut HashMap<String, String>,
+    file_sources: &mut HashMap<String, String>,
+) {
+    if module.path.first().map(|s| s.as_str()) == Some("std") {
+        return;
+    }
+    let file = module
+        .file
+        .as_ref()
+        .map(|f| norm_file_key(&f.display().to_string()))
+        .or(inherited_file);
+    if let Some(file) = &file {
+        module_files.insert(module.path.join("::"), file.clone());
+        if let Some(source) = file_sources.get_mut(file) {
+            if module.file.is_some() {
+                *source = module.source.clone();
+            }
+        } else {
+            file_sources.insert(file.clone(), module.source.clone());
+        }
+    }
+    for child in &module.children {
+        collect_analysis_sources(child, file.clone(), module_files, file_sources);
+    }
 }
 
 // ---------------------------------------------------------------------------

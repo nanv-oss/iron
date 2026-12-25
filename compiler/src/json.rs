@@ -43,6 +43,13 @@ impl Json {
         }
     }
 
+    pub fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+
     pub fn parse(input: &str) -> Result<Json, String> {
         let mut parser = Parser {
             chars: input.chars().collect(),

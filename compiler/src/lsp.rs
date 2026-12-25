@@ -1,0 +1,993 @@
+//! Standard Language Server Protocol adapter over the analyzer engine.
+//!
+//! Speaks JSON-RPC 2.0 with Content-Length framing on stdin/stdout and exposes
+//! diagnostics, hover, completion, signature help, definition, references,
+//! rename, semantic tokens and formatting.
+
+use crate::analyzer;
+use crate::formatter;
+use crate::json::{self, Builder, Json};
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+const TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "type",
+    "class",
+    "function",
+    "method",
+    "variable",
+    "parameter",
+    "property",
+    "namespace",
+    "enumMember",
+    "macro",
+    "string",
+    "number",
+    "comment",
+    "operator",
+];
+
+pub fn run_lsp_server() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut server = Server {
+        docs: HashMap::new(),
+        root: None,
+        module_paths: Vec::new(),
+        shutdown: false,
+        pending_notifications: Vec::new(),
+    };
+    loop {
+        let message = match read_message(&mut reader) {
+            Ok(Some(m)) => m,
+            Ok(None) => return if server.shutdown { 0 } else { 1 },
+            Err(err) => {
+                eprintln!("ironlsp: {}", err);
+                return 1;
+            }
+        };
+        let parsed = match Json::parse(&message) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let method = parsed
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let id = parsed.get("id").cloned();
+        let params = parsed.get("params").cloned().unwrap_or(Json::Null);
+        if id.is_none() {
+            if method == "exit" {
+                return if server.shutdown { 0 } else { 1 };
+            }
+            server.notification(&method, &params);
+            for payload in server.pending_notifications.drain(..) {
+                if write_message(&mut writer, &payload).is_err() {
+                    return 1;
+                }
+            }
+            continue;
+        }
+        let response = server.request(&method, &params);
+        let raw_id = id.as_ref().map(json_id).unwrap_or_else(|| "null".into());
+        let payload = match response {
+            Ok(result) => format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                raw_id, result
+            ),
+            Err((code, message)) => format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}",
+                raw_id,
+                code,
+                json::quote(&message)
+            ),
+        };
+        if write_message(&mut writer, &payload).is_err() {
+            return 1;
+        }
+    }
+}
+
+fn json_id(value: &Json) -> String {
+    match value {
+        Json::Str(s) => json::quote(s),
+        Json::Num(n) => {
+            if n.fract() == 0.0 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        _ => "null".into(),
+    }
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                content_length = v.trim().parse().ok();
+            }
+        }
+    }
+    let len = content_length.unwrap_or(0);
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(Some(String::from_utf8_lossy(&buf).to_string()))
+}
+
+fn write_message<W: Write>(writer: &mut W, payload: &str) -> io::Result<()> {
+    write!(writer, "Content-Length: {}\r\n\r\n{}", payload.len(), payload)?;
+    writer.flush()
+}
+
+struct Server {
+    docs: HashMap<String, String>,
+    root: Option<String>,
+    module_paths: Vec<String>,
+    shutdown: bool,
+    pending_notifications: Vec<String>,
+}
+
+impl Server {
+    fn notification(&mut self, method: &str, params: &Json) {
+        match method {
+            "textDocument/didOpen" => {
+                if let Some(td) = params.get("textDocument") {
+                    if let (Some(uri), Some(text)) = (
+                        td.get("uri").and_then(|v| v.as_str()),
+                        td.get("text").and_then(|v| v.as_str()),
+                    ) {
+                        if let Some(path) = uri_to_path(uri) {
+                            self.docs.insert(norm_key(&path), text.to_string());
+                            self.publish_diagnostics(&path);
+                        }
+                    }
+                }
+            }
+            "textDocument/didChange" => {
+                if let Some(td) = params.get("textDocument") {
+                    if let Some(uri) = td.get("uri").and_then(|v| v.as_str()) {
+                        if let Some(path) = uri_to_path(uri) {
+                            if let Some(changes) =
+                                params.get("contentChanges").and_then(|v| v.as_array())
+                            {
+                                if let Some(last) = changes.last() {
+                                    if let Some(text) = last.get("text").and_then(|v| v.as_str()) {
+                                        self.docs.insert(norm_key(&path), text.to_string());
+                                        self.publish_diagnostics(&path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(td) = params.get("textDocument") {
+                    if let Some(uri) = td.get("uri").and_then(|v| v.as_str()) {
+                        if let Some(path) = uri_to_path(uri) {
+                            if let Some(text) = params.get("text").and_then(|v| v.as_str()) {
+                                self.docs.insert(norm_key(&path), text.to_string());
+                            }
+                            self.publish_diagnostics(&path);
+                        }
+                    }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(td) = params.get("textDocument") {
+                    if let Some(uri) = td.get("uri").and_then(|v| v.as_str()) {
+                        if let Some(path) = uri_to_path(uri) {
+                            self.docs.remove(&norm_key(&path));
+                            self.send_notification(
+                                "textDocument/publishDiagnostics",
+                                &format!(
+                                    "{{\"uri\":{},\"diagnostics\":[]}}",
+                                    json::quote(&path_to_uri(&path))
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn request(&mut self, method: &str, params: &Json) -> Result<String, (i32, String)> {
+        match method {
+            "initialize" => self.initialize(params),
+            "shutdown" => {
+                self.shutdown = true;
+                Ok("null".into())
+            }
+            "textDocument/hover" => self.hover(params),
+            "textDocument/completion" => self.completion(params),
+            "textDocument/signatureHelp" => self.signature_help(params),
+            "textDocument/definition" => self.definition(params),
+            "textDocument/references" => self.references(params),
+            "textDocument/prepareRename" => self.prepare_rename(params),
+            "textDocument/rename" => self.rename(params),
+            "textDocument/semanticTokens/full" => self.semantic_tokens(params),
+            "textDocument/formatting" => self.formatting(params),
+            other => Err((-32601, format!("method not found: {}", other))),
+        }
+    }
+
+    fn initialize(&mut self, params: &Json) -> Result<String, (i32, String)> {
+        if let Some(root_uri) = params.get("rootUri").and_then(|v| v.as_str()) {
+            if let Some(path) = uri_to_path(root_uri) {
+                self.root = Some(path);
+            }
+        } else if let Some(root_path) = params.get("rootPath").and_then(|v| v.as_str()) {
+            self.root = Some(root_path.to_string());
+        }
+        if self.root.is_none() {
+            if let Some(folders) = params.get("workspaceFolders").and_then(|v| v.as_array()) {
+                if let Some(uri) = folders
+                    .first()
+                    .and_then(|f| f.get("uri"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.root = uri_to_path(uri);
+                }
+            }
+        }
+        if let Some(opts) = params.get("initializationOptions") {
+            if let Some(paths) = opts.get("modulePaths").and_then(|v| v.as_array()) {
+                self.module_paths = paths
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
+        let token_types = json::arr_of(
+            &TOKEN_TYPES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        );
+        Ok(format!(
+            "{{\"capabilities\":{{\
+             \"textDocumentSync\":1,\
+             \"hoverProvider\":true,\
+             \"completionProvider\":{{\"triggerCharacters\":[\".\",\":\"]}},\
+             \"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\
+             \"definitionProvider\":true,\
+             \"referencesProvider\":true,\
+             \"renameProvider\":{{\"prepareProvider\":true}},\
+             \"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":{},\"tokenModifiers\":[]}},\"full\":true}},\
+             \"documentFormattingProvider\":true\
+             }},\"serverInfo\":{{\"name\":\"ironlsp\",\"version\":\"{}\"}}}}",
+            token_types,
+            env!("CARGO_PKG_VERSION")
+        ))
+    }
+
+    fn document_path(&self, params: &Json) -> Option<String> {
+        params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(|v| v.as_str())
+            .and_then(uri_to_path)
+    }
+
+    fn doc_text(&self, path: &str) -> String {
+        self.docs
+            .get(&norm_key(path))
+            .cloned()
+            .or_else(|| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
+    }
+
+    fn analyzer_request(
+        &self,
+        method: &str,
+        path: &str,
+        extra: Vec<(String, Json)>,
+    ) -> Result<Json, (i32, String)> {
+        let key = norm_key(path);
+        let text = self.doc_text(path);
+        let root = self
+            .find_root(path)
+            .unwrap_or_else(|| path.to_string());
+        let mut fields = vec![
+            ("id".to_string(), Json::Num(1.0)),
+            ("method".to_string(), Json::Str(method.to_string())),
+            ("root".to_string(), Json::Str(root)),
+            ("file".to_string(), Json::Str(path.to_string())),
+            ("text".to_string(), Json::Str(text)),
+            (
+                "overrides".to_string(),
+                Json::Obj(
+                    self.docs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
+                        .collect(),
+                ),
+            ),
+            (
+                "modulePaths".to_string(),
+                Json::Arr(
+                    self.module_paths
+                        .iter()
+                        .map(|s| Json::Str(s.clone()))
+                        .collect(),
+                ),
+            ),
+        ];
+        let _ = key;
+        fields.extend(extra);
+        let req = Json::Obj(fields);
+        let raw = analyzer::handle_request(&req);
+        Json::parse(&raw).map_err(|e| (-32603, format!("analyzer error: {}", e)))
+    }
+
+    fn find_root(&self, file: &str) -> Option<String> {
+        let mut dir = Path::new(file).parent()?.to_path_buf();
+        for _ in 0..8 {
+            let candidate = dir.join("root.fe");
+            if candidate.is_file() {
+                return Some(candidate.display().to_string());
+            }
+            if let Some(parent) = dir.parent() {
+                if parent == dir {
+                    break;
+                }
+                dir = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+        self.root
+            .as_ref()
+            .map(|r| Path::new(r).join("root.fe").display().to_string())
+    }
+
+    fn publish_diagnostics(&mut self, path: &str) {
+        let Ok(resp) = self.analyzer_request("analyze", path, Vec::new()) else {
+            return;
+        };
+        let mut by_uri: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(diags) = resp.get("diagnostics").and_then(|v| v.as_array()) {
+            for d in diags {
+                let Some(file) = d.get("file").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let normalized = norm_key(file);
+                let source = self.doc_text(&normalized);
+                let start = analyzer_pos_to_lsp(&source, d.get("line"), d.get("column"));
+                let end = analyzer_pos_to_lsp(&source, d.get("endLine"), d.get("endColumn"));
+                let severity = match d.get("severity").and_then(|v| v.as_str()) {
+                    Some("warning") => 2,
+                    _ => 1,
+                };
+                let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                let msg = d.get("message").and_then(|v| v.as_str()).unwrap_or("error");
+                let item = format!(
+                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":{},\"code\":{},\"source\":\"iron\",\"message\":{}}}",
+                    start.0,
+                    start.1,
+                    end.0,
+                    end.1,
+                    severity,
+                    json::quote(code),
+                    json::quote(msg)
+                );
+                by_uri
+                    .entry(path_to_uri(&normalized))
+                    .or_default()
+                    .push(item);
+            }
+        }
+        let active_uri = path_to_uri(path);
+        if !by_uri.contains_key(&active_uri) {
+            by_uri.insert(active_uri.clone(), Vec::new());
+        }
+        for (uri, items) in by_uri {
+            let params = format!(
+                "{{\"uri\":{},\"diagnostics\":[{}]}}",
+                json::quote(&uri),
+                items.join(",")
+            );
+            self.send_notification("textDocument/publishDiagnostics", &params);
+        }
+    }
+
+    fn send_notification(&mut self, method: &str, params_raw: &str) {
+        self.pending_notifications.push(format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":{},\"params\":{}}}",
+            json::quote(method),
+            params_raw
+        ));
+    }
+
+    fn lsp_position(&self, params: &Json) -> Option<(String, u32, u32, String, Json)> {
+        let path = self.document_path(params)?;
+        let source = self.doc_text(&path);
+        let pos = params.get("position")?;
+        let line = pos.get("line").and_then(|v| v.as_u32()).unwrap_or(0);
+        let character = pos.get("character").and_then(|v| v.as_u32()).unwrap_or(0);
+        let (line1, col1) = lsp_to_analyzer(&source, line, character);
+        Some((path, line1, col1, source, pos.clone()))
+    }
+
+    fn hover(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, source, _)) = self.lsp_position(params) else {
+            return Ok("null".into());
+        };
+        let resp = self.analyzer_request("analyze", &path, Vec::new())?;
+        let model = resp.get("model").cloned().unwrap_or(Json::Null);
+        let hovers = model
+            .get("hovers")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut best: Option<(u32, &Json)> = None;
+        for h in &hovers {
+            let l = h.get("line").and_then(|v| v.as_u32()).unwrap_or(0);
+            let c = h.get("column").and_then(|v| v.as_u32()).unwrap_or(0);
+            let el = h.get("endLine").and_then(|v| v.as_u32()).unwrap_or(l);
+            let ec = h.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(c);
+            let inside = (line > l || (line == l && col >= c))
+                && (line < el || (line == el && col <= ec));
+            if inside {
+                let size = (el.saturating_sub(l) * 1000 + ec.saturating_sub(c)).max(1);
+                if best.map_or(true, |(bs, _)| size < bs) {
+                    best = Some((size, h));
+                }
+            }
+        }
+        let Some((_, h)) = best else {
+            return Ok("null".into());
+        };
+        let title = h.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let detail = h.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+        let mut markdown = format!("```iron\n{}\n```", title);
+        if !detail.is_empty() {
+            markdown.push_str("\n\n");
+            markdown.push_str(detail);
+        }
+        let range = format!(
+            "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+            h.get("line").and_then(|v| v.as_u32()).unwrap_or(1).saturating_sub(1),
+            char_col_to_utf16(&source, h.get("line").and_then(|v| v.as_u32()).unwrap_or(1), h.get("column").and_then(|v| v.as_u32()).unwrap_or(1)),
+            h.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1).saturating_sub(1),
+            char_col_to_utf16(&source, h.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1), h.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1))
+        );
+        let mut b = Builder::new();
+        b.begin_obj();
+        let mut f = true;
+        b.kv_raw(&mut f, "contents", &format!(
+            "{{\"kind\":\"markdown\",\"value\":{}}}",
+            json::quote(&markdown)
+        ));
+        b.kv_raw(&mut f, "range", &range);
+        b.end_obj();
+        Ok(b.finish())
+    }
+
+    fn completion(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, _, _)) = self.lsp_position(params) else {
+            return Ok("{\"isIncomplete\":false,\"items\":[]}".into());
+        };
+        let resp = self.analyzer_request(
+            "complete",
+            &path,
+            vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("column".into(), Json::Num(col as f64)),
+            ],
+        )?;
+        let items = resp
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for item in &items {
+            let label = item.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("text");
+            let detail = item.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+            let doc = item.get("documentation").and_then(|v| v.as_str()).unwrap_or("");
+            out.push(format!(
+                "{{\"label\":{},\"kind\":{},\"detail\":{},\"documentation\":{}}}",
+                json::quote(label),
+                completion_kind(kind),
+                json::quote(detail),
+                json::quote(doc)
+            ));
+        }
+        Ok(format!(
+            "{{\"isIncomplete\":false,\"items\":[{}]}}",
+            out.join(",")
+        ))
+    }
+
+    fn signature_help(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, source, _)) = self.lsp_position(params) else {
+            return Ok("null".into());
+        };
+        let resp = self.analyzer_request("analyze", &path, Vec::new())?;
+        let model = resp.get("model").cloned().unwrap_or(Json::Null);
+        let calls = model
+            .get("calls")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let cursor = char_offset_lsp(&source, line, col);
+        let mut best: Option<(usize, &Json)> = None;
+        for call in &calls {
+            let l = call.get("line").and_then(|v| v.as_u32()).unwrap_or(0);
+            let c = call.get("column").and_then(|v| v.as_u32()).unwrap_or(0);
+            let el = call.get("endLine").and_then(|v| v.as_u32()).unwrap_or(l);
+            let ec = call.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(c);
+            let open_l = call.get("openLine").and_then(|v| v.as_u32()).unwrap_or(l);
+            let open_c = call.get("openColumn").and_then(|v| v.as_u32()).unwrap_or(c);
+            let start = char_offset_lsp(&source, l, c);
+            let end = char_offset_lsp(&source, el, ec);
+            let open = char_offset_lsp(&source, open_l, open_c);
+            if cursor >= open && cursor <= end && (line > l || (line == l && col >= c)) {
+                let size = end.saturating_sub(start);
+                if best.map_or(true, |(bs, _)| size < bs) {
+                    best = Some((size, call));
+                }
+            }
+        }
+        let Some((_, call)) = best else {
+            return Ok("null".into());
+        };
+        let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let ret = call.get("ret").and_then(|v| v.as_str()).unwrap_or("()");
+        let seen_params: Vec<String> = call
+            .get("params")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let label = if ret == "()" || ret.is_empty() {
+            format!("{}({})", name, seen_params.join(", "))
+        } else {
+            format!("{}({}) -> {}", name, seen_params.join(", "), ret)
+        };
+        let open_l = call.get("openLine").and_then(|v| v.as_u32()).unwrap_or(1);
+        let open_c = call.get("openColumn").and_then(|v| v.as_u32()).unwrap_or(1);
+        let open = char_offset_lsp(&source, open_l, open_c);
+        let active = active_parameter(&source, open, cursor);
+        let params_json: Vec<String> = seen_params
+            .iter()
+            .map(|p| format!("{{\"label\":{}}}", json::quote(p)))
+            .collect();
+        Ok(format!(
+            "{{\"signatures\":[{{\"label\":{},\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{}}}",
+            json::quote(&label),
+            params_json.join(","),
+            active
+        ))
+    }
+
+    fn definition(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, _, _)) = self.lsp_position(params) else {
+            return Ok("null".into());
+        };
+        let resp = self.analyzer_request(
+            "definition",
+            &path,
+            vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("column".into(), Json::Num(col as f64)),
+            ],
+        )?;
+        let Some(loc) = resp.get("location") else {
+            return Ok("null".into());
+        };
+        if *loc == Json::Null {
+            return Ok("null".into());
+        }
+        let file = loc.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        let source = self.doc_text(file);
+        let range = analyzer_range_json(
+            &source,
+            loc.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+            loc.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+            loc.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+            loc.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+        );
+        Ok(format!(
+            "{{\"uri\":{},\"range\":{}}}",
+            json::quote(&path_to_uri(file)),
+            range
+        ))
+    }
+
+    fn references(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, _, _)) = self.lsp_position(params) else {
+            return Ok("[]".into());
+        };
+        let resp = self.analyzer_request(
+            "references",
+            &path,
+            vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("column".into(), Json::Num(col as f64)),
+            ],
+        )?;
+        let locs = resp
+            .get("locations")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for loc in &locs {
+            let file = loc.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            let source = self.doc_text(file);
+            let range = analyzer_range_json(
+                &source,
+                loc.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+                loc.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+                loc.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+                loc.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+            );
+            out.push(format!(
+                "{{\"uri\":{},\"range\":{}}}",
+                json::quote(&path_to_uri(file)),
+                range
+            ));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    }
+
+    fn prepare_rename(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, source, _)) = self.lsp_position(params) else {
+            return Ok("null".into());
+        };
+        let resp = self.analyzer_request(
+            "prepareRename",
+            &path,
+            vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("column".into(), Json::Num(col as f64)),
+            ],
+        )?;
+        let range = resp.get("range").cloned().unwrap_or(Json::Null);
+        if range == Json::Null {
+            return Ok("null".into());
+        }
+        let range_json = analyzer_range_json(
+            &source,
+            range.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+            range.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+            range.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+            range.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+        );
+        Ok(format!(
+            "{{\"range\":{},\"placeholder\":{}}}",
+            range_json,
+            json::quote(resp.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+        ))
+    }
+
+    fn rename(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, line, col, _, _)) = self.lsp_position(params) else {
+            return Err((-32602, "no symbol at position".into()));
+        };
+        let new_name = params
+            .get("newName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let resp = self.analyzer_request(
+            "rename",
+            &path,
+            vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("column".into(), Json::Num(col as f64)),
+                ("newName".into(), Json::Str(new_name.to_string())),
+            ],
+        )?;
+        if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
+            return Err((-32602, err.to_string()));
+        }
+        let edits = resp
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut by_file: HashMap<String, Vec<String>> = HashMap::new();
+        for edit in &edits {
+            let file = edit.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            let source = self.doc_text(file);
+            let range = analyzer_range_json(
+                &source,
+                edit.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+                edit.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+                edit.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+                edit.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+            );
+            let text = edit.get("newText").and_then(|v| v.as_str()).unwrap_or("");
+            by_file.entry(path_to_uri(file)).or_default().push(format!(
+                "{{\"range\":{},\"newText\":{}}}",
+                range,
+                json::quote(text)
+            ));
+        }
+        let changes: Vec<String> = by_file
+            .iter()
+            .map(|(uri, edits)| {
+                format!(
+                    "{}:[{}]",
+                    json::quote(uri),
+                    edits.join(",")
+                )
+            })
+            .collect();
+        Ok(format!("{{\"changes\":{{{}}}}}", changes.join(",")))
+    }
+
+    fn semantic_tokens(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some((path, _, _, source, _)) = self.lsp_position(params) else {
+            return Ok("{\"data\":[]}".into());
+        };
+        let resp = self.analyzer_request("semanticTokens", &path, Vec::new())?;
+        let tokens = resp
+            .get("tokens")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut data: Vec<i64> = Vec::new();
+        let mut prev_line = 0i64;
+        let mut prev_start = 0i64;
+        for tok in &tokens {
+            let line1 = tok.get("line").and_then(|v| v.as_u32()).unwrap_or(1).max(1);
+            let col1 = tok.get("column").and_then(|v| v.as_u32()).unwrap_or(1).max(1);
+            let len_chars = tok.get("length").and_then(|v| v.as_u32()).unwrap_or(0) as usize;
+            let ty = tok.get("type").and_then(|v| v.as_str()).unwrap_or("variable");
+            let line0 = (line1 - 1) as i64;
+            let start = char_col_to_utf16(&source, line1, col1) as i64;
+            let len_utf16 = substring_utf16_len(&source, line1, col1, len_chars) as i64;
+            let Some(type_index) = TOKEN_TYPES.iter().position(|t| *t == ty) else {
+                continue;
+            };
+            let delta_line = line0 - prev_line;
+            let delta_start = if delta_line == 0 {
+                start - prev_start
+            } else {
+                start
+            };
+            data.extend([delta_line, delta_start, len_utf16, type_index as i64, 0]);
+            prev_line = line0;
+            prev_start = start;
+        }
+        let parts: Vec<String> = data.iter().map(|n| n.to_string()).collect();
+        Ok(format!("{{\"data\":[{}]}}", parts.join(",")))
+    }
+
+    fn formatting(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(path) = self.document_path(params) else {
+            return Ok("[]".into());
+        };
+        let source = self.doc_text(&path);
+        let formatted = formatter::format_source(&source);
+        if formatted == source {
+            return Ok("[]".into());
+        }
+        let lines: Vec<&str> = source.split('\n').collect();
+        let last_line = lines.len().saturating_sub(1);
+        let last_char = lines
+            .last()
+            .map(|l| l.trim_end_matches('\r').encode_utf16().count())
+            .unwrap_or(0);
+        Ok(format!(
+            "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
+            last_line,
+            last_char,
+            json::quote(&formatted)
+        ))
+    }
+}
+
+fn completion_kind(kind: &str) -> u32 {
+    match kind {
+        "function" => 3,
+        "method" => 2,
+        "field" => 5,
+        "property" => 10,
+        "variable" => 6,
+        "parameter" => 6,
+        "keyword" => 14,
+        "type" => 7,
+        "interface" => 8,
+        "enumMember" => 20,
+        "constant" => 21,
+        "module" => 9,
+        "macro" => 3,
+        _ => 1,
+    }
+}
+
+fn norm_key(path: &str) -> String {
+    let p = PathBuf::from(path);
+    p.canonicalize()
+        .unwrap_or(p)
+        .display()
+        .to_string()
+}
+
+fn uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut decoded = String::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&rest[i + 1..i + 3], 16) {
+                decoded.push(v as char);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i] as char);
+        i += 1;
+    }
+    if let Some(stripped) = decoded.strip_prefix('/') {
+        if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+            return Some(stripped.to_string());
+        }
+    }
+    Some(decoded)
+}
+
+fn path_to_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{}", encode_uri_path(&normalized))
+    } else {
+        format!("file:///{}", encode_uri_path(&normalized))
+    }
+}
+
+fn encode_uri_path(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn source_lines(source: &str) -> Vec<&str> {
+    source
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+fn lsp_to_analyzer(source: &str, line0: u32, utf16_col: u32) -> (u32, u32) {
+    let lines = source_lines(source);
+    let idx = (line0 as usize).min(lines.len().saturating_sub(1));
+    let line = lines.get(idx).copied().unwrap_or("");
+    let mut units = 0u32;
+    let mut chars = 0u32;
+    for c in line.chars() {
+        if units >= utf16_col {
+            break;
+        }
+        units += c.len_utf16() as u32;
+        chars += 1;
+    }
+    (line0 + 1, chars + 1)
+}
+
+fn char_col_to_utf16(source: &str, line1: u32, char_col1: u32) -> u32 {
+    let lines = source_lines(source);
+    let line = lines
+        .get((line1.saturating_sub(1)) as usize)
+        .copied()
+        .unwrap_or("");
+    line.chars()
+        .take(char_col1.saturating_sub(1) as usize)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+fn substring_utf16_len(source: &str, line1: u32, char_col1: u32, char_len: usize) -> u32 {
+    let lines = source_lines(source);
+    let line = lines
+        .get((line1.saturating_sub(1)) as usize)
+        .copied()
+        .unwrap_or("");
+    line.chars()
+        .skip(char_col1.saturating_sub(1) as usize)
+        .take(char_len)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+fn analyzer_pos_to_lsp(source: &str, line: Option<&Json>, col: Option<&Json>) -> (u32, u32) {
+    let l1 = line.and_then(|v| v.as_u32()).unwrap_or(1).max(1);
+    let c1 = col.and_then(|v| v.as_u32()).unwrap_or(1).max(1);
+    (l1 - 1, char_col_to_utf16(source, l1, c1))
+}
+
+fn analyzer_range_json(source: &str, l1: u32, c1: u32, el1: u32, ec1: u32) -> String {
+    let start = analyzer_pos_to_lsp(source, Some(&Json::Num(l1 as f64)), Some(&Json::Num(c1 as f64)));
+    let end = analyzer_pos_to_lsp(source, Some(&Json::Num(el1 as f64)), Some(&Json::Num(ec1 as f64)));
+    format!(
+        "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+        start.0, start.1, end.0, end.1
+    )
+}
+
+fn char_offset_lsp(source: &str, line1: u32, char_col1: u32) -> usize {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let target = (line1.saturating_sub(1)) as usize;
+    let mut offset = 0usize;
+    for i in 0..target.min(lines.len()) {
+        offset += lines[i].chars().count() + 1;
+    }
+    let line = lines.get(target).copied().unwrap_or("");
+    let col_chars = char_col1.saturating_sub(1) as usize;
+    offset + line.chars().count().min(col_chars)
+}
+
+fn active_parameter(source: &str, open: usize, cursor: usize) -> u32 {
+    let chars: Vec<char> = source.chars().collect();
+    let mut depth = 0i32;
+    let mut active = 0u32;
+    let mut i = open + 1;
+    while i < cursor.min(chars.len()) {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => active += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    active
+}
