@@ -19,6 +19,13 @@ IronStr iron_str_cstr(const char* data) {
     return iron_str(data, strlen(data));
 }
 
+IronStr iron_str_view_cstr(void* data) {
+    if (data == NULL) {
+        return iron_str("", 0);
+    }
+    return iron_str_cstr((const char*)data);
+}
+
 size_t iron_str_len(IronStr s) {
     return s.len;
 }
@@ -128,24 +135,6 @@ void iron_string_append_f64(IronString* s, double v) {
     iron_string_append_str(s, iron_str(buf, (size_t)n));
 }
 
-void iron_string_append_json_f64(IronString* s, double v) {
-    char buf[64];
-    if (v != v || v > 1.7976931348623157e308 || v < -1.7976931348623157e308) {
-        iron_string_append_cstr(s, "null");
-        return;
-    }
-    for (int prec = 15; prec <= 17; prec++) {
-        snprintf(buf, sizeof(buf), "%.*g", prec, v);
-        char* end = NULL;
-        double parsed = strtod(buf, &end);
-        if (end != NULL && *end == '\0' && parsed == v) {
-            iron_string_append_cstr(s, buf);
-            return;
-        }
-    }
-    snprintf(buf, sizeof(buf), "%.17g", v);
-    iron_string_append_cstr(s, buf);
-}
 void iron_string_append_bool(IronString* s, bool v) {
     if (v) {
         iron_string_append_cstr(s, "true");

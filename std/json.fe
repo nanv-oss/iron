@@ -1,9 +1,5 @@
 //! JSON parsing and serialization.
 
-extern "C" {
-    fn iron_str_parse_f64(s: &str, out: &mut f64) -> bool;
-    fn iron_string_append_json_f64(out: &mut String, v: f64);
-}
 
 /// A JSON value.
 pub enum Json {
@@ -14,6 +10,698 @@ pub enum Json {
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
 }
+
+fn pow10_f64(n: i32) -> f64 {
+    let mut result: f64 = 1.0;
+    let mut i = 0;
+    while i < n {
+        result = result * 10.0;
+        i += 1;
+    }
+    result
+}
+
+fn pow10_u64(n: i32) -> u64 {
+    let mut result: u64 = 1;
+    let mut i = 0;
+    while i < n {
+        result = result * 10;
+        i += 1;
+    }
+    result
+}
+
+fn big_trim(a: &mut Vec<u32>) {
+    while a.len() > 0 && (*a)[a.len() - 1] == 0 {
+        a.truncate(a.len() - 1);
+    }
+}
+
+fn big_from_u64(v: u64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if v != 0 {
+        out.push((v & 0xFFFFFFFFu64) as u32);
+        let hi = v >> 32;
+        if hi != 0 {
+            out.push(hi as u32);
+        }
+    }
+    out
+}
+
+fn big_mul_small(a: &mut Vec<u32>, m: u32) {
+    let mut carry: u64 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        let cur = ((*a)[i] as u64) * (m as u64) + carry;
+        (*a)[i] = (cur & 0xFFFFFFFFu64) as u32;
+        carry = cur >> 32;
+        i += 1;
+    }
+    while carry > 0 {
+        a.push((carry & 0xFFFFFFFFu64) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn big_add_small(a: &mut Vec<u32>, v: u32) {
+    let mut carry = v as u64;
+    let mut i = 0;
+    while carry > 0 && i < a.len() {
+        let cur = ((*a)[i] as u64) + carry;
+        (*a)[i] = (cur & 0xFFFFFFFFu64) as u32;
+        carry = cur >> 32;
+        i += 1;
+    }
+    while carry > 0 {
+        a.push((carry & 0xFFFFFFFFu64) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn big_bit_len(a: &Vec<u32>) -> i64 {
+    let len = a.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut top = (*a)[len - 1];
+    let mut bits: i64 = 0;
+    while top > 0 {
+        top = top >> 1;
+        bits += 1;
+    }
+    bits + ((len as i64 - 1) * 32)
+}
+
+fn big_get_bit(a: &Vec<u32>, idx: i64) -> u32 {
+    if idx < 0 {
+        return 0;
+    }
+    let limb = (idx / 32) as usize;
+    if limb >= a.len() {
+        return 0;
+    }
+    let bit = (idx % 32) as u32;
+    ((*a)[limb] >> bit) & 1u32
+}
+
+fn big_any_bits_below(a: &Vec<u32>, limit: i64) -> bool {
+    if limit <= 0 {
+        return false;
+    }
+    let full = (limit / 32) as usize;
+    let mut i = 0;
+    while i < full && i < a.len() {
+        if (*a)[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    let rem = (limit % 32) as u32;
+    if rem > 0 && full < a.len() {
+        let mask = (1u32 << rem) - 1u32;
+        if ((*a)[full] & mask) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn big_to_u64(a: &Vec<u32>) -> u64 {
+    let mut out: u64 = 0;
+    if a.len() > 0 {
+        out = out | ((*a)[0] as u64);
+    }
+    if a.len() > 1 {
+        out = out | (((*a)[1] as u64) << 32);
+    }
+    out
+}
+
+fn big_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i32 {
+    if a.len() > b.len() {
+        return 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if (*a)[i] > (*b)[i] {
+            return 1;
+        }
+        if (*a)[i] < (*b)[i] {
+            return -1;
+        }
+    }
+    0
+}
+
+fn big_sub(a: &mut Vec<u32>, b: &Vec<u32>) {
+    let mut borrow: u64 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        let bv: u64 = if i < b.len() { (*b)[i] as u64 } else { 0 };
+        let ai = (*a)[i] as u64;
+        let sub = bv + borrow;
+        if ai >= sub {
+            (*a)[i] = (ai - sub) as u32;
+            borrow = 0;
+        } else {
+            (*a)[i] = (ai + 0x100000000u64 - sub) as u32;
+            borrow = 1;
+        }
+        i += 1;
+    }
+    big_trim(a);
+}
+
+fn big_shl(a: &Vec<u32>, bits: i64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if a.len() > 0 {
+        if bits <= 0 {
+            let mut i = 0;
+            while i < a.len() {
+                out.push((*a)[i]);
+                i += 1;
+            }
+        } else {
+            let words = (bits / 32) as usize;
+            let rem = (bits % 32) as u32;
+            let mut z = 0;
+            while z < words {
+                out.push(0);
+                z += 1;
+            }
+            if rem == 0 {
+                let mut i = 0;
+                while i < a.len() {
+                    out.push((*a)[i]);
+                    i += 1;
+                }
+            } else {
+                let mut carry: u64 = 0;
+                let mut i = 0;
+                while i < a.len() {
+                    let cur = (((*a)[i] as u64) << rem) | carry;
+                    out.push((cur & 0xFFFFFFFFu64) as u32);
+                    carry = cur >> 32;
+                    i += 1;
+                }
+                if carry != 0 {
+                    out.push(carry as u32);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn big_shl1(a: &mut Vec<u32>) {
+    let mut carry: u32 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        let next = ((*a)[i] >> 31) & 1u32;
+        (*a)[i] = ((*a)[i] << 1) | carry;
+        carry = next;
+        i += 1;
+    }
+    if carry != 0 {
+        a.push(carry);
+    }
+}
+
+struct DivResult {
+    q: u64,
+    rem: Vec<u32>,
+}
+
+fn big_divmod(n: &Vec<u32>, d: &Vec<u32>) -> DivResult {
+    let mut rem: Vec<u32> = Vec::new();
+    let mut q: u64 = 0;
+    let mut i = big_bit_len(n) - 1;
+    while i >= 0 {
+        big_shl1(&mut rem);
+        if big_get_bit(n, i) != 0 {
+            big_add_small(&mut rem, 1);
+        }
+        if big_cmp(&rem, d) >= 0 {
+            big_sub(&mut rem, d);
+            q = q * 2 + 1;
+        } else {
+            q = q * 2;
+        }
+        i -= 1;
+    }
+    DivResult { q: q, rem: rem }
+}
+
+fn big_mul_pow5(k: i64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    out.push(1);
+    let mut i = 0;
+    while i < k {
+        big_mul_small(&mut out, 5);
+        i += 1;
+    }
+    out
+}
+
+fn big_round_53(a: &Vec<u32>, shift: i64) -> u64 {
+    if shift <= 0 {
+        return big_to_u64(a);
+    }
+    let mut top: u64 = 0;
+    let mut k: i64 = 52;
+    while k >= 0 {
+        top = (top << 1) | (big_get_bit(a, shift + k) as u64);
+        k -= 1;
+    }
+    if big_get_bit(a, shift - 1) != 0 {
+        let sticky = big_any_bits_below(a, shift - 1);
+        if sticky || (top & 1u64) != 0 {
+            top += 1;
+        }
+    }
+    top
+}
+
+fn big_round_div(n: &Vec<u32>, d: &Vec<u32>) -> u64 {
+    let mut div = big_divmod(n, d);
+    big_shl1(&mut div.rem);
+    let cmp = big_cmp(&div.rem, d);
+    let mut q = div.q;
+    if cmp > 0 || (cmp == 0 && (q & 1u64) != 0) {
+        q += 1;
+    }
+    q
+}
+
+fn pow2_f64(e: i64) -> f64 {
+    let mut result: f64 = 1.0;
+    let mut base: f64 = 2.0;
+    let mut k: i64 = e;
+    if e < 0 {
+        base = 0.5;
+        k = -e;
+    }
+    while k > 0 {
+        if (k & 1) != 0 {
+            result = result * base;
+        }
+        k = k >> 1;
+        if k > 0 {
+            base = base * base;
+        }
+    }
+    result
+}
+
+fn parse_number_f64(text: &str) -> Option<f64> {
+    let len = text.len();
+    let mut i = 0;
+    let mut negative = false;
+    if i < len && text.byte_at(i) == 45 {
+        negative = true;
+        i += 1;
+    }
+    let mut sig: u64 = 0;
+    let mut sig_digits: i64 = 0;
+    let mut ignored: i64 = 0;
+    let mut first_ignored: u64 = 0;
+    let mut tail_nonzero = false;
+    let mut frac_digits: i64 = 0;
+    let mut after_dot = false;
+    let mut exp_part: i64 = 0;
+    while i < len {
+        let b = text.byte_at(i);
+        if b == 46 {
+            after_dot = true;
+            i += 1;
+        } else if b == 101 || b == 69 {
+            i += 1;
+            let mut exp_neg = false;
+            if i < len {
+                let sb = text.byte_at(i);
+                if sb == 43 || sb == 45 {
+                    if sb == 45 {
+                        exp_neg = true;
+                    }
+                    i += 1;
+                }
+            }
+            let mut exp_val: i64 = 0;
+            let mut exp_digits = 0;
+            while i < len {
+                let d = text.byte_at(i);
+                if d < 48 || d > 57 {
+                    break;
+                }
+                if exp_val < 1000000 {
+                    exp_val = exp_val * 10 + ((d - 48) as i64);
+                }
+                exp_digits += 1;
+                i += 1;
+            }
+            if exp_digits == 0 {
+                return Option::None;
+            }
+            if exp_neg {
+                exp_part = -exp_val;
+            } else {
+                exp_part = exp_val;
+            }
+            break;
+        } else if b >= 48 && b <= 57 {
+            let digit = (b - 48) as u64;
+            if after_dot {
+                frac_digits += 1;
+            }
+            if sig_digits == 0 && digit == 0 {
+                // leading zero
+            } else if sig_digits < 19 {
+                sig = sig * 10 + digit;
+                sig_digits += 1;
+            } else {
+                if ignored == 0 {
+                    first_ignored = digit;
+                } else if digit != 0 {
+                    tail_nonzero = true;
+                }
+                ignored += 1;
+            }
+            i += 1;
+        } else {
+            return Option::None;
+        }
+    }
+    if sig_digits == 0 {
+        if negative {
+            return Option::Some(-0.0);
+        }
+        return Option::Some(0.0);
+    }
+    if sig_digits == 19 && ignored > 0 {
+        let round_up = first_ignored > 5 || (first_ignored == 5 && (tail_nonzero || (sig & 1u64) == 1));
+        if round_up {
+            sig += 1;
+            if sig >= 10000000000000000000u64 {
+                sig_digits += 1;
+            }
+        }
+    }
+    let exp10 = exp_part + ignored - frac_digits;
+    let dec_exp = exp10 + sig_digits - 1;
+    if dec_exp > 309 || dec_exp < -324 {
+        return Option::None;
+    }
+    let mut value: f64 = 0.0;
+    if exp10 >= 0 {
+        let mut a = big_from_u64(sig);
+        let mut j: i64 = 0;
+        while j < exp10 {
+            big_mul_small(&mut a, 5);
+            j += 1;
+        }
+        let blen = big_bit_len(&a);
+        let shift: i64 = if blen > 53 { blen - 53 } else { 0 };
+        let mut q = big_round_53(&a, shift);
+        let mut e2 = exp10 + shift + 52;
+        if q >= (1u64 << 53) {
+            q = q >> 1;
+            e2 += 1;
+        }
+        if e2 > 1023 {
+            return Option::None;
+        }
+        value = (q as f64) * pow2_f64(e2 - 52);
+    } else {
+        let k = -exp10;
+        let b_big = big_from_u64(sig);
+        let d_big = big_mul_pow5(k);
+        let diff = big_bit_len(&b_big) - big_bit_len(&d_big);
+        let mut p = diff;
+        let ge = if diff >= 0 {
+            let ds = big_shl(&d_big, diff);
+            big_cmp(&b_big, &ds) >= 0
+        } else {
+            let bs = big_shl(&b_big, -diff);
+            big_cmp(&bs, &d_big) >= 0
+        };
+        if !ge {
+            p -= 1;
+        }
+        let e2 = p - k;
+        if e2 < -1022 {
+            let shift = 1074 - k;
+            let n = big_shl(&b_big, shift);
+            let q = big_round_div(&n, &d_big);
+            if q == 0 {
+                return Option::None;
+            }
+            value = (q as f64) * pow2_f64(-1074);
+        } else {
+            let shift = 52 - p;
+            let n = big_shl(&b_big, if shift > 0 { shift } else { 0 });
+            let den = big_shl(&d_big, if shift < 0 { -shift } else { 0 });
+            let mut q = big_round_div(&n, &den);
+            let mut e2n = e2;
+            if q >= (1u64 << 53) {
+                q = q >> 1;
+                e2n += 1;
+            }
+            if e2n > 1023 {
+                return Option::None;
+            }
+            value = (q as f64) * pow2_f64(e2n - 52);
+        }
+    }
+    if value != value || value > 1.7976931348623157e308 {
+        return Option::None;
+    }
+    if negative {
+        value = -value;
+    }
+    Option::Some(value)
+}
+
+
+fn append_u64_dec(out: &mut String, mut value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = String::new();
+    while value > 0 {
+        let digit = (value % 10) as u32;
+        buf.push((48u32 + digit) as char);
+        value = value / 10;
+    }
+    let mut i = buf.len();
+    while i > 0 {
+        i -= 1;
+        out.push(buf.byte_at(i) as char);
+    }
+}
+
+fn append_i64_dec(out: &mut String, value: i64) {
+    if value < 0 {
+        out.push('-');
+        append_u64_dec(out, (0 - value) as u64);
+    } else {
+        append_u64_dec(out, value as u64);
+    }
+}
+
+struct Scale {
+    norm: f64,
+    e10: i64,
+}
+
+fn normalize_decimal(a: f64) -> Scale {
+    let mut norm = a;
+    let mut e10: i64 = 0;
+    if norm >= 1.0 {
+        while norm >= 1.0e22 {
+            norm = norm / 1.0e22;
+            e10 += 22;
+        }
+        while norm >= 10.0 {
+            norm = norm / 10.0;
+            e10 += 1;
+        }
+    } else {
+        while norm < 1.0e-22 {
+            norm = norm * 1.0e22;
+            e10 -= 22;
+        }
+        while norm < 1.0 {
+            norm = norm * 10.0;
+            e10 -= 1;
+        }
+    }
+    Scale { norm: norm, e10: e10 }
+}
+
+fn rounded_digits(norm: f64, count: i32) -> u64 {
+    let scaled = norm * pow10_f64(count - 1);
+    let mut d = scaled as u64;
+    let frac = scaled - (d as f64);
+    if frac >= 0.5 {
+        d += 1;
+    }
+    d
+}
+
+fn number_text_matches(d: u64, k: i64, target: f64) -> bool {
+    let mut s = String::new();
+    append_u64_dec(&mut s, d);
+    s.push('e');
+    append_i64_dec(&mut s, k);
+    match parse_number_f64(s.as_str()) {
+        Option::Some(v) => v == target,
+        Option::None => false,
+    }
+}
+
+fn find_roundtrip(base: u64, k: i64, target: f64, limit: u64) -> Option<u64> {
+    if number_text_matches(base, k, target) {
+        return Option::Some(base);
+    }
+    let mut off: u64 = 1;
+    while off <= limit {
+        if base >= off && number_text_matches(base - off, k, target) {
+            return Option::Some(base - off);
+        }
+        if number_text_matches(base + off, k, target) {
+            return Option::Some(base + off);
+        }
+        off += 1;
+    }
+    Option::None
+}
+
+fn format_number(out: &mut String, v: f64) {
+    if v != v || v > 1.7976931348623157e308 || v < -1.7976931348623157e308 {
+        out.push_str("null");
+        return;
+    }
+    let mut negative = v < 0.0;
+    if v == 0.0 && (1.0 / v) < 0.0 {
+        negative = true;
+    }
+    let mut a = v;
+    if negative {
+        a = -a;
+    }
+    if a == 0.0 {
+        if negative {
+            out.push('-');
+        }
+        out.push('0');
+        return;
+    }
+    let pair = normalize_decimal(a);
+    let norm = pair.norm;
+    let e10 = pair.e10;
+    let mut found = false;
+    let mut result_d: u64 = 0;
+    let mut result_e10 = e10;
+    let mut result_n = 17;
+    let mut n = 15;
+    while n <= 17 && !found {
+        let mut d = rounded_digits(norm, n);
+        let mut e = e10;
+        if d >= pow10_u64(n) {
+            d = d / 10;
+            e += 1;
+        }
+        let k = e - ((n - 1) as i64);
+        let limit: u64 = if n == 15 { 8 } else if n == 16 { 16 } else { 64 };
+        match find_roundtrip(d, k, a, limit) {
+            Option::Some(found_d) => {
+                result_d = found_d;
+                result_e10 = e;
+                result_n = n;
+                found = true;
+            }
+            Option::None => {}
+        }
+        n += 1;
+    }
+    if !found {
+        let mut d = rounded_digits(norm, 17);
+        let mut e = e10;
+        if d >= pow10_u64(17) {
+            d = d / 10;
+            e += 1;
+        }
+        result_d = d;
+        result_e10 = e;
+        result_n = 17;
+    }
+    let mut digits = String::new();
+    append_u64_dec(&mut digits, result_d);
+    let mut keep = digits.len();
+    while keep > 1 && digits.byte_at(keep - 1) == 48 {
+        keep -= 1;
+    }
+    if negative {
+        out.push('-');
+    }
+    let dlen = keep as i64;
+    let fixed = result_e10 >= -4 && result_e10 < (result_n as i64);
+    if fixed {
+        if result_e10 >= 0 {
+            let int_digits = result_e10 + 1;
+            if int_digits >= dlen {
+                out.push_str(digits.slice(0, keep));
+                let mut z = dlen;
+                while z < int_digits {
+                    out.push('0');
+                    z += 1;
+                }
+            } else {
+                let cut = int_digits as usize;
+                out.push_str(digits.slice(0, cut));
+                out.push('.');
+                out.push_str(digits.slice(cut, keep));
+            }
+        } else {
+            out.push_str("0.");
+            let mut z: i64 = 0;
+            let zeros = -result_e10 - 1;
+            while z < zeros {
+                out.push('0');
+                z += 1;
+            }
+            out.push_str(digits.slice(0, keep));
+        }
+    } else {
+        out.push(digits.byte_at(0) as char);
+        if dlen > 1 {
+            out.push('.');
+            out.push_str(digits.slice(1, keep));
+        }
+        out.push('e');
+        if result_e10 < 0 {
+            out.push('-');
+        } else {
+            out.push('+');
+        }
+        let mut exp_abs = result_e10;
+        if exp_abs < 0 {
+            exp_abs = -exp_abs;
+        }
+        if exp_abs < 10 {
+            out.push('0');
+        }
+        append_u64_dec(out, exp_abs as u64);
+    }
+}
+
+
 
 struct Parser {
     input: String,
@@ -182,11 +870,10 @@ impl Parser {
                 }
             }
         }
-        let mut value: f64 = 0.0;
-        if !iron_str_parse_f64(self.input.slice(start, self.pos), &mut value) {
-            return Result::Err(self.error("number out of range"));
+        match parse_number_f64(self.input.slice(start, self.pos)) {
+            Option::Some(value) => Result::Ok(Json::Number(value)),
+            Option::None => Result::Err(self.error("number out of range")),
         }
-        Result::Ok(Json::Number(value))
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
@@ -404,7 +1091,7 @@ fn write_value(out: &mut String, value: &Json) {
                 out.push_str("false");
             }
         }
-        Json::Number(v) => iron_string_append_json_f64(out, v),
+        Json::Number(v) => format_number(out, v),
         Json::String(s) => write_json_string(out, s.as_str()),
         Json::Array(items) => {
             out.push('[');

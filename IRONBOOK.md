@@ -1230,9 +1230,14 @@ fn main() -> Result<(), String> {
 ```
 
 `std::json` rejects malformed syntax, invalid escapes, unpaired UTF-16 surrogates, leading
-zeros, trailing commas and out-of-range numbers. `stringify` emits compact JSON and writes
-non-finite `Number` values as `null`; `std::marshal` owns C strings safely and validates UTF-16
-surrogate pairs.
+zeros, trailing commas and out-of-range numbers. JSON parsing, decimal parsing and number
+formatting are implemented entirely in Iron with no runtime JSON helpers. `stringify` emits
+compact JSON and writes non-finite `Number` values as `null`; `std::marshal` owns C strings
+safely and validates UTF-16 surrogate pairs, with its allocation and conversion logic
+implemented in Iron over the runtime allocator and C-string interop primitives. High-level
+`std::fs` operations (`read_to_string`, `write`, `append`, `copy`, `create_dir_all`,
+`remove_dir_all`), line input, environment lookup/arguments and process exit are also
+implemented in Iron using `extern "C"` interop over thin OS and stream primitives.
 
 File streams are opened with `fs::open` (read-only), `fs::create` (create/truncate for
 writing), `fs::open_append`, `fs::open_read_write`, or `fs::open_mode` with
@@ -1746,8 +1751,11 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   capacity check, pointer-based Vec index, no dead unit statements.
 - **Runtime (`ironrt`)**: `memory.c` (allocator + vector growth + optional leak tracking under
   `IRON_TRACK_ALLOC`), `strings.c` (IronStr/IronString, formatting, search/trim/case, debug
-  escaping), `io.c`, `panic.c`, `any.c` (tagged values + drop), `platform.c` (fs, env, time,
-  process, threads: Win32 and POSIX paths).
+  escaping, C-string view), `io.c`, `panic.c`, `any.c` (tagged values + drop), `platform.c`
+  (low-level OS/file-stream, env, time and thread primitives: Win32 and POSIX paths). Standard
+  library logic lives in `std/*.fe`; JSON, marshaling, UTF-8/UTF-16 conversion, line input, env
+  arguments/variables, process exit and high-level filesystem operations use `extern "C"`
+  interop over these thin primitives.
 - **Analyzer server** (`analyzer.rs`, `json.rs`): persistent JSON-lines process implementing
   `analyze`, `complete` and `definition` using the compiler front end with in-memory overrides
   and patched completion text.

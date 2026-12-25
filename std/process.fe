@@ -1,8 +1,14 @@
-extern "C" {
-    fn iron_process_exit(code: i32);
+mod libc {
+    extern "C" {
+        fn exit(code: c_int);
+    }
+
+    pub fn terminate(code: c_int) {
+        exit(code);
+    }
 }
 
 /// Terminate the process with the given exit code.
 pub fn exit(code: i32) {
-    iron_process_exit(code);
+    libc::terminate(code);
 }

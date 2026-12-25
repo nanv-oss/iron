@@ -1,13 +1,22 @@
 extern "C" {
-    fn iron_read_line(out: &mut String) -> bool;
+    fn getchar() -> c_int;
 }
 
 /// Read one line from standard input (without the trailing newline).
 pub fn read_line() -> String {
     let mut line = String::new();
-    if iron_read_line(&mut line) {
-        line
-    } else {
-        String::new()
+    loop {
+        let c = getchar();
+        if c < 0 {
+            break;
+        }
+        if c == 10 {
+            break;
+        }
+        if c == 13 {
+            continue;
+        }
+        line.push((c & 0xFF) as char);
     }
+    line
 }

@@ -1244,6 +1244,45 @@ fn main() {
 }
 
 #[test]
+fn std_json_numbers_roundtrip() {
+    expect_run_leak_check(
+        "std_json_numbers",
+        &[(
+            "root.fe",
+            r#"
+use std::json;
+
+fn main() {
+    let values = vec![0.0, 1.0, -1.0, 0.1, 1.5, 0.30000000000000004, 1e20, 1e-5, 3.141592653589793, 1234567890123456.0];
+    let mut ok = 0;
+    for value in values {
+        let text = json::stringify(&json::Json::Number(value));
+        match json::parse(text.as_str()) {
+            Ok(parsed) => {
+                if parsed.as_f64().unwrap() == value {
+                    ok += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    println!("roundtrip={}", ok);
+    match json::parse("1e309") {
+        Ok(_) => println!("overflow=ok"),
+        Err(_) => println!("overflow=err"),
+    }
+    match json::parse("1e-400") {
+        Ok(_) => println!("underflow=ok"),
+        Err(_) => println!("underflow=err"),
+    }
+}
+"#,
+        )],
+        &["roundtrip=10", "overflow=err", "underflow=err"],
+    );
+}
+
+#[test]
 fn std_marshal_runs() {
     expect_run_leak_check(
         "std_marshal",

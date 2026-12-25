@@ -56,6 +56,7 @@ void iron_any_drop(IronAny* v);
 
 IronStr iron_str(const char* data, size_t len);
 IronStr iron_str_cstr(const char* data);
+IronStr iron_str_view_cstr(void* data);
 size_t iron_str_len(IronStr s);
 
 IronString iron_string_new(void);
@@ -70,7 +71,6 @@ void iron_string_append_string(IronString* s, const IronString* v);
 void iron_string_append_i64(IronString* s, int64_t v);
 void iron_string_append_u64(IronString* s, uint64_t v);
 void iron_string_append_f64(IronString* s, double v);
-void iron_string_append_json_f64(IronString* s, double v);
 void iron_string_append_bool(IronString* s, bool v);
 void iron_string_append_debug_str(IronString* s, IronStr v);
 void iron_string_append_debug_string(IronString* s, const IronString* v);
@@ -111,25 +111,17 @@ void* iron_alloc(size_t size);
 void* iron_realloc(void* ptr, size_t size);
 void iron_free(void* ptr);
 
-/* Platform and standard-library support. */
+/* Platform primitives. */
 void iron_set_args(int argc, char** argv);
 size_t iron_env_args_count(void);
-bool iron_env_arg(size_t index, IronString* out);
-bool iron_env_var(IronStr name, IronString* out);
-bool iron_read_line(IronString* out);
-bool iron_fs_read_to_string(IronStr path, IronString* out);
-bool iron_fs_write_string(IronStr path, IronStr contents);
-bool iron_fs_append_string(IronStr path, IronStr contents);
+void* iron_env_arg_ptr(size_t index);
 bool iron_fs_exists(IronStr path);
 bool iron_fs_is_file(IronStr path);
 bool iron_fs_is_dir(IronStr path);
 bool iron_fs_create_dir(IronStr path);
-bool iron_fs_create_dir_all(IronStr path);
 bool iron_fs_remove_file(IronStr path);
 bool iron_fs_remove_dir(IronStr path);
-bool iron_fs_remove_dir_all(IronStr path);
 bool iron_fs_rename(IronStr from, IronStr to);
-bool iron_fs_copy(IronStr from, IronStr to);
 bool iron_fs_read_dir(IronStr path, IronString* out);
 void* iron_fs_stream_open(IronStr path, int32_t mode);
 bool iron_fs_stream_write(void* handle, IronStr contents);
@@ -139,27 +131,8 @@ int32_t iron_fs_stream_read_line(void* handle, IronString* out);
 bool iron_fs_stream_close(void* handle);
 bool iron_fs_stream_seek(void* handle, int64_t offset, int32_t whence);
 int64_t iron_fs_stream_tell(void* handle);
-bool iron_str_parse_f64(IronStr s, double* out);
-
-/* Marshaling helpers: owned C strings and UTF-8 <-> UTF-16 conversion. */
-char* iron_marshal_cstr_from_str(IronStr s);
-void iron_marshal_cstr_free(char* ptr);
-bool iron_marshal_string_from_cstr(const char* ptr, IronString* out);
-IronStr iron_marshal_str_from_cstr(const char* ptr);
-typedef struct IronVecRaw {
-    void* data;
-    size_t len;
-    size_t cap;
-} IronVecRaw;
-typedef struct IronSliceRaw {
-    const void* data;
-    size_t len;
-} IronSliceRaw;
-void iron_marshal_utf8_to_utf16(IronStr s, IronVecRaw* out);
-bool iron_marshal_utf16_to_utf8(IronSliceRaw units, IronString* out);
 int64_t iron_time_millis(void);
 void iron_time_sleep_millis(uint64_t ms);
-void iron_process_exit(int32_t code);
 size_t iron_thread_spawn(void (*f)(void));
 void iron_thread_join(size_t handle);
 
