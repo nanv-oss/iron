@@ -1203,6 +1203,7 @@ impl Parser {
                 | TokenKind::KwStruct
                 | TokenKind::KwEnum
                 | TokenKind::KwExtend
+                | TokenKind::KwImpl
                 | TokenKind::KwTrait
                 | TokenKind::KwMod
                 | TokenKind::KwUse
@@ -2477,6 +2478,7 @@ mod tests {
     fn old_syntax_has_targeted_diagnostics() {
         let cases = [
             ("impl S {}", "extend"),
+            ("fn main() { impl S {} }", "extend"),
             ("fn main() { match x { _ => () } }", "when"),
             ("#[test]\nfn main() {}", "`@`"),
             ("fn main() { let f = |x: i32| x; }", "fn(...)" ),

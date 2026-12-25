@@ -44,21 +44,11 @@
       "patterns": [
         {
           "name": "meta.attribute.iron",
-          "begin": "#!?\\[",
-          "end": "\\]",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.attribute.begin.iron" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.attribute.end.iron" }
-          },
-          "patterns": [
-            { "include": "#strings" },
-            {
-              "name": "entity.other.attribute-name.iron",
-              "match": "\\b(link|derive|test|no_mangle|repr|cfg|inline|deprecated|allow|deny|warn|volatile|keep)\\b"
-            }
-          ]
+          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.attribute.begin.iron" },
+            "2": { "name": "entity.other.attribute-name.iron" }
+          }
         }
       ]
     },
@@ -200,11 +190,11 @@
       "patterns": [
         {
           "name": "keyword.control.iron",
-          "match": "\\b(if|else|match|while|loop|for|in|return|break|continue|defer|await|move|as|where)\\b"
+          "match": "\\b(if|else|when|while|loop|for|in|return|break|continue|defer|await|move|as|where|with)\\b"
         },
         {
           "name": "keyword.other.iron",
-          "match": "\\b(let|mut|fn|struct|enum|impl|trait|mod|use|pub|crate|super|const|type|unsafe|extern|async|comptime|static|class|macro|ref|dyn|self|Self)\\b"
+          "match": "\\b(let|mut|fn|struct|enum|extend|trait|mod|use|pub|crate|super|const|type|unsafe|extern|async|comptime|static|class|macro|ref|dyn|self|Self)\\b"
         },
         {
           "name": "constant.language.boolean.iron",
@@ -216,7 +206,7 @@
       "patterns": [
         {
           "name": "keyword.operator.iron",
-          "match": "(==|!=|<=|>=|&&|\\|\\||<<=|>>=|<<|>>|->|=>|\\.\\.=|\\.\\.|::|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[-+*/%<>=!&|^~?@])"
+          "match": "(==|!=|<=|>=|&&|\\|\\||<<=|>>=|<<|>>|->|=>|\\.\\.=|\\.\\.|::|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[-+*/%<>=!&|^~?])"
         }
       ]
     },

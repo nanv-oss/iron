@@ -254,7 +254,7 @@ struct Instance {
     receiver: Option<Receiver>,
     self_ty: Option<Ty>,
     decl: FnDecl,
-    /// Lifetime parameters inherited from the enclosing impl block.
+    /// Lifetime parameters inherited from the enclosing extend block.
     impl_lifetimes: Vec<String>,
     is_test: bool,
     no_mangle: bool,

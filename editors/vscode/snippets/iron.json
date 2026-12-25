@@ -30,7 +30,7 @@
   "Test function": {
     "prefix": "test",
     "body": [
-      "#[test]",
+      "@test",
       "fn ${1:name}() {",
       "    assert_eq!(${2:left}, ${3:right});",
       "}"
@@ -56,35 +56,44 @@
     ],
     "description": "Enum definition"
   },
-  "Impl block": {
-    "prefix": "impl",
+  "Extend block": {
+    "prefix": "extend",
     "body": [
-      "impl ${1:Name} {",
+      "extend ${1:Name} {",
       "    fn new(${2}) -> Self {",
       "        Self { $0 }",
       "    }",
       "}"
     ],
-    "description": "Impl block with constructor"
+    "description": "Extend block with constructor"
   },
-  "Trait implementation": {
-    "prefix": "implfor",
+  "Trait extension": {
+    "prefix": "extendwith",
     "body": [
-      "impl ${1:Trait} for ${2:Type} {",
+      "extend ${1:Type} with ${2:Trait} {",
       "    $0",
       "}"
     ],
-    "description": "Trait implementation"
+    "description": "Trait extension"
   },
-  "Match expression": {
-    "prefix": "match",
+  "When expression": {
+    "prefix": "when",
     "body": [
-      "match ${1:value} {",
+      "when ${1:value} {",
       "    ${2:Pattern} => ${3:result},",
       "    _ => ${4:other},",
       "}"
     ],
-    "description": "Match expression"
+    "description": "When expression"
+  },
+  "Closure": {
+    "prefix": "closure",
+    "body": [
+      "fn(${1}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Anonymous function"
   },
   "For loop": {
     "prefix": "for",

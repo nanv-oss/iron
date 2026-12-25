@@ -307,7 +307,7 @@ struct Linter {
     mutating_methods: HashSet<String>,
     /// Method names declared only with `&self` / `self` receivers.
     readonly_methods: HashSet<String>,
-    /// True while visiting methods inside an impl/trait/class.
+    /// True while visiting methods inside an extend/trait/class.
     in_impl: bool,
 }
 

@@ -2789,6 +2789,54 @@ fn make_outer() -> Outer {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
+fn analyzer_completion_lists_new_syntax_keywords() {
+    let dir = project(
+        "analyzer_keywords",
+        &[("root.fe", "fn main() {\n}\n")],
+    );
+    let root = dir.join("root.fe");
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let req = |id: u32, prefix: &str, text: &str| -> String {
+        let line = 2u32;
+        let col = "    let z = ".chars().count() as u32 + prefix.chars().count() as u32 + 1;
+        format!(
+            "{{\"id\":{},\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id,
+            root_json,
+            root_json,
+            jstr(text),
+            line,
+            col
+        )
+    };
+    let when_text = "fn main() {\n    let z = wh\n}\n";
+    let extend_text = "fn main() {\n    let z = ex\n}\n";
+    let with_text = "fn main() {\n    let z = with\n}\n";
+    let requests = [
+        req(1, "wh", when_text),
+        req(2, "ex", extend_text),
+        req(3, "with", with_text),
+    ];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    assert!(lines[0].contains("\"label\":\"when\""), "{}", lines[0]);
+    assert!(lines[1].contains("\"label\":\"extend\""), "{}", lines[1]);
+    assert!(lines[2].contains("\"label\":\"with\""), "{}", lines[2]);
+    assert!(!output.contains("\"label\":\"match\""), "{}", output);
+    assert!(!output.contains("\"label\":\"impl\""), "{}", output);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn analyzer_module_paths_work() {
     let dir = project(
         "analyzer_module_paths",
@@ -2905,7 +2953,7 @@ pub const ORIGIN_X: i32 = 0;
         def(1, 2, 16),  // `Point` in use -> user.fe struct Point
         def(2, 6, 17),  // `add` call -> user.fe fn add
         def(3, 6, 21),  // `p` usage -> local `p` declaration in root.fe
-        def(4, 6, 23),  // `p.sum()` -> user.fe impl method sum
+        def(4, 6, 23),  // `p.sum()` -> user.fe extend method sum
         def(5, 5, 13),  // `Point { .. }` -> user.fe struct Point
         def(6, 8, 15),  // `p.x` -> user.fe struct field x
         def(7, 7, 20),  // `Color::Rgb` -> user.fe enum variant Rgb
