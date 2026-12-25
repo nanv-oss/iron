@@ -7,8 +7,8 @@ process.
 ## Features
 
 - **Syntax highlighting** - keywords, primitive/C/built-in types, user types, functions, macro
-  definitions (`macro name`) and macro calls, attributes (`#[link]`, `#[no_mangle]`,
-  `#[volatile]`, `#[keep]`, ...), line/doc/block comments, strings with format placeholders,
+  definitions (`macro name`) and macro calls, attributes (`@link`, `@no_mangle`,
+  `@volatile`, `@keep`, ...), line/doc/block comments, strings with format placeholders,
   `c"..."` C strings, characters and lifetimes, numeric literals with bases and suffixes,
   operators.
 - **Hover** - inferred types for variables, parameters and pattern bindings; field types;
@@ -46,8 +46,8 @@ process.
   - `Iron: Build and Run` - `ironc --run`
   Commands run in an "Iron" terminal using the nearest `root.fe` above the active file and
   append configured module paths and build args.
-- **Snippets** - `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
-  `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
+- **Snippets** - `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `extend`, `extendwith`,
+  `when`, `closure`, `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
 - **Editing behavior** - bracket matching/auto-closing, `//` and `/* */` comment toggling,
   indentation rules, folding markers.
 

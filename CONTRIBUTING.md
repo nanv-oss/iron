@@ -15,7 +15,7 @@ behavior changes.
 | `compiler/src/module.rs` | Root-file module resolver, search paths, in-memory overrides and the embedded `STD_SOURCES` list. |
 | `compiler/src/types.rs` | Semantic types (`Ty`), `Copy`/drop predicates, type formatting. |
 | `compiler/src/checker.rs` | Declarations/imports, type resolution, monomorphization, body checking, moves/drop flags, NLL-style loans, reference/slice origins and lifetimes, TIR lowering and semantic info. |
-| `compiler/src/tir.rs` | Typed IR definitions, including ownership/drop and match metadata. |
+| `compiler/src/tir.rs` | Typed IR definitions, including ownership/drop and pattern-matching metadata. |
 | `compiler/src/ir.rs` | Per-file TIR serialization (`CACHE_MAGIC`), cache merge, dead/redundant-code optimization. |
 | `compiler/src/codegen.rs` | C backend: types, drop glue, vtables, collection helpers, `main`/test wrappers and runtime glue. |
 | `compiler/src/intel.rs` | Built-in type/member metadata used by hover, completion and signature help. |
@@ -191,6 +191,16 @@ Windows job.
    from Iron with `extern "C"`.
 4. Add e2e tests, including leak-check coverage for owned resources.
 5. Update the module table and notes in `IRONBOOK.md`, plus docs/README where relevant.
+
+### Syntax or keyword changes
+
+1. Update `token.rs`, `lexer.rs`, `parser.rs` and any affected AST lowering, including targeted
+   diagnostics for removed forms (for example `match` -> `when`, `impl` -> `extend`).
+2. Migrate `std/*.fe`, `examples/`, `benchmarks/iron/`, test fixtures and inline e2e source
+   strings; add parser/lexer tests for new syntax and legacy diagnostics.
+3. Update analyzer keyword/completion lists, linter assumptions, VS Code grammar and snippets.
+4. Update `IRONBOOK.md` (grammar reference and syntax-changes table) and sweep every markdown
+   code block for stale syntax.
 
 ### Analyzer, linter or VS Code changes
 

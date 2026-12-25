@@ -26,8 +26,9 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
 
 ## Highlights
 
-- **Language**: Rust-style `let`, `fn`, `struct`, `enum`, `impl`, traits, generics, `match`,
-  `?`, modules, closures, `defer`, `class` sugar and hygienic expression macros.
+- **Language**: Rust-inspired `let`/`mut`, `fn`, `struct`, `enum`, `extend ... with ...`, traits,
+  generics, `when`, `?`, modules, `fn` closures, `@` attributes, `defer`, `class` sugar and
+  hygienic expression macros.
 - **Types**: `String`/`&str`, `Vec<T>`, `HashMap<K, V>`, arrays, slices, tuples, references,
   raw pointers, function pointers, `Option`/`Result`, `dyn Trait`, `any`.
 - **Memory safety without a GC**: moves with per-place drop flags for conditional and partial

@@ -32,6 +32,7 @@ required for ordinary values.
    - [2.15 Dynamic typing with `any`](#215-dynamic-typing-with-any)
    - [2.16 Attributes](#216-attributes)
    - [2.17 User-defined macros](#217-user-defined-macros)
+   - [2.18 Syntax changes](#218-syntax-changes)
 3. [Ownership, memory safety and leak checking](#3-ownership-memory-safety-and-leak-checking)
 4. [C interoperability](#4-c-interoperability)
 5. [Standard library](#5-standard-library)
@@ -92,7 +93,7 @@ struct User {
     age: u32,
 }
 
-impl User {
+extend User {
     fn new(name: &str, age: u32) -> Self {
         Self { name: String::from(name), age }
     }
@@ -204,7 +205,7 @@ let result = {
 };
 ```
 
-Block-like expressions (`if`, `match`, `loop`, `while`, `for`, blocks) can be statements
+Block-like expressions (`if`, `when`, `loop`, `while`, `for`, blocks) can be statements
 without a trailing semicolon.
 
 ## 2.3 Variables, constants and mutability
@@ -323,20 +324,22 @@ connect("localhost");                      // default value evaluated at the cal
 - Functions without `-> T` return `()`.
 - `return` exits early; the trailing expression is the implicit return value.
 
-Closures and function values:
+Anonymous functions (closures) and function values:
 
 ```rust
-let add = |a: i32, b: i32| -> i32 { a + b };
-let square = |x: i32| x * x;          // return type inferred
+let add = fn(a: i32, b: i32) -> i32 { a + b };
+let square = fn(x: i32) { x * x };          // return type inferred
 
 fn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
 apply(square, 5);
 apply(add_one, 10);                   // named functions coerce to fn pointers
 ```
 
+Anonymous functions use the same `fn` keyword as named functions: `fn(params) -> Ret { body }`,
+with parameter and return types optional when they can be inferred. The body is always a block.
 Closures must be non-capturing (capturing closures are rejected with an error) and parameter
 types must be annotated when they cannot be inferred from context. Closures compile to C
-function pointers.
+function pointers; `move fn(...) { ... }` is accepted as a move-closure marker.
 
 ## 2.7 Structs, methods and classes
 
@@ -346,7 +349,7 @@ struct User {
     age: u32,
 }
 
-impl User {
+extend User {
     fn new(name: String, age: u32) -> Self { Self { name, age } }
     fn greet(&self) -> String { format!("Hello, {}!", self.name) }
     fn birthday(&mut self) { self.age += 1; }
@@ -356,8 +359,9 @@ let mut u = User::new(String::from("Alice"), 25);
 u.birthday();
 ```
 
-- `impl` blocks hold methods (`&self`, `&mut self`, `self`) and associated functions.
-- `Self { ... }` constructs the implementing type; field shorthand `Self { x, y }` works.
+- `extend` blocks hold methods (`&self`, `&mut self`, `self`) and associated functions;
+  trait extensions use `extend Type with Trait { ... }`.
+- `Self { ... }` constructs the extended type; field shorthand `Self { x, y }` works.
 - Field access and method calls auto-dereference references (`&T`, `&String`, ...).
 - Struct update syntax `User { name: ..., ..old }` takes the remaining fields from `old`,
   moving owned fields and dropping overridden fields of a consumed source. It is not allowed
@@ -367,7 +371,7 @@ u.birthday();
 
 ### Classes
 
-`class` is an ergonomic alternative that lowers to a struct plus an inherent impl block:
+`class` is an ergonomic alternative that lowers to a struct plus an inherent extend block:
 
 ```rust
 class Counter {
@@ -391,7 +395,7 @@ enum Shape {
 }
 
 fn area(shape: Shape) -> f64 {
-    match shape {
+    when shape {
         Shape::Empty => 0.0,
         Shape::Circle(r) => 3.14159 * r * r,
         Shape::Rect { width, height } => width * height,
@@ -410,10 +414,10 @@ Pattern forms:
 - or-patterns `1 | 2 | 3`, `Color::Red | Color::Blue`
 - guards: `n if n < 0 => ...`
 
-`match` must be exhaustive: every enum variant, both booleans, integers need `_`. Exhaustive
+`when` must be exhaustive: every enum variant, both booleans, integers need `_`. Exhaustive
 matching on an enum frees unbound owning fields automatically (see Chapter 3).
 
-`if let` and `while let` desugar to `match`/`loop`:
+`if let` and `while let` desugar to `when`/`loop`:
 
 ```rust
 if let Some(value) = maybe {
@@ -424,12 +428,12 @@ while let Some(n) = numbers.get(i) {
 }
 ```
 
-Matching an owned value moves it into the match (and cleans it up afterwards). Matching a
-reference (`match &value` or `match self`) borrows: non-`Copy` bindings become references to
-the matched fields, `Copy` bindings remain values, and the borrowed value is not dropped.
-Guards may bind non-`Copy` values and read/borrow them, but cannot move owned values. Owned
-matches on a type that implements `Drop` cannot move fields out in the pattern; match by
-reference or use wildcards so the value can be dropped normally.
+A `when` on an owned value moves it into the `when` (and cleans it up afterwards). A `when` on a
+reference (`when &value` or `when self`) borrows: non-`Copy` bindings become references to the
+matched fields, `Copy` bindings remain values, and the borrowed value is not dropped. Guards may
+bind non-`Copy` values and read/borrow them, but cannot move owned values. An owned `when` on a
+type that implements `Drop` cannot move fields out in the pattern; use a reference or wildcards
+so the value can be dropped normally.
 
 ## 2.9 Option, Result and `?`
 
@@ -472,7 +476,7 @@ struct Pair<A, B> {
     second: B,
 }
 
-impl<A, B> Pair<A, B> {
+extend<A, B> Pair<A, B> {
     fn new(first: A, second: B) -> Self { Self { first, second } }
     fn swap(self) -> Pair<B, A> {
         Pair { first: self.second, second: self.first }
@@ -499,7 +503,7 @@ trait Drawable {
     }
 }
 
-impl Drawable for Circle {
+extend Circle with Drawable {
     fn draw(&self) { println!("circle"); }
 }
 
@@ -507,12 +511,13 @@ fn render<T: Drawable>(shape: &T) { shape.draw(); }   // static dispatch
 fn show(shape: &dyn Drawable) { shape.draw(); }       // vtable dispatch
 ```
 
-- Generic bounds (`<T: Drawable + Clone>`) and `where` clauses are checked against impls.
+- Generic bounds (`<T: Drawable + Clone>`) and `where` clauses are checked against trait
+  extensions.
 - A `&Concrete` coerces to `&dyn Trait` through a generated vtable with thunks.
 - Recursive trait-method calls on `self` inside default methods are supported.
 - Built-in marker/derive traits recognized in bounds: `Send`, `Sync`, `Copy`, `Clone`,
   `Debug`, `Display`, `Default`, `PartialEq`, `Eq`, `Hash`, `Sized` (they act as bounds and do
-  not generate methods). `Drop` is special: `impl Drop for T { fn drop(&mut self) { ... } }`
+  not generate methods). `Drop` is special: `extend T with Drop { fn drop(&mut self) { ... } }`
   registers a custom destructor invoked before fields are dropped (see Chapter 3).
 - Trait objects do not support associated types or generic methods; a by-value `self` method
   makes a trait non-object-safe.
@@ -580,7 +585,7 @@ iteration. `&Vec<T>` and `&[T; N]` coerce to `&[T]` in arguments and returns.
 - `while` loops, `loop` with `break`/`continue` (loop values via `break value` are not
   supported yet).
 - `for` over ranges, `Vec`, arrays, slices, and references to collections.
-- `match` expressions/statements.
+- `when` expressions/statements.
 
 ### Deferred cleanup (`defer`)
 
@@ -640,7 +645,7 @@ Operator precedence, highest to lowest:
 
 ```rust
 fn describe(value: any) -> String {
-    match value {
+    when value {
         any::Int(n) => format!("int {}", n),
         any::Float(f) => format!("float {}", f),
         any::Bool(b) => format!("bool {}", b),
@@ -666,19 +671,36 @@ println!("{:?}", value);  // Bool(true)
 
 ## 2.16 Attributes
 
+Attributes use `@name` or `@name(args)` and apply to the following item or binding:
+
+```rust
+@test
+fn addition_works() {
+    assert_eq!(2 + 2, 4);
+}
+
+@link("user32")
+@no_mangle
+fn platform_entry() {}
+```
+
 | Attribute | Meaning |
 | --- | --- |
-| `#[test]` | Marks a test function for `ironc test` |
-| `#[link("lib")]` | Links a native library (same as `-l`) |
-| `#[no_mangle]` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
-| `#[derive(...)]` | Parsed; derive generation is not implemented |
-| `#[repr(C)]`, `#[repr(packed)]` | Parsed; structs already use C layout, packing is not implemented |
-| `#[volatile]` / `#[keep]` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
+| `@test` | Marks a test function for `ironc test` |
+| `@link("lib")` | Links a native library (same as `-l`) |
+| `@no_mangle` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
+| `@derive(...)` | Parsed; derive generation is not implemented |
+| `@repr(C)`, `@repr(packed)` | Parsed; structs already use C layout, packing is not implemented |
+| `@volatile` / `@keep` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
 
 Unreferenced functions, structs/enums and pure local `let` bindings are removed from the
 optimized IR before code generation (see [Chapter 7](#7-compiler-architecture)). Mark a
-function, struct/enum, or local binding `#[volatile]` (or its alias `#[keep]`) to keep it as a
+function, struct/enum, or local binding `@volatile` (or its alias `@keep`) to keep it as a
 reachability root or prevent an unused local from being eliminated.
+
+Attributes cannot be written with the old `#[...]` form; the compiler reports a targeted
+migration error. Attribute arguments use `(...)`, strings, integers, identifiers, paths and
+`key = value` pairs.
 
 `unsafe { ... }` blocks are parsed and lowered as an explicit boundary marker for foreign or
 raw-pointer code; they do not currently disable or enable ownership/borrow checks. Raw pointer
@@ -761,6 +783,26 @@ fn main() {
 Macros are expression-level in this version: there are no token-tree/pattern-matching
 `macro_rules!` macros, derive macros, attribute macros or macro-generating items.
 
+## 2.18 Syntax changes
+
+Iron's syntax uses `when` for pattern matching, `extend` for method and trait blocks, `@` for
+attributes, and `fn` for anonymous functions. Bindings still use `let`/`mut`, statements still
+end in `;`, and braces remain explicit.
+
+| Earlier syntax | Current syntax |
+| --- | --- |
+| `match value { ... }` | `when value { ... }` |
+| `impl Type { ... }` | `extend Type { ... }` |
+| `impl Trait for Type { ... }` | `extend Type with Trait { ... }` |
+| `#[test]`, `#[link("user32")]` | `@test`, `@link("user32")` |
+| bar-delimited closure, expression body | `fn(x: i32) { x * x }` |
+| bar-delimited closure with return type | `fn(x: i32) -> i32 { x + 1 }` |
+
+Old closures were written `|params| expr` or `|params| -> T { ... }`; the current form is
+`fn(params) -> T { body }`. The compiler reports targeted errors for `match`, `impl`, `#[...]`
+and bar-delimited closures instead of silently accepting the old forms. Closures now always
+use a block body, matching named functions.
+
 ---
 
 # 3. Ownership, memory safety and leak checking
@@ -781,14 +823,14 @@ A type is **owning** (needs a destructor) if it is, or contains:
 | tuple / array | elements | drop each element |
 | struct | fields | drop fields in order |
 | enum | active variant | switch on tag, drop active variant fields |
-| struct/enum with `impl Drop` | custom destructor | call `drop(&mut self)`, then drop fields |
+| struct/enum with custom `Drop` | custom destructor | call `drop(&mut self)`, then drop fields |
 
 `Copy` types include primitives (`i*`, `u*`, `f*`, `bool`, `char`, `()` and `!`), `&str`,
 references (`&T`, `&mut T`), raw pointers, function pointers, `&dyn Trait`, slices and other
 borrowed views (such as `&[T]`), and tuples, arrays, structs and enums whose fields are all
-`Copy` and which have no custom `Drop` impl. Copying a reference or slice copies only the
+`Copy` and which have no custom `Drop` implementation. Copying a reference or slice copies only the
 borrowed view; it does not extend the lifetime of the data it points to. `String`, `Vec<T>`,
-`HashMap<K, V>`, `any`, and every type with a `Drop` impl are owning and not `Copy`.
+`HashMap<K, V>`, `any`, and every type with a `Drop` implementation are owning and not `Copy`.
 
 Custom destructors are declared with the built-in `Drop` trait:
 
@@ -797,16 +839,16 @@ struct Buffer {
     data: String,
 }
 
-impl Drop for Buffer {
+extend Buffer with Drop {
     fn drop(&mut self) {
         println!("releasing {}", self.data);
     }
 }
 ```
 
-A type with a `Drop` impl is always owning and never `Copy`, even if all fields are `Copy`.
+A type with a `Drop` implementation is always owning and never `Copy`, even if all fields are `Copy`.
 `Drop::drop` must be a non-generic method with the signature `fn drop(&mut self)` returning
-`()`, and a type may have at most one `Drop` impl. The custom method runs before the fields are
+`()`, and a type may have at most one `Drop` implementation. The custom method runs before the fields are
 dropped automatically. It cannot be called directly (`value.drop()` is rejected); use the
 explicit `drop(value)` function described below.
 
@@ -819,7 +861,7 @@ Using a non-`Copy` value in an owning position **moves** it:
 - returning `a` (explicitly or as tail expression)
 - assigning `a` to an existing variable (the old value is dropped first)
 - constructing a struct/enum/tuple/array with `a`, `vec![a]`, `v.push(a)`, `map.insert(k, v)`
-- the scrutinee of `match a { ... }` (matching `&a`/`self` borrows instead)
+- the scrutinee of `when a { ... }` (matching `&a`/`self` borrows instead)
 - destructuring `let (x, y) = pair;`
 
 For a local variable (or field/tuple subplace of a local), a move:
@@ -834,7 +876,7 @@ For a local variable (or field/tuple subplace of a local), a move:
 
 Each owning local has per-place runtime drop flags (`_alive_*`). Moving a field clears only
 that field's flag, so remaining fields still drop normally. Conditional moves inside `if`,
-loop or match arms also update flags at runtime; a value moved on only one path is tracked as
+loop or `when` arms also update flags at runtime; a value moved on only one path is tracked as
 possibly moved and cannot be used unconditionally afterwards. Reassignment
 (`x = new_value;` or `user.name = new_name;`) reinitializes the place and re-arms its drop
 flags. Dropping a partially moved aggregate skips moved fields, including fields with custom
@@ -891,7 +933,7 @@ arguments in hidden droppable locals:
 
 Drops emit in reverse declaration order for each lexical scope:
 
-- **Blocks**: function bodies, `if`/`else` branches, match arm bodies, loop bodies, nested
+- **Blocks**: function bodies, `if`/`else` branches, `when` arm bodies, loop bodies, nested
   blocks — locals declared in a block are dropped at its end.
 - **Deferred actions**: `defer` bodies run in reverse registration order at function or
   closure exit and on `return`, before automatic drops of local variables.
@@ -901,7 +943,7 @@ Drops emit in reverse declaration order for each lexical scope:
   body, then jump.
 - **`return`**: evaluate the return value into a temporary, drop all active scopes (inner
   blocks, loops, parameters and body locals), then return the temporary.
-- **`match`**: an owned scrutinee is copied into a hidden subject with per-field drop flags.
+- **`when`**: an owned scrutinee is copied into a hidden subject with per-field drop flags.
   Arm bindings move fields out and clear their flags; guard expressions may move owned values
   (cleanup after the guard runs only when the guard succeeds); bindings are dropped at arm
   end; after the arms, the subject is dropped, freeing fields not moved by the pattern.
@@ -915,7 +957,7 @@ Drops emit in reverse declaration order for each lexical scope:
 - **Borrowed temporaries**: owned temporaries passed by reference (format arguments, `&expr`,
   borrowed receivers, temporary map keys, temporary method receivers) are kept in hidden
   droppable locals and released at scope exit.
-- **Custom destructors**: drop glue calls a type's `impl Drop::drop(&mut self)` method first,
+- **Custom destructors**: drop glue calls a type's `Drop::drop(&mut self)` method first,
   then drops its remaining fields (or active enum variant fields) according to per-field drop
   flags. Owned patterns may move fields out of a `Drop` type; moved fields are skipped and
   the destructor observes zeroed storage for them.
@@ -1046,8 +1088,8 @@ invalid/double frees are unchecked.
 
 - Destructors do not run during a panic: panics abort without unwinding. Use `Result` for
   recoverable errors; abort-on-panic is intentional.
-- Struct update syntax (`..base`) is not allowed on types that implement `Drop`; match/owned
-  patterns with moved fields are tracked with drop flags.
+- Struct update syntax (`..base`) is not allowed on types that implement `Drop`; owned
+  `when` patterns with moved fields are tracked with drop flags.
 - `&mut dyn Trait` mutability is not tracked precisely.
 - NLL early release is conservative inside loop bodies (loans survive the loop back-edge).
 - `any` is linear (not `Copy`); pass `&any` to inspect.
@@ -1154,7 +1196,7 @@ extern "C" fn iron_square(n: c_longlong) -> c_longlong {
 ```
 
 Exported functions keep their source name, get external linkage (no `static`), and are
-callable from Iron normally. `#[no_mangle]` only disables C name mangling; without
+callable from Iron normally. `@no_mangle` only disables C name mangling; without
 `extern "C" fn` the function stays internal to the generated C file and is not exported.
 Generic functions cannot be exported. Use C-compatible parameter and return types.
 
@@ -1230,7 +1272,7 @@ native artifacts incrementally.
 ## 4.5 Linking native libraries
 
 ```rust
-#[link("user32")]        // library attribute
+@link("user32")        // library attribute
 fn main() { /* ... */ }
 ```
 
@@ -1241,7 +1283,7 @@ ironc root.fe -l sqlite3 -L path/to/lib --run
 - `-l, --link-lib <NAME>` passes `-lNAME` to gcc/clang and `NAME.lib` (or the exact file for
   `.lib`/`.a`/`.so`) to MSVC.
 - `-L, --link-path <DIR>` adds a library search directory.
-- `#[link("name")]` attributes merge with `-l` flags.
+- `@link("name")` attributes merge with `-l` flags.
 
 ## 4.6 Limits
 
@@ -1591,10 +1633,10 @@ directories). Options: `--deny <LINT>` (promote to error, exit 1), `--allow <LIN
 
 | Code | Severity | Reports |
 | --- | --- | --- |
-| `unused_variable` | warning | Unused `let`/match/closure binding or parameter (names starting with `_` exempt) |
+| `unused_variable` | warning | Unused `let`/`when`/closure binding or parameter (names starting with `_` exempt) |
 | `unused_mut` | warning | `mut` binding never mutated (writes, `&mut`, mutating methods and user methods with `&mut self` count; read-only methods do not) |
 | `unused_import` | warning | `use` import whose name is never referenced (globs not checked) |
-| `unused_function` | warning | Private free function never called or used as a value (`main`, `#[test]`, exported and methods exempt) |
+| `unused_function` | warning | Private free function never called or used as a value (`main`, `@test`, exported and methods exempt) |
 | `unreachable_code` | warning | Statement after `return`/`break`/`continue` or `panic!` in a block |
 | `non_snake_case` | warning | Functions, methods, fields, modules, macros with non-snake_case names |
 | `non_camel_case_types` | warning | Structs, enums, variants, traits, aliases, classes or generic parameters not CamelCase |
@@ -1608,8 +1650,8 @@ JSON output item:
 ```
 
 The linter recognizes enum variants parsed as bindings (`None` is not reported as an unused
-variable), function values passed as arguments, methods inside `impl`/trait/class blocks,
-shorthand struct patterns, exported functions and `#[test]` functions. Method receivers are
+variable), function values passed as arguments, methods inside `extend`/trait/class blocks,
+shorthand struct patterns, exported functions and `@test` functions. Method receivers are
 pre-scanned across the file: calls to `&self` / value-receiver methods and read-only built-in
 methods mark the receiver as used but not mutated, while `&mut self` and mutating built-in
 methods mark the root local as mutated (including field/index receivers and assignment
@@ -1621,12 +1663,12 @@ Exit codes: `0` no errors, `1` an error-level finding or a file that failed to p
 ## 6.4 Test runner
 
 ```rust
-#[test]
+@test
 fn addition_works() {
     assert_eq!(2 + 2, 4);
 }
 
-#[test]
+@test
 fn strings_work() {
     let name = String::from("Iron");
     assert_eq!(name, "Iron");
@@ -1637,7 +1679,7 @@ fn strings_work() {
 ironc test tests.fe
 ```
 
-`ironc test` builds a dispatcher `main` and runs each `#[test]` in its own process, printing
+`ironc test` builds a dispatcher `main` and runs each `@test` in its own process, printing
 `PASS`/`FAIL` lines and a summary (`N passed, M failed`; exit code 1 on failure). Test
 functions take no parameters and return `()`. A panicking test does not stop the others.
 
@@ -1708,8 +1750,8 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
   (`ironc --release`), **Build and Run** (`ironc --run`). Compiler commands run in an "Iron"
   terminal using the nearest `root.fe` above the active file and append configured
   `modulePaths` and `buildArgs`.
-- **Snippets**: `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `impl`, `implfor`, `match`,
-  `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
+- **Snippets**: `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `extend`, `extendwith`,
+  `when`, `closure`, `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
 - **Editing**: bracket matching/auto-closing, `//` and `/* */` comment toggle, indentation,
   folding markers.
 
@@ -1775,7 +1817,7 @@ IR cache + merge  (ir.rs)   <- build/<mode>/.iron-cache/ir/*.ir (source + config
    |   split per file, reuse unchanged cached units, merge into one Program
    v
 IR optimizer      (ir.rs)   -> dead-code elimination + redundant-code elimination
-   |                            (#[volatile] / #[keep] roots and kept locals are preserved)
+   |                            (@volatile / @keep roots and kept locals are preserved)
    v
 C code generator  (codegen.rs) -> types, drop glue, vtables, collection helpers, functions
    |
@@ -1786,8 +1828,10 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
 - **Lexer**: hand-written, spans with 1-based lines and character columns; nested comments,
   numeric bases/suffixes, `c"..."` literals, lifetimes vs chars.
 - **Parser**: recursive descent with Pratt expressions; `if let`/`while let` desugar to
-  `match`/`loop`; `extern "C" {}` blocks, `extern "C" fn` definitions, `class` blocks,
-  `macro name(params) { body }` items, attributes.
+  `when`/`loop`; `when` expressions, `extend`/`extend ... with ...` blocks, `@` attributes,
+  `fn(...) { ... }` closures, `extern "C" {}` blocks, `extern "C" fn` definitions, `class`
+  blocks and `macro name(params) { body }` items. Old `match`, `impl`, `#[...]` and `|...|`
+  forms produce targeted migration diagnostics.
 - **Module resolver**: root-file model, `name.fe` / `name/mod.fe` candidates in declaring
   dir + search paths, duplicate/circular detection, embedded `std` modules, in-memory
   overrides for the analyzer server. Module nodes keep their source text for editor tooling.
@@ -1805,7 +1849,7 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   info even on error.
 - **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, ForgetPlace, Assign, If, While, Loop,
   ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}` plus an internal
-  `Keep` marker for `#[volatile]` locals that is removed after optimization. Built-in
+  `Keep` marker for `@volatile` locals that is removed after optimization. Built-in
   operations have dedicated `TExpr` variants. Every function, struct/enum, extern and global
   records its originating source unit, and the IR is serializable for per-file caching.
 - **IR cache and optimizer** (`ir.rs`): splits TIR into per-file units stored as
@@ -1816,19 +1860,19 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   merge and optimize the cached units (reusing generated C when present). The optimizer performs:
   - **dead-code elimination**: unreachable functions, structs/enums (including their trait
     tables and drop methods), globals and unused trait definitions are removed based on
-    reachability from `main`, `#[test]` functions (in test builds), exported/no-mangle
-    functions and `#[volatile]` / `#[keep]` items;
+    reachability from `main`, `@test` functions (in test builds), exported/no-mangle
+    functions and `@volatile` / `@keep` items;
   - **redundant-code elimination**: statements after a terminator are dropped, constant
     `if`/`while` conditions and constant integer/boolean/char unary and binary expressions are
     folded (only when the result is exactly representable in its type), empty unit
     expressions are removed, and unused pure local bindings are removed unless named by
-    `#[volatile]` / `#[keep]` or owning values with possible destructors.
+    `@volatile` / `@keep` or owning values with possible destructors.
 - **C backend**: emits the required runtime/standard C headers, type definitions in dependency order
   (structs, enums, Vec, slices, arrays, tuples, HashMap, trait-object vtables), Vec/HashMap and
   hash/eq helpers, extern prototypes, globals, function prototypes, generated helpers (drop
   glue `iron_glue_drop_<type>`, formatting/debug helpers, vtable thunks/tables, slice casts),
   function bodies, `main` wrapper (or test dispatcher). Owns the drop-scope stack, loop exit
-  drops, match subject cleanup, assignment drops and `break`/`continue`/`return` unwinding.
+  drops, `when` subject cleanup, assignment drops and `break`/`continue`/`return` unwinding.
   Release optimizations: macOS/Linux `-O3 -flto`, MSVC `/O2 /GL` + `/LTCG`; inlined Vec push
   capacity check, pointer-based Vec index, no dead unit statements.
 - **Runtime (`ironrt`)**: `memory.c` (allocator + vector growth + optional leak tracking under
@@ -1855,7 +1899,7 @@ the checker, merges and optimizes the IR, optionally emits optimized TIR, genera
 the C toolchain (MSVC located via `vswhere` with a generated `compile.bat` calling
 `vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object/library
 to its final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps
-and per-file cache hits/misses. `#[link]`/`-l`/`-L` are forwarded. `--emit-obj` compiles
+and per-file cache hits/misses. `@link`/`-l`/`-L` are forwarded. `--emit-obj` compiles
 generated C only to an object (no `main`, no runtime). `--library static|shared` builds an
 archive or shared library with the runtime compiled in (`cl /LD`/`lib` on MSVC, `cc -shared`
 and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
@@ -1871,12 +1915,12 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   pointers, fn pointers, Option/Result, `?`, generics with monomorphization, traits (bounds,
   default methods, `dyn Trait` vtables), `any` (tagged, owned, matchable), `class` sugar.
 - Ownership: moves with reset, per-place runtime drop flags for conditional/partial moves
-  (including fields with custom `Drop` impls), customized drop ordering with custom `Drop`
-  impls executing before remaining field drops, explicit `drop(x)` / `std::mem::drop(x)`,
+  (including fields with custom `Drop` implementations), customized drop ordering with custom
+  `Drop` methods executing before remaining field drops, explicit `drop(x)` / `std::mem::drop(x)`,
   immediate cleanup of discarded owning results and borrowed temporaries, guards that can
   move owned values, borrowed matches binding non-`Copy` fields by reference, owned patterns
   moving fields out of `Drop` types, owned-field struct update, generated drop glue, drops on
-  scope/loop/return/break/continue/assignment/match cleanup, `--leak-check` runtime tracking
+  scope/loop/return/break/continue/assignment/`when` cleanup, `--leak-check` runtime tracking
   for runtime and direct `std::mem::alloc` blocks, invalid/double-free detection under
   leak checking, leak-check e2e tests and all examples clean. Raw `std::mem::alloc/free`
   blocks are unchecked and caller-managed outside leak-check instrumentation.
@@ -1888,7 +1932,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 - Control flow: `defer` actions run in LIFO order at function/closure exit (including early
   returns), with deferred actions in functions and closures.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
-  `...` functions, `extern "C" fn` exports (`#[no_mangle]` disables mangling only), `--emit-obj` verified
+  `...` functions, `extern "C" fn` exports (`@no_mangle` disables mangling only), `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, benchmarks, analyzer server
   (hover/completion/signature/definition model + patched completion), VS Code extension with
@@ -1902,7 +1946,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   unreachable-statement and unused-local elimination.
 - Incremental compilation and optimization: per-file TIR cache with source/config
   fingerprints, IR merge before codegen, dead-code elimination for unreferenced
-  functions/types/globals/traits with `#[volatile]` / `#[keep]` roots, redundant-code
+  functions/types/globals/traits with `@volatile` / `@keep` roots, redundant-code
   elimination (unreachable statements, constant branches, unused pure locals), and a
   progress tree showing cache hits/misses.
 - Docs: this book.

@@ -219,12 +219,13 @@ back when you know the exact behavior you want.
 
 Iron tries to keep ceremony low:
 
-- familiar Rust-style syntax without requiring a framework to get started;
+- familiar `let`/`mut` bindings and semicolons with Iron's own `when`, `extend`, `@`
+  attributes and `fn` closures, without requiring a framework to get started;
 - a root-file module model that works with the compiler directly;
 - named arguments and default parameters where they clarify call sites;
 - pattern matching, `Option`/`Result`, and `?` for direct control flow;
 - macros for repetitive expression-level constructs;
-- `class` sugar and plain structs/`impl` blocks when you want either style;
+- `class` sugar and plain structs/`extend` blocks when you want either style;
 - concise standard modules and a standard library written in Iron itself.
 
 When you need to go lower, Iron gives you explicit tools instead of a lecture:
@@ -289,7 +290,7 @@ the compiler you are using.
 System libraries are different: an operating system's libraries are part of the target
 platform. Using Win32, POSIX, or another platform API is using the machine's contract, not
 smuggling an opaque project dependency into the source tree. Calling platform APIs through
-`extern "C"` and `#[link("...")]` is explicit and local.
+`extern "C"` and `@link("...")` is explicit and local.
 
 The ideal is simple: if it is part of the project, it is source you build. If it is part of the
 target platform, it is part of the environment you target. Nothing in between should be an
