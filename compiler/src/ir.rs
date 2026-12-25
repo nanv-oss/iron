@@ -700,6 +700,12 @@ impl Refs {
                     self.expr(c);
                 }
             }
+            TExprKind::DerivedClone { value } => self.expr(value),
+            TExprKind::DerivedDefault { ty } => self.ty(ty),
+            TExprKind::DerivedEq { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
             TExprKind::Unary { expr, .. } => self.expr(expr),
             TExprKind::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
@@ -1446,11 +1452,16 @@ fn collect_expr_names(expr: &TExpr, used: &mut HashSet<String>) {
         TExprKind::Var(name) => {
             used.insert(name.clone());
         }
-        TExprKind::EnvField { .. } | TExprKind::FnRef { .. } => {}
+        TExprKind::EnvField { .. } | TExprKind::FnRef { .. } | TExprKind::DerivedDefault { .. } => {}
         TExprKind::ClosureLit { captures, .. } => {
             for c in captures {
                 collect_expr_names(c, used);
             }
+        }
+        TExprKind::DerivedClone { value } => collect_expr_names(value, used),
+        TExprKind::DerivedEq { lhs, rhs, .. } => {
+            collect_expr_names(lhs, used);
+            collect_expr_names(rhs, used);
         }
         TExprKind::Unary { expr, .. } => collect_expr_names(expr, used),
         TExprKind::Binary { lhs, rhs, .. } => {

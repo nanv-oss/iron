@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use crate::token::Span;
+use crate::token::{Span, TokenKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -228,6 +228,7 @@ pub enum ExprKind {
         path: Path,
         args: Vec<Expr>,
         delimiter: Delim,
+        tokens: Vec<MacroTree>,
     },
     Closure {
         params: Vec<ClosureParam>,
@@ -436,6 +437,7 @@ impl Item {
             ItemKind::TypeAlias(t) => Some(&t.name),
             ItemKind::Class(c) => Some(&c.name),
             ItemKind::Macro(m) => Some(&m.name),
+            ItemKind::MacroRules(m) => Some(&m.name),
             _ => None,
         }
     }
@@ -455,6 +457,7 @@ pub enum ItemKind {
     ExternBlock(ExternBlock),
     Class(ClassDecl),
     Macro(MacroDecl),
+    MacroRules(MacroRulesDecl),
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +625,26 @@ pub struct MacroDecl {
     pub name: Ident,
     pub params: Vec<Ident>,
     pub body: Block,
+}
+
+/// A raw token tree used by `macro_rules!`-style macros.
+#[derive(Debug, Clone)]
+pub enum MacroTree {
+    Token(TokenKind, Span),
+    Group(Delim, Vec<MacroTree>, Span),
+}
+
+#[derive(Debug, Clone)]
+pub struct MacroRule {
+    pub pattern: MacroTree,
+    pub template: MacroTree,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MacroRulesDecl {
+    pub name: Ident,
+    pub rules: Vec<MacroRule>,
 }
 
 /// A Python-inspired class: fields plus methods in one declaration. It is

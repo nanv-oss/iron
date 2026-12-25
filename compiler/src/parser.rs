@@ -11,6 +11,19 @@ pub fn parse_source(src: &str) -> Result<Vec<Item>> {
     Parser::new(tokens).parse_file()
 }
 
+/// Parse a token stream produced by macro expansion as a single expression.
+pub fn parse_expr_tokens(tokens: Vec<Token>) -> Result<Expr> {
+    let mut parser = Parser::new(tokens);
+    let expr = parser.parse_expr()?;
+    if !parser.at_eof() {
+        return parser.error(format!(
+            "unexpected token after macro expansion: {}",
+            parser.peek().describe()
+        ));
+    }
+    Ok(expr)
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -361,6 +374,10 @@ impl Parser {
                 self.bump();
                 ItemKind::Macro(self.parse_macro_decl()?)
             }
+            TokenKind::KwMacroRules => {
+                self.bump();
+                ItemKind::MacroRules(self.parse_macro_rules_decl()?)
+            }
             other => {
                 return self.error(format!("expected item, found {}", other.describe()));
             }
@@ -419,6 +436,53 @@ impl Parser {
             params,
             body,
         })
+    }
+
+    fn parse_macro_rules_decl(&mut self) -> Result<MacroRulesDecl> {
+        self.expect(&TokenKind::Bang)?;
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut rules = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let start = self.peek_span();
+            let pattern = self.parse_macro_tree()?;
+            self.expect(&TokenKind::FatArrow)?;
+            let template = self.parse_macro_tree()?;
+            let end = self.tokens[self.pos.saturating_sub(1)].span;
+            let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
+            rules.push(MacroRule {
+                pattern,
+                template,
+                span: start.join(end),
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(MacroRulesDecl { name, rules })
+    }
+
+    fn parse_macro_tree(&mut self) -> Result<MacroTree> {
+        let token = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
+        let close = match token.kind {
+            TokenKind::LParen => Some((Delim::Paren, TokenKind::RParen)),
+            TokenKind::LBracket => Some((Delim::Bracket, TokenKind::RBracket)),
+            TokenKind::LBrace => Some((Delim::Brace, TokenKind::RBrace)),
+            TokenKind::Eof => {
+                return self.error("unexpected end of file in macro token tree");
+            }
+            _ => None,
+        };
+        if let Some((delim, close_kind)) = close {
+            let start = self.bump().span;
+            let mut children = Vec::new();
+            while !self.at(&close_kind) && !self.at_eof() {
+                children.push(self.parse_macro_tree()?);
+            }
+            let end = self.expect(&close_kind)?.span;
+            Ok(MacroTree::Group(delim, children, start.join(end)))
+        } else {
+            let t = self.bump();
+            Ok(MacroTree::Token(t.kind, t.span))
+        }
     }
 
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
@@ -1212,6 +1276,7 @@ impl Parser {
                 | TokenKind::KwExtern
                 | TokenKind::KwClass
                 | TokenKind::KwMacro
+                | TokenKind::KwMacroRules
                 | TokenKind::At
         ) || (matches!(self.peek(), TokenKind::KwAsync | TokenKind::KwUnsafe | TokenKind::KwComptime)
             && matches!(self.peek_at(1), TokenKind::KwFn))
@@ -2011,13 +2076,14 @@ impl Parser {
                 let path = self.parse_path()?;
                 if self.at(&TokenKind::Bang) {
                     self.bump();
-                    let (delimiter, args) = self.parse_macro_args()?;
+                    let (delimiter, args, tokens) = self.parse_macro_args()?;
                     let end = self.tokens[self.pos - 1].span;
                     Ok(Expr {
                         kind: ExprKind::MacroCall {
                             path,
                             args,
                             delimiter,
+                            tokens,
                         },
                         span: start.join(end),
                     })
@@ -2265,7 +2331,7 @@ impl Parser {
         })
     }
 
-    fn parse_macro_args(&mut self) -> Result<(Delim, Vec<Expr>)> {
+    fn parse_macro_args(&mut self) -> Result<(Delim, Vec<Expr>, Vec<MacroTree>)> {
         let (delim, close) = match self.peek() {
             TokenKind::LParen => (Delim::Paren, TokenKind::RParen),
             TokenKind::LBracket => (Delim::Bracket, TokenKind::RBracket),
@@ -2278,15 +2344,29 @@ impl Parser {
             }
         };
         self.bump();
-        let mut args = Vec::new();
-        while !self.at(&close) && !self.at_eof() {
-            args.push(self.parse_expr()?);
-            if !self.eat(&TokenKind::Comma) {
-                break;
+        let raw_start = self.pos;
+        let parsed = (|| -> Result<Vec<Expr>> {
+            let mut args = Vec::new();
+            while !self.at(&close) && !self.at_eof() {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
+            self.expect(&close)?;
+            Ok(args)
+        })();
+        let args = match parsed {
+            Ok(args) => args,
+            Err(_) => Vec::new(),
+        };
+        self.pos = raw_start;
+        let mut tokens = Vec::new();
+        while !self.at(&close) && !self.at_eof() {
+            tokens.push(self.parse_macro_tree()?);
         }
         self.expect(&close)?;
-        Ok((delim, args))
+        Ok((delim, args, tokens))
     }
 
     fn parse_closure(&mut self, start: Span) -> Result<Expr> {

@@ -57,6 +57,7 @@ impl Lexer {
             '@' => self.single(At),
             '~' => self.single(Tilde),
             '#' => self.single(Hash),
+            '$' => self.single(Dollar),
             '?' => self.single(Question),
             ':' => {
                 self.bump();
@@ -661,6 +662,7 @@ fn keyword(name: &str) -> Option<TokenKind> {
         "extern" => KwExtern,
         "dyn" => KwDyn,
         "macro" => KwMacro,
+        "macro_rules" => KwMacroRules,
         "_" => Underscore,
         _ => return None,
     })

@@ -376,6 +376,17 @@ pub enum TExprKind {
         thunk: String,
         captures: Vec<TExpr>,
     },
+    DerivedClone {
+        value: Box<TExpr>,
+    },
+    DerivedDefault {
+        ty: Ty,
+    },
+    DerivedEq {
+        lhs: Box<TExpr>,
+        rhs: Box<TExpr>,
+        negate: bool,
+    },
     Unary {
         op: UnOp,
         expr: Box<TExpr>,

@@ -359,6 +359,64 @@ fn public_extern_declarations_import_from_modules() {
 }
 
 #[test]
+fn derive_macros_run() {
+    expect_run_leak_check(
+        "derive_macros",
+        &[(
+            "root.fe",
+            r#"
+@derive(Debug, Clone, Default, PartialEq, Eq, Hash)
+struct Point {
+    x: i32,
+    y: i32,
+    name: String,
+    tags: Vec<i32>,
+}
+
+@derive(Debug, Clone, PartialEq, Eq)
+enum Color {
+    Red,
+    Rgb(i32, i32, i32),
+}
+
+fn main() {
+    let p = Point {
+        x: 1,
+        y: 2,
+        name: String::from("origin"),
+        tags: vec![3, 4],
+    };
+    let q = p.clone();
+    println!("clone_eq={}", p == q);
+    let other = Point {
+        x: 9,
+        y: 2,
+        name: String::from("origin"),
+        tags: vec![3, 4],
+    };
+    println!("clone_ne={}", p != other);
+    let d = Point::default();
+    println!("default={} {} {}", d.x, d.y, d.name.len());
+    let red = Color::Red;
+    let rgb = Color::Rgb(1, 2, 3);
+    println!("color_eq={}", red == red.clone());
+    println!("color_ne={}", red != rgb.clone());
+    println!("debug={:?}", p);
+}
+"#,
+        )],
+        &[
+            "clone_eq=true",
+            "clone_ne=true",
+            "default=0 0 0",
+            "color_eq=true",
+            "color_ne=true",
+            "Point { x: 1, y: 2, name: \"origin\", tags: [3, 4] }",
+        ],
+    );
+}
+
+#[test]
 fn debug_formatting() {
     expect_run(
         "debug",
@@ -2546,6 +2604,43 @@ pub mod inner {
             ),
         ],
         "15 61 62",
+    );
+}
+
+#[test]
+fn macro_rules_token_tree_macros_run() {
+    expect_run_leak_check(
+        "macro_rules",
+        &[(
+            "root.fe",
+            r#"
+macro_rules! square {
+    ($x:expr) => { $x * $x };
+}
+
+macro_rules! add {
+    ($a:expr, $b:expr) => { $a + $b };
+}
+
+macro_rules! pick {
+    (zero) => { 10 };
+    ($x:expr) => { $x + 1 };
+}
+
+macro_rules! pair_sum {
+    (($a:expr, $b:expr)) => { $a + $b };
+}
+
+fn main() {
+    println!("{}", square!(3 + 1));
+    println!("{}", add!(2, 5));
+    println!("{}", pick!(zero));
+    println!("{}", pick!(4));
+    println!("{}", pair_sum!((6, 7)));
+}
+"#,
+        )],
+        &["16", "7", "10", "5", "13"],
     );
 }
 

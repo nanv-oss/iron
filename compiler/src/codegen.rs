@@ -2152,6 +2152,25 @@ impl<'a> Codegen<'a> {
             TExprKind::ClosureLit { thunk, captures } => {
                 self.emit_closure_lit(thunk, captures)?
             }
+            TExprKind::DerivedClone { value } => {
+                let helper = self.emit_clone_helper(&expr.ty)?;
+                let v = self.emit_expr(value)?;
+                format!("{}({})", helper, v)
+            }
+            TExprKind::DerivedDefault { ty } => {
+                let helper = self.emit_default_helper(ty)?;
+                format!("{}()", helper)
+            }
+            TExprKind::DerivedEq { lhs, rhs, negate } => {
+                let helper = self.emit_eq_helper(&lhs.ty)?;
+                let l = self.emit_expr(lhs)?;
+                let r = self.emit_expr(rhs)?;
+                if *negate {
+                    format!("!{}({}, {})", helper, l, r)
+                } else {
+                    format!("{}({}, {})", helper, l, r)
+                }
+            }
             TExprKind::Unary { op, expr: inner } => {
                 let e = self.emit_expr(inner)?;
                 match op {
@@ -2666,6 +2685,205 @@ impl<'a> Codegen<'a> {
         };
         self.helpers.push(body);
         self.indirect_calls.insert(key, name.clone());
+        Ok(name)
+    }
+
+    fn emit_clone_helper(&mut self, ty: &Ty) -> Result<String> {
+        let key = format!("clone:{}", ty);
+        let name = format!("iron_clone_{}", sanitize_ident(&c_type_name(ty)));
+        if self.emitted_helpers.contains(&key) {
+            return Ok(name);
+        }
+        if matches!(ty, Ty::FnPtr(..) | Ty::HashMap(..) | Ty::Dyn(_) | Ty::Any) {
+            return Err(Diagnostic::bare(format!(
+                "cannot derive Clone for fields of type `{}`",
+                ty
+            )));
+        }
+        self.emitted_helpers.insert(key);
+        let cty = self.c_ty(ty);
+        self.helper_protos
+            .push(format!("static {} {}({} v);", cty, name, cty));
+        let mut body = format!("static {} {}({} v) {{\n", cty, name, cty);
+        match ty {
+            Ty::Vec(inner) => {
+                let _ = writeln!(body, "    {} out = {}__new();", cty, cty);
+                let _ = writeln!(body, "    {}__reserve(&out, v.len);", cty);
+                let elem = self.emit_clone_expr(inner, "v.data[_i]")?;
+                let _ = writeln!(body, "    for (size_t _i = 0; _i < v.len; _i++) {{");
+                let _ = writeln!(body, "        {}__push(&out, {});", cty, elem);
+                let _ = writeln!(body, "    }}");
+                let _ = writeln!(body, "    return out;");
+            }
+            Ty::Array(inner, _) => {
+                let _ = writeln!(body, "    {} out;", cty);
+                let _ = writeln!(body, "    memset(&out, 0, sizeof(out));");
+                let elem = self.emit_clone_expr(inner, "v.data[_i]")?;
+                let _ = writeln!(
+                    body,
+                    "    for (size_t _i = 0; _i < sizeof(v.data) / sizeof(v.data[0]); _i++) out.data[_i] = {};",
+                    elem
+                );
+                let _ = writeln!(body, "    return out;");
+            }
+            Ty::Tuple(items) => {
+                let _ = writeln!(body, "    {} out;", cty);
+                let _ = writeln!(body, "    memset(&out, 0, sizeof(out));");
+                for (i, item) in items.iter().enumerate() {
+                    let elem = self.emit_clone_expr(item, &format!("v.f{}", i))?;
+                    let _ = writeln!(body, "    out.f{} = {};", i, elem);
+                }
+                let _ = writeln!(body, "    return out;");
+            }
+            Ty::Adt { base, args } => {
+                let adt_key = Ty::adt_key(base, args);
+                let _ = writeln!(body, "    {} out;", cty);
+                let _ = writeln!(body, "    memset(&out, 0, sizeof(out));");
+                if let Some(s) = self.struct_map.get(&adt_key).copied() {
+                    let fields = s.fields.clone();
+                    for (i, field) in fields.iter().enumerate() {
+                        let elem = self.emit_clone_expr(&field.ty, &format!("v.f{}", i))?;
+                        let _ = writeln!(body, "    out.f{} = {};", i, elem);
+                    }
+                } else if let Some(e) = self.enum_map.get(&adt_key).copied() {
+                    let variants = e.variants.clone();
+                    let cname = c_adt_name(&adt_key);
+                    let _ = writeln!(body, "    out.tag = v.tag;");
+                    let _ = writeln!(body, "    switch (v.tag) {{");
+                    for (vi, variant) in variants.iter().enumerate() {
+                        let _ = writeln!(body, "    case {}__V{}:", cname, vi);
+                        for (fi, field) in variant.fields.iter().enumerate() {
+                            let elem = self.emit_clone_expr(
+                                &field.ty,
+                                &format!("v.payload.v{}.f{}", vi, fi),
+                            )?;
+                            let _ = writeln!(
+                                body,
+                                "        out.payload.v{}.f{} = {};",
+                                vi, fi, elem
+                            );
+                        }
+                        let _ = writeln!(body, "        break;");
+                    }
+                    let _ = writeln!(body, "    }}");
+                }
+                let _ = writeln!(body, "    return out;");
+            }
+            _ => {
+                let _ = writeln!(body, "    return v;");
+            }
+        }
+        let _ = writeln!(body, "}}\n");
+        self.helpers.push(body);
+        Ok(name)
+    }
+
+    fn emit_clone_expr(&mut self, ty: &Ty, expr: &str) -> Result<String> {
+        match ty {
+            Ty::Unit
+            | Ty::Never
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Str
+            | Ty::Ref(..)
+            | Ty::RawPtr(..) => Ok(expr.to_string()),
+            Ty::String => Ok(format!(
+                "iron_string_from_str(iron_string_as_str({}))",
+                expr
+            )),
+            Ty::Vec(_) | Ty::Array(..) | Ty::Tuple(_) | Ty::Adt { .. } => {
+                let helper = self.emit_clone_helper(ty)?;
+                Ok(format!("{}({})", helper, expr))
+            }
+            _ => Err(Diagnostic::bare(format!(
+                "cannot derive Clone for fields of type `{}`",
+                ty
+            ))),
+        }
+    }
+
+    fn emit_default_expr(&mut self, ty: &Ty) -> Result<String> {
+        match ty {
+            Ty::Unit | Ty::Never => Ok("((uint8_t)0)".into()),
+            Ty::Bool => Ok("false".into()),
+            Ty::Char => Ok("((uint32_t)0)".into()),
+            Ty::Int(_) | Ty::Float(_) => Ok("0".into()),
+            Ty::Str => Ok("(IronStr){ \"\", 0 }".into()),
+            Ty::String => Ok("iron_string_new()".into()),
+            Ty::Vec(_) => Ok(format!("{}__new()", self.c_ty(ty))),
+            Ty::Array(..) | Ty::Tuple(_) => Ok(format!("({}){{0}}", self.c_ty(ty))),
+            Ty::Adt { base, args } => {
+                if self.type_tracks_default(ty) || self.has_default_fields(ty) {
+                    let helper = self.emit_default_helper(ty)?;
+                    Ok(format!("{}()", helper))
+                } else if base.ends_with("Option") && args.len() == 1 {
+                    let cname = c_adt_name(&Ty::adt_key(base, args));
+                    Ok(format!("({}){{ .tag = {}__V0 }}", cname, cname))
+                } else {
+                    Err(Diagnostic::bare(format!(
+                        "cannot derive Default for field type `{}`",
+                        ty
+                    )))
+                }
+            }
+            _ => Err(Diagnostic::bare(format!(
+                "cannot derive Default for field type `{}`",
+                ty
+            ))),
+        }
+    }
+
+    fn type_tracks_default(&self, _ty: &Ty) -> bool {
+        true
+    }
+
+    fn has_default_fields(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Adt { .. } | Ty::Array(..) | Ty::Tuple(_) | Ty::Vec(_))
+    }
+
+    fn emit_default_helper(&mut self, ty: &Ty) -> Result<String> {
+        let key = format!("default:{}", ty);
+        let name = format!("iron_default_{}", sanitize_ident(&c_type_name(ty)));
+        if self.emitted_helpers.contains(&key) {
+            return Ok(name);
+        }
+        let Ty::Adt { base, args } = ty else {
+            return Err(Diagnostic::bare("internal: default helper requires ADT"));
+        };
+        self.emitted_helpers.insert(key);
+        let cty = self.c_ty(ty);
+        let adt_key = Ty::adt_key(base, args);
+        self.helper_protos
+            .push(format!("static {} {}(void);", cty, name));
+        let mut body = format!("static {} {}(void) {{\n", cty, name);
+        let _ = writeln!(body, "    {} out;", cty);
+        let _ = writeln!(body, "    memset(&out, 0, sizeof(out));");
+        if let Some(s) = self.struct_map.get(&adt_key).copied() {
+            let fields = s.fields.clone();
+            for (i, field) in fields.iter().enumerate() {
+                let val = self.emit_default_expr(&field.ty)?;
+                let _ = writeln!(body, "    out.f{} = {};", i, val);
+            }
+        } else if let Some(e) = self.enum_map.get(&adt_key).copied() {
+            let cname = c_adt_name(&adt_key);
+            let Some(variant) = e.variants.first() else {
+                return Err(Diagnostic::bare(format!(
+                    "cannot derive Default for empty enum `{}`",
+                    adt_key
+                )));
+            };
+            let fields = variant.fields.clone();
+            let _ = writeln!(body, "    out.tag = {}__V0;", cname);
+            for (fi, field) in fields.iter().enumerate() {
+                let val = self.emit_default_expr(&field.ty)?;
+                let _ = writeln!(body, "    out.payload.v0.f{} = {};", fi, val);
+            }
+        }
+        let _ = writeln!(body, "    return out;");
+        let _ = writeln!(body, "}}\n");
+        self.helpers.push(body);
         Ok(name)
     }
 
@@ -4038,6 +4256,12 @@ fn collect_expr_tys(e: &TExpr, out: &mut Vec<Ty>) {
             for c in captures {
                 collect_expr_tys(c, out);
             }
+        }
+        TExprKind::DerivedClone { value } => collect_expr_tys(value, out),
+        TExprKind::DerivedDefault { ty } => out.push(ty.clone()),
+        TExprKind::DerivedEq { lhs, rhs, .. } => {
+            collect_expr_tys(lhs, out);
+            collect_expr_tys(rhs, out);
         }
         TExprKind::MakeDyn { value, .. } => collect_expr_tys(value, out),
         TExprKind::DynCall { object, args, .. } => {

@@ -10,7 +10,7 @@ use crate::tir::{
     self, AnyTag, FormatPiece, TArm, TBlock, TClosure, TEnum, TExpr, TExprKind, TFn, TField, TLit,
     TParam, TPat, TStmt, TStruct, TVariant,
 };
-use crate::token::Span;
+use crate::token::{Span, Token, TokenKind};
 use crate::types::{FloatTy, IntTy, Ty};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -145,12 +145,17 @@ struct TraitBase {
 }
 
 #[derive(Clone, Debug)]
+enum MacroKind {
+    Params { params: Vec<Ident>, body: Block },
+    Rules(Vec<MacroRule>),
+}
+
+#[derive(Clone, Debug)]
 struct MacroBase {
     path: String,
     name: String,
     module: Vec<String>,
-    params: Vec<Ident>,
-    body: Block,
+    kind: MacroKind,
     name_span: Span,
     vis: Visibility,
 }
@@ -466,6 +471,8 @@ pub struct Checker {
 
     struct_defs: HashMap<String, StructDef>,
     enum_defs: HashMap<String, EnumDef>,
+    /// Built-in derive macros requested per struct/enum/class base path.
+    derived_traits: HashMap<String, HashSet<String>>,
     /// Base paths of structs/enums that have an `impl Drop` block.
     custom_drop_bases: HashSet<String>,
     /// Concrete ADT canonical key -> C name of its instantiated `Drop::drop`.
@@ -505,6 +512,7 @@ impl Checker {
             fn_order: Vec::new(),
             struct_defs: HashMap::new(),
             enum_defs: HashMap::new(),
+            derived_traits: HashMap::new(),
             custom_drop_bases: HashSet::new(),
             drop_methods: HashMap::new(),
             instances: HashMap::new(),
@@ -639,12 +647,79 @@ impl Checker {
         Ok(())
     }
 
+    fn record_derives(&mut self, base_path: &str, attrs: &[Attr], span: Span) -> Result<()> {
+        for attr in attrs {
+            if attr.name.last().map(|s| s.name.as_str()) != Some("derive") {
+                continue;
+            }
+            for arg in &attr.args {
+                let name = match arg {
+                    AttrArg::Ident(n) => n.clone(),
+                    AttrArg::Path(p) => p
+                        .last()
+                        .map(|i| i.name.clone())
+                        .unwrap_or_default(),
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "derive trait names must be identifiers",
+                            attr.span,
+                        ))
+                    }
+                };
+                if !matches!(
+                    name.as_str(),
+                    "Debug" | "Clone" | "Default" | "PartialEq" | "Eq" | "Hash"
+                ) {
+                    return Err(Diagnostic::error(
+                        format!(
+                            "unknown derive macro `{}` (supported: Debug, Clone, Default, PartialEq, Eq, Hash)",
+                            name
+                        ),
+                        attr.span,
+                    ));
+                }
+                self.derived_traits
+                    .entry(base_path.to_string())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        let _ = span;
+        Ok(())
+    }
+
+    fn type_has_derive(&self, ty: &Ty, name: &str) -> bool {
+        match ty {
+            Ty::Adt { base, .. } => self
+                .derived_traits
+                .get(base)
+                .map(|set| set.contains(name))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     fn register_item(
         &mut self,
         item: &Item,
         module: &[String],
         scope: &mut ModuleScope,
     ) -> Result<()> {
+        let has_derive_attr = item
+            .attrs
+            .iter()
+            .any(|a| a.name.last().map(|s| s.name.as_str()) == Some("derive"));
+        if has_derive_attr
+            && !matches!(
+                &item.kind,
+                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Class(_)
+            )
+        {
+            return Err(Diagnostic::error(
+                "`@derive` can only be applied to structs, enums or classes",
+                item.span,
+            ));
+        }
         for attr in &item.attrs {
             let attr_name = attr.name.last().map(|s| s.name.as_str()).unwrap_or("");
             match attr_name {
@@ -693,6 +768,7 @@ impl Checker {
             }
             ItemKind::Struct(decl) => {
                 let path = join_path(module, &decl.name.name);
+                self.record_derives(&path, &item.attrs, decl.name.span)?;
                 let (fields, tuple) = flatten_fields(&decl.fields);
                 let field_spans = field_list_spans(&decl.fields);
                 self.struct_bases.insert(
@@ -716,6 +792,7 @@ impl Checker {
             }
             ItemKind::Enum(decl) => {
                 let path = join_path(module, &decl.name.name);
+                self.record_derives(&path, &item.attrs, decl.name.span)?;
                 self.enum_bases.insert(
                     path.clone(),
                     EnumBase {
@@ -841,6 +918,7 @@ impl Checker {
             }
             ItemKind::Class(decl) => {
                 let path = join_path(module, &decl.name.name);
+                self.record_derives(&path, &item.attrs, decl.name.span)?;
                 let fields: Vec<(String, TypeExpr)> = decl
                     .fields
                     .iter()
@@ -926,8 +1004,32 @@ impl Checker {
                         path: path.clone(),
                         name: decl.name.name.clone(),
                         module: module.to_vec(),
-                        params: decl.params.clone(),
-                        body: decl.body.clone(),
+                        kind: MacroKind::Params {
+                            params: decl.params.clone(),
+                            body: decl.body.clone(),
+                        },
+                        name_span: decl.name.span,
+                        vis: item.vis,
+                    },
+                );
+                self.record_self_def(module, decl.name.span, &decl.name.name, "macro");
+                scope.names.insert(decl.name.name.clone(), Decl::Macro(path));
+            }
+            ItemKind::MacroRules(decl) => {
+                let path = join_path(module, &decl.name.name);
+                if decl.rules.is_empty() {
+                    return Err(Diagnostic::error(
+                        format!("macro_rules `{}` must have at least one rule", decl.name.name),
+                        decl.name.span,
+                    ));
+                }
+                self.macro_bases.insert(
+                    path.clone(),
+                    MacroBase {
+                        path: path.clone(),
+                        name: decl.name.name.clone(),
+                        module: module.to_vec(),
+                        kind: MacroKind::Rules(decl.rules.clone()),
                         name_span: decl.name.span,
                         vis: item.vis,
                     },
@@ -2873,7 +2975,8 @@ impl Checker {
         let name = trait_path.rsplit("::").next().unwrap_or(trait_path);
         match name {
             "Send" | "Sync" | "Sized" | "Debug" | "Display" | "Default" | "Drop" => true,
-            "Copy" | "Clone" => self.is_copy_ty(ty),
+            "Copy" => self.is_copy_ty(ty),
+            "Clone" => self.is_copy_ty(ty) || self.type_has_derive(ty, "Clone"),
             "PartialEq" | "Eq" | "Hash" => true,
             _ => false,
         }
@@ -5073,7 +5176,8 @@ impl Checker {
                 path,
                 args,
                 delimiter: _,
-            } => self.lower_macro(path, args, expected, expr.span),
+                tokens,
+            } => self.lower_macro(path, args, tokens, expected, expr.span),
             ExprKind::Closure { params, ret, body } => {
                 self.lower_closure(params, ret.as_ref(), body, expr.span)
             }
@@ -5286,6 +5390,34 @@ impl Checker {
                         r
                     };
                     return self.string_compare_call(op, l, r, span);
+                }
+                if let Ty::Adt { .. } = &l.ty {
+                    if r.ty != l.ty {
+                        return self.err(
+                            format!("cannot compare `{}` with `{}`", l.ty, r.ty),
+                            span,
+                        );
+                    }
+                    if !self.type_has_derive(&l.ty, "PartialEq")
+                        && !self.type_has_derive(&l.ty, "Eq")
+                    {
+                        return self.err(
+                            format!(
+                                "`{}` does not implement `PartialEq`; add `@derive(PartialEq)`",
+                                l.ty
+                            ),
+                            span,
+                        );
+                    }
+                    return Ok(TExpr::new(
+                        TExprKind::DerivedEq {
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                            negate: op == Ne,
+                        },
+                        Ty::Bool,
+                        span,
+                    ));
                 }
                 let (l, r, _) = if l.ty != r.ty {
                     self.promote_numeric(l, r, span)?
@@ -6410,6 +6542,25 @@ impl Checker {
             }
             Decl::Enum(base) => {
                 if rest.len() == 1 {
+                    let name = rest[0].clone();
+                    if name == "default"
+                        && args.is_empty()
+                        && self
+                            .derived_traits
+                            .get(&base)
+                            .map(|set| set.contains("Default"))
+                            .unwrap_or(false)
+                    {
+                        let ty = match expected {
+                            Some(t @ Ty::Adt { base: b, .. }) if b == &base => t.clone(),
+                            _ => self.instantiate_enum(&base, Vec::new())?,
+                        };
+                        return Ok(TExpr::new(
+                            TExprKind::DerivedDefault { ty: ty.clone() },
+                            ty,
+                            span,
+                        ));
+                    }
                     let vspan = path
                         .segments
                         .last()
@@ -6955,6 +7106,33 @@ impl Checker {
             .get(base_path)
             .map(|b| b.generics.clone())
             .unwrap_or_default();
+        if name == "default"
+            && args.is_empty()
+            && self
+                .derived_traits
+                .get(base_path)
+                .map(|set| set.contains("Default"))
+                .unwrap_or(false)
+        {
+            let ty = match expected {
+                Some(t @ Ty::Adt { base, .. }) if base == base_path => t.clone(),
+                _ if generics.is_empty() => self.instantiate_struct(base_path, Vec::new())?,
+                _ => {
+                    return self.err(
+                        format!(
+                            "`{}::default()` needs a concrete type annotation for its generic arguments",
+                            base_path
+                        ),
+                        span,
+                    )
+                }
+            };
+            return Ok(TExpr::new(
+                TExprKind::DerivedDefault { ty: ty.clone() },
+                ty,
+                span,
+            ));
+        }
         let placeholder_args: Vec<Ty> =
             generics.iter().map(|g| Ty::Param(g.clone())).collect();
         let self_ty = self.instantiate_struct(base_path, placeholder_args)?;
@@ -7013,6 +7191,35 @@ impl Checker {
             Ty::Ref(_, inner) => ((*inner).clone(), recv),
             _ => (recv.ty.clone(), recv),
         };
+        if method.name == "clone"
+            && args.is_empty()
+            && self.type_has_derive(&lookup_ty, "Clone")
+        {
+            let value = if recv.ty == lookup_ty {
+                recv
+            } else {
+                TExpr::new(
+                    TExprKind::Deref(Box::new(recv)),
+                    lookup_ty.clone(),
+                    span,
+                )
+            };
+            self.record_call(
+                span,
+                method.span,
+                "clone",
+                Vec::new(),
+                &lookup_ty,
+                Some(lookup_ty.to_string()),
+            );
+            return Ok(TExpr::new(
+                TExprKind::DerivedClone {
+                    value: Box::new(value),
+                },
+                lookup_ty,
+                span,
+            ));
+        }
         let Some(m) = self.find_method(&lookup_ty, &method.name, Some(true))? else {
             return self.err(
                 format!("no method `{}` found for type `{}`", method.name, lookup_ty),
@@ -8572,6 +8779,7 @@ impl Checker {
         &mut self,
         path: &Path,
         args: &[Expr],
+        tokens: &[MacroTree],
         expected: Option<&Ty>,
         span: Span,
     ) -> Result<TExpr> {
@@ -8586,22 +8794,32 @@ impl Checker {
                     .get(&macro_path)
                     .cloned()
                     .ok_or_else(|| Diagnostic::error("unknown macro", span))?;
-                let sig = format!(
-                    "macro {}!({})",
-                    base.name,
-                    base.params
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                let sig = match &base.kind {
+                    MacroKind::Params { params, .. } => format!(
+                        "macro {}!({})",
+                        base.name,
+                        params
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    MacroKind::Rules(_) => format!("macro_rules! {} {{ ... }}", base.name),
+                };
                 let detail = if base.module.is_empty() {
                     "user-defined macro in `crate`".to_string()
                 } else {
                     format!("user-defined macro in `{}`", base.module.join("::"))
                 };
                 self.record_hover(path_span(path), "macro", sig, detail);
-                return self.expand_macro(&macro_path, args, expected, span);
+                return match &base.kind {
+                    MacroKind::Params { .. } => {
+                        self.expand_macro(&macro_path, args, expected, span)
+                    }
+                    MacroKind::Rules(_) => {
+                        self.expand_macro_rules(&macro_path, tokens, expected, span)
+                    }
+                };
             }
             Ok(_) => {
                 return self.err(format!("`{}` is not a macro", path.display()), span);
@@ -8725,13 +8943,19 @@ impl Checker {
             .get(macro_path)
             .cloned()
             .ok_or_else(|| Diagnostic::error("unknown macro", span))?;
-        if args.len() != base.params.len() {
+        let MacroKind::Params { params, body } = &base.kind else {
+            return self.err(
+                format!("macro `{}` uses token-tree rules", base.name),
+                span,
+            );
+        };
+        if args.len() != params.len() {
             return self.err(
                 format!(
                     "macro `{}!` expects {} argument{}, found {}",
                     base.name,
-                    base.params.len(),
-                    if base.params.len() == 1 { "" } else { "s" },
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
                     args.len()
                 ),
                 span,
@@ -8760,7 +8984,7 @@ impl Checker {
             .unwrap_or_else(|| caller_module.clone());
         let mut frame_args: HashMap<String, Expr> = HashMap::new();
         let mut env: HashMap<String, Expr> = HashMap::new();
-        for (param, arg) in base.params.iter().zip(args.iter()) {
+        for (param, arg) in params.iter().zip(args.iter()) {
             self.macro_arg_seq += 1;
             let placeholder = format!("__iron_macro_arg_{}", self.macro_arg_seq);
             frame_args.insert(placeholder.clone(), arg.clone());
@@ -8780,7 +9004,7 @@ impl Checker {
         // and body-originated nodes are re-spanned to the invocation. Argument
         // expressions stay untouched until a placeholder is lowered in the
         // caller's module context.
-        let expanded = macro_subst_block(&base.body, &env, span);
+        let expanded = macro_subst_block(body, &env, span);
         let scope_floor = self.cur.scopes.len();
         self.push_scope_span(span);
         self.macro_args.push(MacroArgFrame {
@@ -8806,6 +9030,59 @@ impl Checker {
             Some(t) => *t,
             None => TExpr::new(TExprKind::Unit, Ty::Unit, span),
         })
+    }
+
+    fn expand_macro_rules(
+        &mut self,
+        macro_path: &str,
+        tokens: &[MacroTree],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Result<TExpr> {
+        let base = self
+            .macro_bases
+            .get(macro_path)
+            .cloned()
+            .ok_or_else(|| Diagnostic::error("unknown macro", span))?;
+        let MacroKind::Rules(rules) = &base.kind else {
+            return self.err(format!("macro `{}` is not a macro_rules macro", base.name), span);
+        };
+        if self.macro_stack.iter().any(|p| p == macro_path) {
+            return self.err(
+                format!("recursive macro expansion of `{}!`", base.name),
+                span,
+            );
+        }
+        if self.macro_stack.len() >= MAX_MACRO_DEPTH {
+            return self.err(
+                format!(
+                    "macro expansion is nested too deeply while expanding `{}!`",
+                    base.name
+                ),
+                span,
+            );
+        }
+        let mut expanded_expr: Option<Expr> = None;
+        for rule in rules {
+            if let Some(binds) = macro_match_rule(&rule.pattern, tokens) {
+                let template = macro_expand_template(&rule.template, &binds, rule.span)?;
+                let mut out_tokens = Vec::new();
+                macro_tree_to_tokens(&template, &mut out_tokens);
+                out_tokens.push(Token::new(TokenKind::Eof, span));
+                expanded_expr = Some(crate::parser::parse_expr_tokens(out_tokens)?);
+                break;
+            }
+        }
+        let Some(expr) = expanded_expr else {
+            return self.err(
+                format!("no rule in `{}!` matched this invocation", base.name),
+                span,
+            );
+        };
+        self.macro_stack.push(macro_path.to_string());
+        let result = self.lower_expr(&expr, expected);
+        self.macro_stack.pop();
+        result
     }
 
     fn emit_failure_if(
@@ -10373,12 +10650,19 @@ impl Checker {
         macro_names.sort();
         for path in macro_names {
             let base = self.macro_bases[&path].clone();
-            let params: Vec<String> = base.params.iter().map(|p| p.name.clone()).collect();
+            let detail = match &base.kind {
+                MacroKind::Params { params, .. } => {
+                    let params: Vec<String> =
+                        params.iter().map(|p| p.name.clone()).collect();
+                    format!("macro {}!({})", base.name, params.join(", "))
+                }
+                MacroKind::Rules(_) => format!("macro_rules! {} {{ ... }}", base.name),
+            };
             items.push(ItemInfo {
                 label: format!("{}!", base.name),
                 path: path.clone(),
                 kind: "macro".to_string(),
-                detail: format!("macro {}!({})", base.name, params.join(", ")),
+                detail,
                 documentation: format!("user-defined macro `{}`", path),
             });
         }
@@ -10624,6 +10908,177 @@ impl Checker {
 // ---------------------------------------------------------------------------
 
 const MAX_MACRO_DEPTH: usize = 8;
+
+#[derive(Clone, Debug)]
+struct MacroBind {
+    kind: String,
+    tokens: Vec<MacroTree>,
+}
+
+fn macro_match_rule(pattern: &MacroTree, input: &[MacroTree]) -> Option<HashMap<String, MacroBind>> {
+    let MacroTree::Group(_, pats, _) = pattern else {
+        return None;
+    };
+    let mut binds = HashMap::new();
+    let mut pos = 0usize;
+    if macro_match_seq(pats, input, &mut pos, &mut binds) && pos == input.len() {
+        Some(binds)
+    } else {
+        None
+    }
+}
+
+fn macro_match_seq(
+    pats: &[MacroTree],
+    input: &[MacroTree],
+    pos: &mut usize,
+    binds: &mut HashMap<String, MacroBind>,
+) -> bool {
+    if pats.is_empty() {
+        return *pos == input.len();
+    }
+    let mut p = 0usize;
+    while p < pats.len() {
+        let meta = match (&pats[p], pats.get(p + 1), pats.get(p + 2), pats.get(p + 3)) {
+            (
+                MacroTree::Token(TokenKind::Dollar, _),
+                Some(MacroTree::Token(TokenKind::Ident(name), _)),
+                Some(MacroTree::Token(TokenKind::Colon, _)),
+                Some(MacroTree::Token(TokenKind::Ident(kind), _)),
+            ) => Some((name.clone(), kind.clone())),
+            _ => None,
+        };
+        if let Some((name, kind)) = meta {
+            p += 4;
+            let saved = binds.get(&name).cloned();
+            if kind == "ident" {
+                if *pos >= input.len() {
+                    return false;
+                }
+                if !matches!(input[*pos], MacroTree::Token(TokenKind::Ident(_), _)) {
+                    return false;
+                }
+            }
+            if kind == "block" && *pos < input.len() {
+                if !matches!(input[*pos], MacroTree::Group(Delim::Brace, _, _)) {
+                    return false;
+                }
+            }
+            for end in (*pos + 1)..=input.len() {
+                while end > *pos + 1 && (kind == "ident" || kind == "tt" || kind == "block") {
+                    break;
+                }
+                if (kind == "ident" || kind == "tt" || kind == "block") && end != *pos + 1 {
+                    break;
+                }
+                binds.insert(
+                    name.clone(),
+                    MacroBind {
+                        kind: kind.clone(),
+                        tokens: input[*pos..end].to_vec(),
+                    },
+                );
+                let mut next_pos = end;
+                if macro_match_seq(&pats[p..], input, &mut next_pos, binds) {
+                    *pos = next_pos;
+                    return true;
+                }
+            }
+            match saved {
+                Some(v) => {
+                    binds.insert(name, v);
+                }
+                None => {
+                    binds.remove(&name);
+                }
+            }
+            return false;
+        }
+        if *pos >= input.len() {
+            return false;
+        }
+        let ok = match (&pats[p], &input[*pos]) {
+            (MacroTree::Token(a, _), MacroTree::Token(b, _)) => a == b,
+            (MacroTree::Group(_, a, _), MacroTree::Group(_, b, _)) => {
+                let mut sub_pos = 0usize;
+                let mut sub_binds = binds.clone();
+                if macro_match_seq(a, b, &mut sub_pos, &mut sub_binds) && sub_pos == b.len() {
+                    *binds = sub_binds;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        *pos += 1;
+        p += 1;
+    }
+    true
+}
+
+fn macro_expand_template(
+    tree: &MacroTree,
+    binds: &HashMap<String, MacroBind>,
+    call_span: Span,
+) -> Result<MacroTree> {
+    match tree {
+        MacroTree::Token(kind, _) => Ok(MacroTree::Token(kind.clone(), call_span)),
+        MacroTree::Group(delim, children, _) => {
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while i < children.len() {
+                if let MacroTree::Token(TokenKind::Dollar, _) = &children[i] {
+                    if let Some(MacroTree::Token(TokenKind::Ident(name), _)) =
+                        children.get(i + 1)
+                    {
+                        if let Some(bound) = binds.get(name) {
+                            if bound.kind == "expr" {
+                                out.push(MacroTree::Group(
+                                    Delim::Paren,
+                                    bound.tokens.clone(),
+                                    call_span,
+                                ));
+                            } else {
+                                out.extend(bound.tokens.iter().cloned());
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        return Err(Diagnostic::error(
+                            format!("unbound macro metavariable `${}`", name),
+                            call_span,
+                        ));
+                    }
+                }
+                out.push(macro_expand_template(&children[i], binds, call_span)?);
+                i += 1;
+            }
+            Ok(MacroTree::Group(*delim, out, call_span))
+        }
+    }
+}
+
+fn macro_tree_to_tokens(tree: &MacroTree, out: &mut Vec<Token>) {
+    match tree {
+        MacroTree::Token(kind, span) => out.push(Token::new(kind.clone(), *span)),
+        MacroTree::Group(delim, children, span) => {
+            let (open, close) = match delim {
+                Delim::Paren => (TokenKind::LParen, TokenKind::RParen),
+                Delim::Bracket => (TokenKind::LBracket, TokenKind::RBracket),
+                Delim::Brace => (TokenKind::LBrace, TokenKind::RBrace),
+            };
+            out.push(Token::new(open, *span));
+            for child in children {
+                macro_tree_to_tokens(child, out);
+            }
+            out.push(Token::new(close, *span));
+        }
+    }
+}
 
 fn is_builtin_macro(name: &str) -> bool {
     matches!(
@@ -10970,6 +11425,7 @@ fn macro_subst_expr(expr: &Expr, env: &HashMap<String, Expr>, call: Span) -> Exp
             path,
             args,
             delimiter,
+            tokens,
         } => MacroCall {
             path: macro_stamp_path(path, call),
             args: args
@@ -10977,6 +11433,7 @@ fn macro_subst_expr(expr: &Expr, env: &HashMap<String, Expr>, call: Span) -> Exp
                 .map(|e| macro_subst_expr(e, env, call))
                 .collect(),
             delimiter: *delimiter,
+            tokens: tokens.clone(),
         },
         Closure { params, ret, body } => {
             let mut bound = Vec::new();

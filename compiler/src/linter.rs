@@ -534,6 +534,9 @@ impl Linter {
                     self.in_impl = saved;
                 }
             }
+            ItemKind::MacroRules(m) => {
+                self.check_snake_case(&m.name, "macro");
+            }
             ItemKind::Macro(m) => {
                 self.check_snake_case(&m.name, "macro");
                 self.frames.push(Vec::new());

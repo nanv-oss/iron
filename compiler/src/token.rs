@@ -85,6 +85,7 @@ pub enum TokenKind {
     KwExtern,
     KwDyn,
     KwMacro,
+    KwMacroRules,
 
     // Punctuation
     LParen,
@@ -137,6 +138,7 @@ pub enum TokenKind {
     Question,
     At,
     Hash,
+    Dollar,
     Underscore,
 
     Eof,
@@ -204,6 +206,7 @@ impl TokenKind {
             KwExtern => "extern",
             KwDyn => "dyn",
             KwMacro => "macro",
+            KwMacroRules => "macro_rules",
             LParen => "(",
             RParen => ")",
             LBrace => "{",
@@ -254,6 +257,7 @@ impl TokenKind {
             Question => "?",
             At => "@",
             Hash => "#",
+            Dollar => "$",
             Underscore => "_",
             Eof => "<eof>",
             _ => "<token>",
