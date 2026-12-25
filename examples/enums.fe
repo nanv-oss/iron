@@ -6,7 +6,7 @@ enum NetworkStatus {
 }
 
 fn describe(status: NetworkStatus) -> String {
-    match status {
+    when status {
         NetworkStatus::Disconnected => String::from("offline"),
         NetworkStatus::Connecting => String::from("connecting"),
         NetworkStatus::Connected => String::from("online"),
@@ -38,13 +38,13 @@ fn main() {
     println!("{}", describe(NetworkStatus::Disconnected));
 
     let good = divide(8.0, 2.0);
-    match good {
+    when good {
         Ok(value) => println!("ok = {}", value),
         Err(e) => println!("error {:?}", e),
     }
 
     let bad = compute();
-    match bad {
+    when bad {
         Ok(value) => println!("compute = {}", value),
         Err(e) => println!("compute failed: {:?}", e),
     }

@@ -1799,7 +1799,7 @@ impl<'a> Codegen<'a> {
         self.indent(out, indent + 2);
         let _ = writeln!(
             out,
-            "iron_panic(iron_str_cstr(\"non-exhaustive match\"));"
+            "iron_panic(iron_str_cstr(\"non-exhaustive when\"));"
         );
         self.indent(out, indent + 1);
         let _ = writeln!(out, "}}");

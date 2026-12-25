@@ -13,7 +13,7 @@ pub struct CString {
     ptr: *mut c_char,
 }
 
-impl CString {
+extend CString {
     /// Copy `value` into a new NUL-terminated C string.
     ///
     /// Returns an error if `value` contains an interior NUL byte.
@@ -73,7 +73,7 @@ impl CString {
     }
 }
 
-impl Drop for CString {
+extend CString with Drop {
     fn drop(&mut self) {
         iron_free(self.ptr as *mut c_void);
     }

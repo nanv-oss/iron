@@ -19,11 +19,11 @@ extern "C" {
 
 /// Read a whole file as UTF-8 text.
 pub fn read_to_string(path: &str) -> Result<String, String> {
-    let mut file = match open(path) {
+    let mut file = when open(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
     };
-    let content = match file.read_to_string() {
+    let content = when file.read_to_string() {
         Result::Ok(text) => text,
         Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
     };
@@ -35,7 +35,7 @@ pub fn read_to_string(path: &str) -> Result<String, String> {
 
 /// Write text to a file, replacing its contents.
 pub fn write(path: &str, contents: &str) -> Result<(), String> {
-    let mut file = match create(path) {
+    let mut file = when create(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not write file: {}", path)),
     };
@@ -50,7 +50,7 @@ pub fn write(path: &str, contents: &str) -> Result<(), String> {
 
 /// Append text to a file, creating it if needed.
 pub fn append(path: &str, contents: &str) -> Result<(), String> {
-    let mut file = match open_append(path) {
+    let mut file = when open_append(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not append to file: {}", path)),
     };
@@ -150,7 +150,7 @@ fn join_path(parent: &str, name: &str) -> String {
 
 fn remove_tree(path: &str) -> bool {
     if is_dir(path) {
-        let names = match read_dir(path) {
+        let names = when read_dir(path) {
             Result::Ok(entries) => entries,
             Result::Err(_) => return false,
         };
@@ -185,18 +185,18 @@ pub fn rename(from: &str, to: &str) -> Result<(), String> {
 
 /// Copy a file's contents to another path.
 pub fn copy(from: &str, to: &str) -> Result<(), String> {
-    let mut input = match open(from) {
+    let mut input = when open(from) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
     };
-    let data = match input.read_to_string() {
+    let data = when input.read_to_string() {
         Result::Ok(text) => text,
         Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
     };
     if input.close().is_err() {
         return Result::Err(format!("could not copy {} to {}", from, to));
     }
-    let mut output = match create(to) {
+    let mut output = when create(to) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
     };
@@ -249,7 +249,7 @@ pub struct Stream {
 /// Alias for [`Stream`].
 pub type File = Stream;
 
-impl Stream {
+extend Stream {
     /// True while the underlying handle has not been closed.
     pub fn is_open(&self) -> bool {
         self.handle != 0 as *mut c_void
@@ -349,7 +349,7 @@ impl Stream {
     }
 }
 
-impl Drop for Stream {
+extend Stream with Drop {
     fn drop(&mut self) {
         if self.handle != 0 as *mut c_void {
             iron_fs_stream_close(self.handle);
@@ -380,7 +380,7 @@ pub fn open_read_write(path: &str) -> Result<Stream, String> {
 
 /// Open a file with an explicit mode and return a stream.
 pub fn open_mode(path: &str, mode: OpenMode) -> Result<Stream, String> {
-    let code: i32 = match mode {
+    let code: i32 = when mode {
         OpenMode::Read => 0,
         OpenMode::Write => 1,
         OpenMode::Append => 2,

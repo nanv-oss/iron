@@ -8,7 +8,7 @@ pub struct JoinHandle {
     handle: usize,
 }
 
-impl JoinHandle {
+extend JoinHandle {
     /// Wait for the thread to finish.
     pub fn join(&self) {
         iron_thread_join(self.handle);

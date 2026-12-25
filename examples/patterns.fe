@@ -10,7 +10,7 @@ enum Shape {
 }
 
 fn area(s: Shape) -> f64 {
-    match s {
+    when s {
         Shape::Circle(r) => 3.14 * r * r,
         Shape::Rect { w, h } => w * h,
         Shape::Empty => 0.0,
@@ -18,7 +18,7 @@ fn area(s: Shape) -> f64 {
 }
 
 fn classify(n: i32) -> &str {
-    match n {
+    when n {
         0 => "zero",
         1..=9 => "small",
         10 | 20 => "special",
@@ -29,7 +29,7 @@ fn classify(n: i32) -> &str {
 
 fn main() {
     let p = Point { x: 3, y: 4 };
-    match p {
+    when p {
         Point { x: 0, y } => println!("on y axis at {}", y),
         Point { x, y: 0 } => println!("on x axis at {}", x),
         Point { x, y } => println!("({}, {})", x, y),

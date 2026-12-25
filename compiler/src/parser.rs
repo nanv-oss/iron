@@ -185,11 +185,12 @@ impl Parser {
 
     fn parse_attrs(&mut self) -> Result<Vec<Attr>> {
         let mut attrs = Vec::new();
-        while self.at(&TokenKind::Hash) {
+        if self.at(&TokenKind::Hash) {
+            return self.error("attributes now use `@`, for example `@test` instead of `#[test]`");
+        }
+        while self.at(&TokenKind::At) {
             let start = self.peek_span();
             self.bump();
-            let _inner = self.eat(&TokenKind::Bang);
-            self.expect(&TokenKind::LBracket)?;
             let name = self.parse_path()?;
             let mut args = Vec::new();
             if self.eat(&TokenKind::LParen) {
@@ -201,11 +202,11 @@ impl Parser {
                 }
                 self.expect(&TokenKind::RParen)?;
             }
-            let end = self.expect(&TokenKind::RBracket)?;
+            let end = self.tokens[self.pos.saturating_sub(1)].span;
             attrs.push(Attr {
                 name,
                 args,
-                span: start.join(end.span),
+                span: start.join(end),
             });
         }
         Ok(attrs)
@@ -289,9 +290,14 @@ impl Parser {
                 self.bump();
                 ItemKind::Enum(self.parse_enum()?)
             }
-            TokenKind::KwImpl => {
+            TokenKind::KwExtend => {
                 self.bump();
-                ItemKind::Impl(self.parse_impl()?)
+                ItemKind::Impl(self.parse_extend()?)
+            }
+            TokenKind::KwImpl => {
+                return self.error(
+                    "`impl` was replaced by `extend`; use `extend Type` or `extend Type with Trait`",
+                )
             }
             TokenKind::KwTrait => {
                 self.bump();
@@ -689,22 +695,13 @@ impl Parser {
         })
     }
 
-    fn parse_impl(&mut self) -> Result<ImplBlock> {
+    fn parse_extend(&mut self) -> Result<ImplBlock> {
         let generics = self.parse_generics()?;
-        let first = self.parse_type()?;
-        let (trait_path, self_ty) = if self.eat(&TokenKind::KwFor) {
-            let path = match &first.kind {
-                TypeExprKind::Path { path, .. } => path.clone(),
-                _ => {
-                    return Err(Diagnostic::error(
-                        "expected trait path before `for`",
-                        first.span,
-                    ))
-                }
-            };
-            (Some(path), self.parse_type()?)
+        let self_ty = self.parse_type()?;
+        let trait_path = if self.eat(&TokenKind::KwWith) {
+            Some(self.parse_path()?)
         } else {
-            (None, first)
+            None
         };
         let _where_clause = self.parse_where_clause()?;
         self.expect(&TokenKind::LBrace)?;
@@ -1127,7 +1124,7 @@ impl Parser {
                 stmts.push(self.parse_let(Vec::new())?);
             } else if self.at(&TokenKind::KwDefer) {
                 stmts.push(self.parse_defer()?);
-            } else if self.at(&TokenKind::Hash) {
+            } else if self.at(&TokenKind::At) {
                 // Attributes before a `let` belong to the binding; otherwise
                 // they are part of a nested item declaration.
                 let save = self.pos;
@@ -1139,6 +1136,9 @@ impl Parser {
                     let item = self.parse_item()?;
                     stmts.push(Stmt::Item(item));
                 }
+            } else if self.at(&TokenKind::Hash) {
+                return self
+                    .error("attributes now use `@`, for example `@test` instead of `#[test]`");
             } else if self.item_starts() {
                 let item = self.parse_item()?;
                 stmts.push(Stmt::Item(item));
@@ -1202,7 +1202,7 @@ impl Parser {
             TokenKind::KwFn
                 | TokenKind::KwStruct
                 | TokenKind::KwEnum
-                | TokenKind::KwImpl
+                | TokenKind::KwExtend
                 | TokenKind::KwTrait
                 | TokenKind::KwMod
                 | TokenKind::KwUse
@@ -1211,7 +1211,7 @@ impl Parser {
                 | TokenKind::KwExtern
                 | TokenKind::KwClass
                 | TokenKind::KwMacro
-                | TokenKind::Hash
+                | TokenKind::At
         ) || (matches!(self.peek(), TokenKind::KwAsync | TokenKind::KwUnsafe | TokenKind::KwComptime)
             && matches!(self.peek_at(1), TokenKind::KwFn))
     }
@@ -1902,7 +1902,10 @@ impl Parser {
                 })
             }
             TokenKind::KwIf => self.parse_if(),
-            TokenKind::KwMatch => self.parse_match(),
+            TokenKind::KwWhen => self.parse_when(),
+            TokenKind::KwMatch => {
+                self.error("`match` was replaced by `when`")
+            }
             TokenKind::KwWhile => self.parse_while(),
             TokenKind::KwLoop => {
                 self.bump();
@@ -1974,11 +1977,14 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::KwFn => self.parse_closure(start),
             TokenKind::KwMove => {
                 self.bump();
                 self.parse_closure(start)
             }
-            TokenKind::Pipe | TokenKind::PipePipe => self.parse_closure(start),
+            TokenKind::Pipe | TokenKind::PipePipe => {
+                self.error("`|...|` closures were replaced by `fn(...) { ... }`")
+            }
             TokenKind::DotDot | TokenKind::DotDotEq => {
                 let inclusive = self.at(&TokenKind::DotDotEq);
                 self.bump();
@@ -2187,8 +2193,8 @@ impl Parser {
         })
     }
 
-    fn parse_match(&mut self) -> Result<Expr> {
-        let start = self.expect(&TokenKind::KwMatch)?.span;
+    fn parse_when(&mut self) -> Result<Expr> {
+        let start = self.expect(&TokenKind::KwWhen)?.span;
         let old = self.no_struct_lit;
         self.no_struct_lit = true;
         let scrutinee = self.parse_expr()?;
@@ -2211,7 +2217,7 @@ impl Parser {
             let body = self.parse_expr()?;
             let body_is_block = matches!(body.kind, ExprKind::Block(_));
             if !self.eat(&TokenKind::Comma) && !body_is_block && !self.at(&TokenKind::RBrace) {
-                return self.error("expected `,` after match arm");
+                return self.error("expected `,` after when arm");
             }
             arms.push(MatchArm { pats, guard, body });
         }
@@ -2283,37 +2289,38 @@ impl Parser {
     }
 
     fn parse_closure(&mut self, start: Span) -> Result<Expr> {
+        self.expect(&TokenKind::KwFn)?;
+        self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
-        if self.eat(&TokenKind::PipePipe) {
-            // no params
-        } else {
-            self.expect(&TokenKind::Pipe)?;
-            while !self.at(&TokenKind::Pipe) && !self.at_eof() {
-                let pat = self.parse_pat()?;
-                let ty = if self.eat(&TokenKind::Colon) {
-                    Some(self.parse_type()?)
-                } else {
-                    None
-                };
-                params.push(ClosureParam { pat, ty });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
+        while !self.at(&TokenKind::RParen) && !self.at_eof() {
+            let pat = self.parse_pat()?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            params.push(ClosureParam { pat, ty });
+            if !self.eat(&TokenKind::Comma) {
+                break;
             }
-            self.expect(&TokenKind::Pipe)?;
         }
+        self.expect(&TokenKind::RParen)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
             None
         };
-        let body = self.parse_expr()?;
-        let span = start.join(body.span);
+        let block = self.parse_block()?;
+        let span = start.join(block.span);
+        let body_span = block.span;
         Ok(Expr {
             kind: ExprKind::Closure {
                 params,
                 ret,
-                body: Box::new(body),
+                body: Box::new(Expr {
+                    kind: ExprKind::Block(block),
+                    span: body_span,
+                }),
             },
             span,
         })
@@ -2366,7 +2373,7 @@ mod tests {
     fn parses_functions_and_structs() {
         let src = r#"
             struct User { name: String, age: u32 }
-            impl User {
+            extend User {
                 fn new(name: String, age: u32) -> Self { Self { name, age } }
                 fn greet(&self) -> String { format!("hi {}", self.name) }
             }
@@ -2393,7 +2400,7 @@ mod tests {
                 }
                 while total > 100 { total = total / 2; }
                 loop { break; }
-                match total {
+                when total {
                     0 => println!("zero"),
                     1..=10 => println!("small"),
                     _ => println!("big"),
@@ -2418,11 +2425,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_enums_and_match_payloads() {
+    fn parses_enums_and_when_payloads() {
         let src = r#"
             enum Status { Ok, Failed(String), Code { code: i32 } }
             fn f(s: Status) {
-                match s {
+                when s {
                     Status::Ok => {}
                     Status::Failed(msg) => println!("{}", msg),
                     Status::Code { code } => println!("{}", code),
@@ -2431,6 +2438,59 @@ mod tests {
         "#;
         let items = parse_source(src).unwrap();
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn parses_attributes_extend_when_and_fn_closures() {
+        let src = r#"
+            @test
+            struct S { value: i32 }
+
+            extend S {
+                fn get(&self) -> i32 { self.value }
+            }
+
+            trait Named { fn name(&self) -> &str; }
+            extend S with Named {
+                fn name(&self) -> &str { "s" }
+            }
+
+            fn main() {
+                let f = fn(x: i32) -> i32 { x + 1 };
+                when f(1) {
+                    0 => println!("zero"),
+                    _ => println!("other"),
+                }
+            }
+        "#;
+        let items = parse_source(src).unwrap();
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[0].kind, ItemKind::Struct(_)));
+        assert_eq!(items[0].attrs.len(), 1);
+        assert!(matches!(items[1].kind, ItemKind::Impl(_)));
+        assert!(matches!(items[2].kind, ItemKind::Trait(_)));
+        assert!(matches!(items[3].kind, ItemKind::Impl(_)));
+        assert!(matches!(items[4].kind, ItemKind::Fn(_)));
+    }
+
+    #[test]
+    fn old_syntax_has_targeted_diagnostics() {
+        let cases = [
+            ("impl S {}", "extend"),
+            ("fn main() { match x { _ => () } }", "when"),
+            ("#[test]\nfn main() {}", "`@`"),
+            ("fn main() { let f = |x: i32| x; }", "fn(...)" ),
+        ];
+        for (src, needle) in cases {
+            let err = parse_source(src).unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "expected {:?} in diagnostic for {:?}, got {:?}",
+                needle,
+                src,
+                err.message
+            );
+        }
     }
 
     #[test]

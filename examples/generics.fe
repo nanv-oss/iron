@@ -3,7 +3,7 @@ struct Pair<A, B> {
     second: B,
 }
 
-impl<A, B> Pair<A, B> {
+extend<A, B> Pair<A, B> {
     fn new(first: A, second: B) -> Self {
         Self { first, second }
     }

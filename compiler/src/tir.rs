@@ -25,7 +25,7 @@ pub struct Program {
     pub dyn_traits: Vec<DynTraitDef>,
     /// Concrete ADT canonical key -> generated method C name for custom `Drop` impls.
     pub custom_drops: HashMap<String, String>,
-    /// Native libraries requested with `#[link("...")]`.
+    /// Native libraries requested with `@link("...")`.
     pub links: Vec<String>,
 }
 
@@ -48,7 +48,7 @@ pub struct DynMethodDef {
 pub struct TStruct {
     pub name: String,
     pub fields: Vec<TField>,
-    /// Kept even when unreferenced (`#[volatile]`).
+    /// Kept even when unreferenced (`@volatile`).
     #[serde(default)]
     pub volatile: bool,
     /// Source unit (file) this definition originated from.
@@ -69,7 +69,7 @@ pub struct TField {
 pub struct TEnum {
     pub name: String,
     pub variants: Vec<TVariant>,
-    /// Kept even when unreferenced (`#[volatile]`).
+    /// Kept even when unreferenced (`@volatile`).
     #[serde(default)]
     pub volatile: bool,
     /// Source unit (file) this definition originated from.
@@ -96,7 +96,7 @@ pub struct TFn {
     /// Exported with external linkage (`extern "C" fn`).
     #[serde(default)]
     pub exported: bool,
-    /// Kept even when unreferenced (`#[volatile]`).
+    /// Kept even when unreferenced (`@volatile`).
     #[serde(default)]
     pub volatile: bool,
     /// Source unit (file) this function originated from.
@@ -224,7 +224,7 @@ pub enum TStmt {
         owned: bool,
     },
     Block(TBlock),
-    /// Keep the named local alive even if it is otherwise unused (`#[volatile]`).
+    /// Keep the named local alive even if it is otherwise unused (`@volatile`).
     Keep(String),
 }
 

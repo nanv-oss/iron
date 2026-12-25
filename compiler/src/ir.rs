@@ -7,9 +7,9 @@
 //! optimization passes:
 //!
 //! * dead code elimination (unreachable functions, types, globals and trait
-//!   tables), with `#[volatile]` / `#[keep]` acting as reachability roots;
+//!   tables), with `@volatile` / `@keep` acting as reachability roots;
 //! * redundant code elimination (unreachable statements, constant branch
-//!   folding, unused pure local bindings), again preserving `#[volatile]`
+//!   folding, unused pure local bindings), again preserving `@volatile`
 //!   locals.
 
 use crate::ast::{BinOp, UnOp};
@@ -1986,7 +1986,7 @@ mod tests {
         let mut program = check_source(
             "fn used() -> i32 { 1 }\n\
              fn dead() -> i32 { 2 }\n\
-             #[volatile]\n\
+             @volatile\n\
              fn kept() -> i32 { 3 }\n\
              fn main() -> i32 { used() }\n",
         );
@@ -2002,7 +2002,7 @@ mod tests {
     fn dce_removes_unused_types_but_keeps_volatile_types() {
         let mut program = check_source(
             "struct Dead { x: i32 }\n\
-             #[volatile]\n\
+             @volatile\n\
              struct Kept { x: i32 }\n\
              struct Used { x: i32 }\n\
              fn main() { let u = Used { x: 1 }; let _ = u.x; }\n",
@@ -2019,7 +2019,7 @@ mod tests {
         let mut program = check_source(
             "fn main() -> i32 {\n\
                  let unused = 1 + 2;\n\
-                 #[volatile]\n\
+                 @volatile\n\
                  let kept = 7;\n\
                  while true { return 4; let after = 9; }\n\
                  return 5;\n\

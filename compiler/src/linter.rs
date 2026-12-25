@@ -36,7 +36,7 @@ struct LintOptions {
 }
 
 const LINT_RULES: &[(&str, &str)] = &[
-    ("unused_variable", "unused let/match/closure binding or parameter"),
+    ("unused_variable", "unused let/when/closure binding or parameter"),
     ("unused_mut", "mut binding that is never mutated"),
     ("unused_import", "use import whose name is never referenced"),
     ("unused_function", "private free function that is never called or used"),
@@ -327,7 +327,7 @@ impl Linter {
     }
 
     /// Collect method receiver kinds before checking bodies so callers can be
-    /// checked even when the impl block appears later in the file.
+    /// checked even when the extend block appears later in the file.
     fn collect_method_kinds(&mut self, items: &[Item]) {
         for item in items {
             match &item.kind {
@@ -1319,11 +1319,11 @@ mod tests {
     #[test]
     fn tracks_user_method_receivers() {
         let lints = codes(
-            "struct S { value: i32 }\nimpl S {\n    fn get(&self) -> i32 { self.value }\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    println!(\"{}\", s.get());\n}\n",
+            "struct S { value: i32 }\nextend S {\n    fn get(&self) -> i32 { self.value }\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    println!(\"{}\", s.get());\n}\n",
         );
         assert!(lints.contains(&"unused_mut"), "{:?}", lints);
         let used = codes(
-            "struct S { value: i32 }\nimpl S {\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    s.bump();\n    println!(\"{}\", s.value);\n}\n",
+            "struct S { value: i32 }\nextend S {\n    fn bump(&mut self) { self.value += 1; }\n}\nfn main() {\n    let mut s = S { value: 1 };\n    s.bump();\n    println!(\"{}\", s.value);\n}\n",
         );
         assert!(!used.contains(&"unused_mut"), "{:?}", used);
     }
@@ -1345,6 +1345,12 @@ mod tests {
     }
 
     #[test]
+    fn test_attribute_exempts_unused_function() {
+        let lints = codes("@test\nfn works() {}\nfn main() {}\n");
+        assert!(!lints.contains(&"unused_function"), "{:?}", lints);
+    }
+
+    #[test]
     fn clean_code_has_no_lints() {
         let src = r#"
 struct Point {
@@ -1352,7 +1358,7 @@ struct Point {
     y: i32,
 }
 
-impl Point {
+extend Point {
     fn sum(&self) -> i32 {
         self.x + self.y
     }

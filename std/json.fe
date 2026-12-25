@@ -559,7 +559,7 @@ fn number_text_matches(d: u64, k: i64, target: f64) -> bool {
     append_u64_dec(&mut s, d);
     s.push('e');
     append_i64_dec(&mut s, k);
-    match parse_number_f64(s.as_str()) {
+    when parse_number_f64(s.as_str()) {
         Option::Some(v) => v == target,
         Option::None => false,
     }
@@ -619,7 +619,7 @@ fn format_number(out: &mut String, v: f64) {
         }
         let k = e - ((n - 1) as i64);
         let limit: u64 = if n == 15 { 8 } else if n == 16 { 16 } else { 64 };
-        match find_roundtrip(d, k, a, limit) {
+        when find_roundtrip(d, k, a, limit) {
             Option::Some(found_d) => {
                 result_d = found_d;
                 result_e10 = e;
@@ -721,7 +721,7 @@ fn hex_digit(b: u8) -> i64 {
     return -1;
 }
 
-impl Parser {
+extend Parser {
     fn new(text: &str) -> Parser {
         Parser {
             input: text.to_string(),
@@ -870,7 +870,7 @@ impl Parser {
                 }
             }
         }
-        match parse_number_f64(self.input.slice(start, self.pos)) {
+        when parse_number_f64(self.input.slice(start, self.pos)) {
             Option::Some(value) => Result::Ok(Json::Number(value)),
             Option::None => Result::Err(self.error("number out of range")),
         }
@@ -977,7 +977,7 @@ impl Parser {
                 }
                 let esc = self.input.byte_at(self.pos);
                 self.pos += 1;
-                match esc {
+                when esc {
                     0x22 => out.push('"'),
                     0x5C => out.push('\\'),
                     0x2F => out.push('/'),
@@ -1058,7 +1058,7 @@ fn write_json_string(out: &mut String, text: &str) {
     let hex = "0123456789abcdef";
     while i < len {
         let cp = text.char_at(i) as u32;
-        match cp {
+        when cp {
             0x22 => out.push_str("\\\""),
             0x5C => out.push_str("\\\\"),
             0x8 => out.push_str("\\b"),
@@ -1082,7 +1082,7 @@ fn write_json_string(out: &mut String, text: &str) {
 }
 
 fn write_value(out: &mut String, value: &Json) {
-    match value {
+    when value {
         Json::Null => out.push_str("null"),
         Json::Bool(v) => {
             if v {
@@ -1136,7 +1136,7 @@ pub fn stringify(value: &Json) -> String {
     out
 }
 
-impl Json {
+extend Json {
     /// Parse a JSON document.
     pub fn parse(input: &str) -> Result<Json, String> {
         let mut parser = Parser::new(input);
@@ -1156,28 +1156,28 @@ impl Json {
     }
 
     pub fn is_null(&self) -> bool {
-        match self {
+        when self {
             Json::Null => true,
             _ => false,
         }
     }
 
     pub fn as_bool(&self) -> Option<bool> {
-        match self {
+        when self {
             Json::Bool(v) => Option::Some(v),
             _ => Option::None,
         }
     }
 
     pub fn as_f64(&self) -> Option<f64> {
-        match self {
+        when self {
             Json::Number(v) => Option::Some(v),
             _ => Option::None,
         }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
-        match self {
+        when self {
             Json::Number(v) => {
                 let n = v;
                 let truncated = n as i64;
@@ -1192,21 +1192,21 @@ impl Json {
     }
 
     pub fn as_str(&self) -> Option<&str> {
-        match self {
+        when self {
             Json::String(s) => Option::Some(s.as_str()),
             _ => Option::None,
         }
     }
 
     pub fn as_array(&self) -> Option<&Vec<Json>> {
-        match self {
+        when self {
             Json::Array(items) => Option::Some(items),
             _ => Option::None,
         }
     }
 
     pub fn as_object(&self) -> Option<&Vec<(String, Json)>> {
-        match self {
+        when self {
             Json::Object(entries) => Option::Some(entries),
             _ => Option::None,
         }

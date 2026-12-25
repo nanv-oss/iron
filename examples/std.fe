@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
     let args = env::args();
     println!("args >= 1 = {}", args.len() >= 1);
 
-    match env::var("PATH") {
+    when env::var("PATH") {
         Some(value) => println!("PATH present = {}", value.len() > 0),
         None => println!("PATH missing"),
     }

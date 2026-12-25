@@ -159,7 +159,7 @@ struct Counter {
     value: i32,
 }
 
-impl Counter {
+extend Counter {
     fn new() -> Self {
         Self { value: 0 }
     }
@@ -201,7 +201,7 @@ enum Shape {
 }
 
 fn area(s: Shape) -> f64 {
-    match s {
+    when s {
         Shape::Circle(r) => 3.0 * r * r,
         Shape::Rect { w, h } => w * h,
     }
@@ -223,11 +223,11 @@ fn quarter(n: i32) -> Result<i32, String> {
 fn main() {
     println!("{}", area(Shape::Circle(2.0)));
     println!("{}", area(Shape::Rect { w: 3.0, h: 4.0 }));
-    match quarter(8) {
+    when quarter(8) {
         Ok(v) => println!("quarter = {}", v),
         Err(e) => println!("error: {}", e),
     }
-    match quarter(6) {
+    when quarter(6) {
         Ok(v) => println!("quarter = {}", v),
         Err(e) => println!("error: {}", e),
     }
@@ -254,7 +254,7 @@ struct Pair<A, B> {
     second: B,
 }
 
-impl<A, B> Pair<A, B> {
+extend<A, B> Pair<A, B> {
     fn new(first: A, second: B) -> Self {
         Self { first, second }
     }
@@ -267,7 +267,7 @@ struct User {
     username: String,
 }
 
-impl Named for User {
+extend User with Named {
     fn name(&self) -> String {
         self.username.clone()
     }
@@ -402,12 +402,12 @@ fn add(a: i32, b: i32) -> i32 {
     a + b
 }
 
-#[test]
+@test
 fn addition_works() {
     assert_eq!(add(2, 2), 4);
 }
 
-#[test]
+@test
 fn strings_work() {
     let name = String::from("Iron");
     assert_eq!(name, "Iron");
@@ -491,7 +491,7 @@ enum Color {
 }
 
 fn name(c: Color) -> &str {
-    match c {
+    when c {
         Color::Red => "red",
         Color::Green => "green",
     }
@@ -500,7 +500,7 @@ fn name(c: Color) -> &str {
 fn main() {}
 "#,
         )],
-        "non-exhaustive match",
+        "non-exhaustive when",
     );
 }
 
@@ -545,7 +545,7 @@ trait Shape {
 
 struct Square { side: f64 }
 
-impl Shape for Square {
+extend Square with Shape {
     fn area(&self) -> f64 { self.side * self.side }
     fn name(&self) -> String { String::from("square") }
 }
@@ -574,7 +574,7 @@ fn dynamic_any_runs() {
             "root.fe",
             r#"
 fn describe(value: any) -> String {
-    match value {
+    when value {
         any::Int(n) => format!("int {}", n),
         any::String(s) => format!("string {}", s),
         any::Bool(b) => format!("bool {}", b),
@@ -671,9 +671,9 @@ fn apply(f: fn(i32) -> i32, value: i32) -> i32 {
 }
 
 fn main() {
-    let double = |x: i32| x * 2;
+    let double = fn(x: i32) { x * 2 };
     println!("{}", apply(double, 21));
-    println!("{}", apply(|x: i32| x + 1, 41));
+    println!("{}", apply(fn(x: i32) { x + 1 }, 41));
 }
 "#,
         )],
@@ -728,7 +728,7 @@ fn defer_runs_in_closures() {
             "root.fe",
             r#"
 fn main() {
-    let f = |x: i32| -> i32 {
+    let f = fn(x: i32) -> i32 {
         defer println!("closure defer {}", x);
         let y = 2;
         defer println!("closure y = {}", y);
@@ -753,7 +753,7 @@ struct Guard {
     name: String,
 }
 
-impl Drop for Guard {
+extend Guard with Drop {
     fn drop(&mut self) {
         println!("drop {}", self.name);
     }
@@ -769,11 +769,11 @@ fn maybe(ok: bool) -> Option<i32> {
 fn main() {
     let guard = Guard { name: String::from("g") };
     defer println!("defer {}", guard.name);
-    match maybe(false) {
+    when maybe(false) {
         Some(v) => println!("some {}", v),
         None => println!("none"),
     }
-    match maybe(true) {
+    when maybe(true) {
         Some(v) => println!("some {}", v),
         None => println!("none"),
     }
@@ -1073,7 +1073,7 @@ fn main() -> Result<(), String> {
     println!("open_out={}", out.is_open());
     out.close()?;
     println!("closed={}", out.is_open());
-    match out.write("x") {
+    when out.write("x") {
         Ok(_) => println!("closed_write=ok"),
         Err(_) => println!("closed_write=err"),
     }
@@ -1081,20 +1081,20 @@ fn main() -> Result<(), String> {
     app.write("gamma")?;
     app.close()?;
     let mut input: fs::File = fs::open("stream_test.txt")?;
-    match input.read_line()? {
+    when input.read_line()? {
         Some(line) => println!("line1={}", line),
         None => println!("line1=none"),
     }
     println!("tell1={}", input.tell()?);
-    match input.read_line()? {
+    when input.read_line()? {
         Some(line) => println!("line2={}", line),
         None => println!("line2=none"),
     }
-    match input.read_line()? {
+    when input.read_line()? {
         Some(line) => println!("line3={}", line),
         None => println!("line3=none"),
     }
-    match input.read_line()? {
+    when input.read_line()? {
         Some(line) => println!("line4={}", line),
         None => println!("line4=none"),
     }
@@ -1117,7 +1117,7 @@ fn main() -> Result<(), String> {
     println!("drop_content={}", fs::read_to_string("stream_drop.txt")?);
     fs::remove_file("stream_drop.txt")?;
 
-    match fs::open("stream_missing_file.txt") {
+    when fs::open("stream_missing_file.txt") {
         Ok(mut stream) => {
             stream.close()?;
             println!("missing=ok");
@@ -1166,11 +1166,11 @@ use std::json;
 
 fn main() {
     let text = "{\"name\":\"Iron\",\"version\":1.5,\"tags\":[\"fast\",\"safe\"],\"ok\":true,\"empty\":null}";
-    match json::parse(text) {
+    when json::parse(text) {
         Ok(v) => {
             println!("roundtrip={}", v.to_string());
             println!("null={} bool={}", v.is_null(), v.as_bool().is_some());
-            match v.as_object() {
+            when v.as_object() {
                 Some(entries) => {
                     println!("entries={}", entries.len());
                     for entry in entries {
@@ -1203,15 +1203,15 @@ fn main() {
         (String::from("s"), json::Json::String(String::from("ok"))),
     ]);
     println!("manual={}", manual.to_string());
-    match json::parse("[1,]") {
+    when json::parse("[1,]") {
         Ok(_) => println!("trailing=ok"),
         Err(_) => println!("trailing=err"),
     }
-    match json::parse("\"\\ud800\"") {
+    when json::parse("\"\\ud800\"") {
         Ok(_) => println!("surrogate=ok"),
         Err(_) => println!("surrogate=err"),
     }
-    match json::parse("01") {
+    when json::parse("01") {
         Ok(_) => println!("leading=ok"),
         Err(_) => println!("leading=err"),
     }
@@ -1257,7 +1257,7 @@ fn main() {
     let mut ok = 0;
     for value in values {
         let text = json::stringify(&json::Json::Number(value));
-        match json::parse(text.as_str()) {
+        when json::parse(text.as_str()) {
             Ok(parsed) => {
                 if parsed.as_f64().unwrap() == value {
                     ok += 1;
@@ -1267,11 +1267,11 @@ fn main() {
         }
     }
     println!("roundtrip={}", ok);
-    match json::parse("1e309") {
+    when json::parse("1e309") {
         Ok(_) => println!("overflow=ok"),
         Err(_) => println!("overflow=err"),
     }
-    match json::parse("1e-400") {
+    when json::parse("1e-400") {
         Ok(_) => println!("underflow=ok"),
         Err(_) => println!("underflow=err"),
     }
@@ -1292,11 +1292,11 @@ fn std_marshal_runs() {
 use std::marshal;
 
 fn main() {
-    match marshal::CString::new("iron") {
+    when marshal::CString::new("iron") {
         Ok(c) => {
             println!("cstr={} len={} empty={}", c.as_str(), c.len(), c.is_empty());
             println!("owned={}", c.to_string());
-            match marshal::string_from_cstr(c.as_ptr()) {
+            when marshal::string_from_cstr(c.as_ptr()) {
                 Some(v) => println!("from_ptr={}", v),
                 None => println!("from_ptr=none"),
             }
@@ -1306,29 +1306,29 @@ fn main() {
         }
         Err(_) => println!("err"),
     }
-    match marshal::CString::new("a\u{0}b") {
+    when marshal::CString::new("a\u{0}b") {
         Ok(_) => println!("nul=ok"),
         Err(_) => println!("nul=err"),
     }
     let null = 0 as *const c_char;
-    match marshal::string_from_cstr(null) {
+    when marshal::string_from_cstr(null) {
         Some(_) => println!("null=some"),
         None => println!("null=none"),
     }
     println!("null_str=[{}]", marshal::str_from_cstr(null));
     let units = marshal::utf8_to_utf16("A\u{1F600}\u{00e9}");
     println!("units={} u1={} u2={}", units.len(), units[1], units[2]);
-    match marshal::utf16_to_utf8(&units) {
+    when marshal::utf16_to_utf8(&units) {
         Ok(s) => println!("utf8_len={} cp0={}", s.char_len(), s.char_at(0)),
         Err(_) => println!("utf8_err"),
     }
     let bad = vec![0xD800u16];
-    match marshal::utf16_to_utf8(&bad) {
+    when marshal::utf16_to_utf8(&bad) {
         Ok(_) => println!("bad=ok"),
         Err(_) => println!("bad=err"),
     }
     let pair = vec![0xD83Du16, 0xDE00u16];
-    match marshal::utf16_to_utf8(&pair) {
+    when marshal::utf16_to_utf8(&pair) {
         Ok(s) => println!("pair_chars={} cp0={}", s.char_len(), s.char_at(0)),
         Err(_) => println!("pair_err"),
     }
@@ -1400,7 +1400,7 @@ fn drop_flags_partial_and_conditional_moves_run() {
 struct Inner {
     name: String,
 }
-impl Drop for Inner {
+extend Inner with Drop {
     fn drop(&mut self) {
         println!("drop {}", self.name);
     }
@@ -1444,12 +1444,12 @@ fn main() {
     println!("w_n={}", w.n);
 
     let p = Outer { a: Inner { name: String::from("P") }, b: String::from("Q"), n: 4 };
-    match p {
+    when p {
         Outer { a, b, .. } => println!("pat={} {}", a.name, b),
     }
 
     let e = E::A(Inner { name: String::from("E") });
-    match e {
+    when e {
         E::A(inner) => println!("enum={}", inner.name),
         E::B(text) => println!("enum_b={}", text),
     }
@@ -1502,7 +1502,7 @@ struct Tracked {
     name: String,
     other: String,
 }
-impl Drop for Tracked {
+extend Tracked with Drop {
     fn drop(&mut self) {
         println!("drop tracked {}", self.name);
     }
@@ -1513,15 +1513,15 @@ fn take_owned(s: String) -> bool {
 }
 fn main() {
     let t = Tracked { name: String::from("T"), other: String::from("O") };
-    match t {
+    when t {
         Tracked { other, .. } => println!("moved {}", other),
     }
     let s = String::from("g");
-    match Some(1) {
+    when Some(1) {
         Some(_) if take_owned(s) => println!("arm"),
         _ => println!("other"),
     }
-    match Some(String::from("b")) {
+    when Some(String::from("b")) {
         Some(bound) if take_owned(bound) => println!("bound_arm"),
         _ => println!("none"),
     }
@@ -1556,7 +1556,7 @@ struct User {
     name: String,
     id: i32,
 }
-impl User {
+extend User {
     fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -1867,7 +1867,7 @@ enum Item {
 }
 
 fn describe(item: Item) -> String {
-    match item {
+    when item {
         Item::Empty => String::from("empty"),
         Item::Text(text) => text,
         Item::Named { label, tags } => format!("{} ({} tags)", label, tags.len()),
@@ -1945,7 +1945,7 @@ fn custom_drop_and_explicit_drop_work() {
     name: String,
 }
 
-impl Drop for Tracked {
+extend Tracked with Drop {
     fn drop(&mut self) {
         println!("drop {}", self.name);
     }
@@ -1956,7 +1956,7 @@ struct Wrapper {
     inner: Tracked,
 }
 
-impl Drop for Wrapper {
+extend Wrapper with Drop {
     fn drop(&mut self) {
         println!("wrap {}", self.name);
     }
@@ -2106,21 +2106,21 @@ fn main() {
     println!("{} {} {}", moved.name, moved.age, moved.tag);
 
     let value = Some(String::from("hi"));
-    match value {
+    when value {
         Some(s) if s.len() == 1 => println!("one {}", s),
         Some(s) if s.len() == 2 => println!("two {}", s),
         Some(s) => println!("other {}", s),
         None => println!("none"),
     }
     let borrowed = Some(String::from("hello"));
-    match &borrowed {
+    when &borrowed {
         Some(s) if s.len() > 3 => println!("borrowed {}", s),
         Some(s) => println!("short {}", s),
         None => println!("none"),
     }
     println!("{}", borrowed.unwrap());
     let copy = Some(5);
-    match &copy {
+    when &copy {
         Some(n) => println!("copy {}", n + 1),
         None => println!("none"),
     }
@@ -2151,7 +2151,7 @@ fn memory_manager_error_cases() {
         "drop_bad_signature",
         &[(
             "root.fe",
-            "struct Foo { x: i32 }\nimpl Drop for Foo {\n    fn drop(&self) {}\n}\nfn main() {}\n",
+            "struct Foo { x: i32 }\nextend Foo with Drop {\n    fn drop(&self) {}\n}\nfn main() {}\n",
         )],
         "`Drop::drop` must have the signature `fn drop(&mut self)`",
     );
@@ -2159,7 +2159,7 @@ fn memory_manager_error_cases() {
         "drop_missing_method",
         &[(
             "root.fe",
-            "struct Foo { x: i32 }\nimpl Drop for Foo {}\nfn main() {}\n",
+            "struct Foo { x: i32 }\nextend Foo with Drop {}\nfn main() {}\n",
         )],
         "must define `fn drop(&mut self)`",
     );
@@ -2167,7 +2167,7 @@ fn memory_manager_error_cases() {
         "drop_direct_call",
         &[(
             "root.fe",
-            "struct Foo { x: i32 }\nimpl Drop for Foo {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let f = Foo { x: 1 };\n    f.drop();\n}\n",
+            "struct Foo { x: i32 }\nextend Foo with Drop {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let f = Foo { x: 1 };\n    f.drop();\n}\n",
         )],
         "cannot be called directly",
     );
@@ -2183,7 +2183,7 @@ fn memory_manager_error_cases() {
         "drop_struct_update",
         &[(
             "root.fe",
-            "struct Foo { name: String, age: i32 }\nimpl Drop for Foo {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let a = Foo { name: String::from(\"a\"), age: 1 };\n    let b = Foo { age: 2, ..a };\n}\n",
+            "struct Foo { name: String, age: i32 }\nextend Foo with Drop {\n    fn drop(&mut self) {}\n}\nfn main() {\n    let a = Foo { name: String::from(\"a\"), age: 1 };\n    let b = Foo { age: 2, ..a };\n}\n",
         )],
         "struct update syntax on a type that implements `Drop`",
     );
@@ -2329,7 +2329,7 @@ macro bump_then_double(x) {
 }
 
 macro unwrap_or(opt, fallback) {
-    match opt {
+    when opt {
         Some(v) => v,
         None => fallback,
     }
@@ -2555,7 +2555,7 @@ struct Point {
     y: i32,
 }
 
-impl Point {
+extend Point {
     fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
@@ -2864,7 +2864,7 @@ pub fn add(a: i32, b: i32) -> i32 {
     a + b
 }
 
-impl Point {
+extend Point {
     pub fn sum(self) -> i32 {
         self.x + self.y
     }

@@ -45,9 +45,9 @@ pub struct WndClassExW {
     pub h_icon_sm: Hicon,
 }
 
-#[link("kernel32")]
-#[link("user32")]
-#[link("gdi32")]
+@link("kernel32")
+@link("user32")
+@link("gdi32")
 pub extern "C" {
     // kernel32
     fn GetModuleHandleW(name: *const u16) -> Hinstance;

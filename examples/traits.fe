@@ -13,13 +13,13 @@ struct Square {
     side: f64,
 }
 
-impl Drawable for Circle {
+extend Circle with Drawable {
     fn draw(&self) {
         println!("circle {}", self.radius);
     }
 }
 
-impl Drawable for Square {
+extend Square with Drawable {
     fn draw(&self) {
         println!("square {}", self.side);
     }

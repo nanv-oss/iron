@@ -1,5 +1,5 @@
 fn process(value: any) {
-    match value {
+    when value {
         any::Int(number) => println!("Integer: {}", number),
         any::String(text) => println!("String: {}", text),
         any::Bool(boolean) => println!("Boolean: {}", boolean),

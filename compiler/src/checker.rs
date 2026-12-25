@@ -2271,7 +2271,7 @@ impl Checker {
         Ok(std::mem::take(&mut self.program))
     }
 
-    /// Instantiate non-generic types marked `#[volatile]` so they survive
+    /// Instantiate non-generic types marked `@volatile` so they survive
     /// dead-code elimination even when nothing references them.
     fn instantiate_volatile_types(&mut self) -> Result<()> {
         let structs: Vec<(String, bool)> = self
@@ -9145,7 +9145,7 @@ impl Checker {
                 if !body_ty.is_never() && &body_ty != rt {
                     return self.err(
                         format!(
-                            "match arms have incompatible types `{}` and `{}`",
+                            "when arms have incompatible types `{}` and `{}`",
                             rt, body_ty
                         ),
                         arm.body.span,
@@ -9993,7 +9993,7 @@ impl Checker {
                     Ok(())
                 } else {
                     Err(Diagnostic::error(
-                        "non-exhaustive match: cover `true` and `false` or add `_`",
+                        "non-exhaustive when: cover `true` and `false` or add `_`",
                         span,
                     ))
                 }
@@ -10012,14 +10012,14 @@ impl Checker {
                     Ok(())
                 } else {
                     Err(Diagnostic::error(
-                        format!("non-exhaustive match: missing {}", missing.join(", ")),
+                        format!("non-exhaustive when: missing {}", missing.join(", ")),
                         span,
                     ))
                 }
             }
             Ty::Unit => Ok(()),
             _ => Err(Diagnostic::error(
-                "non-exhaustive match: add a `_` arm",
+                "non-exhaustive when: add a `_` arm",
                 span,
             )),
         }

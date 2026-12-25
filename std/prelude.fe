@@ -4,9 +4,9 @@ pub enum Option<T> {
     Some(T),
 }
 
-impl<T> Option<T> {
+extend<T> Option<T> {
     pub fn is_some(&self) -> bool {
-        match self {
+        when self {
             Option::Some(_) => true,
             Option::None => false,
         }
@@ -17,42 +17,42 @@ impl<T> Option<T> {
     }
 
     pub fn unwrap(self) -> T {
-        match self {
+        when self {
             Option::Some(value) => value,
             Option::None => panic!("called `Option::unwrap()` on a `None` value"),
         }
     }
 
     pub fn expect(self, message: &str) -> T {
-        match self {
+        when self {
             Option::Some(value) => value,
             Option::None => panic!("{}", message),
         }
     }
 
     pub fn unwrap_or(self, default: T) -> T {
-        match self {
+        when self {
             Option::Some(value) => value,
             Option::None => default,
         }
     }
 
     pub fn ok_or<E>(self, error: E) -> Result<T, E> {
-        match self {
+        when self {
             Option::Some(value) => Result::Ok(value),
             Option::None => Result::Err(error),
         }
     }
 
     pub fn map<U>(self, f: fn(T) -> U) -> Option<U> {
-        match self {
+        when self {
             Option::Some(value) => Option::Some(f(value)),
             Option::None => Option::None,
         }
     }
 
     pub fn or(self, other: Option<T>) -> Option<T> {
-        match self {
+        when self {
             Option::Some(value) => Option::Some(value),
             Option::None => other,
         }
@@ -65,9 +65,9 @@ pub enum Result<T, E> {
     Err(E),
 }
 
-impl<T, E> Result<T, E> {
+extend<T, E> Result<T, E> {
     pub fn is_ok(&self) -> bool {
-        match self {
+        when self {
             Result::Ok(_) => true,
             Result::Err(_) => false,
         }
@@ -78,56 +78,56 @@ impl<T, E> Result<T, E> {
     }
 
     pub fn unwrap(self) -> T {
-        match self {
+        when self {
             Result::Ok(value) => value,
             Result::Err(_) => panic!("called `Result::unwrap()` on an `Err` value"),
         }
     }
 
     pub fn unwrap_err(self) -> E {
-        match self {
+        when self {
             Result::Ok(_) => panic!("called `Result::unwrap_err()` on an `Ok` value"),
             Result::Err(error) => error,
         }
     }
 
     pub fn unwrap_or(self, default: T) -> T {
-        match self {
+        when self {
             Result::Ok(value) => value,
             Result::Err(_) => default,
         }
     }
 
     pub fn expect(self, message: &str) -> T {
-        match self {
+        when self {
             Result::Ok(value) => value,
             Result::Err(_) => panic!("{}", message),
         }
     }
 
     pub fn ok(self) -> Option<T> {
-        match self {
+        when self {
             Result::Ok(value) => Option::Some(value),
             Result::Err(_) => Option::None,
         }
     }
 
     pub fn err(self) -> Option<E> {
-        match self {
+        when self {
             Result::Ok(_) => Option::None,
             Result::Err(error) => Option::Some(error),
         }
     }
 
     pub fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
-        match self {
+        when self {
             Result::Ok(value) => Result::Ok(f(value)),
             Result::Err(error) => Result::Err(error),
         }
     }
 
     pub fn map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
-        match self {
+        when self {
             Result::Ok(value) => Result::Ok(value),
             Result::Err(error) => Result::Err(f(error)),
         }

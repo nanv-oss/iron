@@ -623,13 +623,16 @@ fn keyword(name: &str) -> Option<TokenKind> {
         "struct" => KwStruct,
         "enum" => KwEnum,
         "impl" => KwImpl,
+        "extend" => KwExtend,
         "trait" => KwTrait,
+        "with" => KwWith,
         "mod" => KwMod,
         "use" => KwUse,
         "pub" => KwPub,
         "const" => KwConst,
         "type" => KwType,
         "match" => KwMatch,
+        "when" => KwWhen,
         "if" => KwIf,
         "else" => KwElse,
         "while" => KwWhile,
@@ -718,6 +721,22 @@ mod tests {
         assert_eq!(k[1], TokenKind::Char('x'));
         assert_eq!(k[2], TokenKind::Char('\n'));
         assert_eq!(k[3], TokenKind::Lifetime("a".into()));
+    }
+
+    #[test]
+    fn lexes_new_syntax_keywords() {
+        let k = kinds("@test when extend with");
+        assert_eq!(
+            k,
+            vec![
+                TokenKind::At,
+                TokenKind::Ident("test".into()),
+                TokenKind::KwWhen,
+                TokenKind::KwExtend,
+                TokenKind::KwWith,
+                TokenKind::Eof
+            ]
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ fn main() {
     let slice = &numbers;
     println!("len = {}", slice.len());
 
-    match first(slice) {
+    when first(slice) {
         Some(v) => println!("first = {}", v),
         None => println!("empty"),
     }

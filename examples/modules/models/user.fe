@@ -3,7 +3,7 @@ pub struct User {
     pub age: u32,
 }
 
-impl User {
+extend User {
     pub fn new(name: &str, age: u32) -> Self {
         Self {
             name: String::from(name),

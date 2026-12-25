@@ -24,7 +24,7 @@ fn chained() -> Result<i32, String> {
 
 fn main() {
     let numbers = vec![4, 8, 15, 16, 23, 42];
-    match find(&numbers, 15) {
+    when find(&numbers, 15) {
         Some(index) => println!("found at {}", index),
         None => println!("not found"),
     }

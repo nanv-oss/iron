@@ -753,10 +753,10 @@ struct CompletionItem {
 }
 
 const KEYWORDS: &[&str] = &[
-    "let", "mut", "fn", "struct", "enum", "impl", "trait", "mod", "use", "pub", "crate", "super",
-    "const", "type", "match", "if", "else", "while", "loop", "for", "in", "return", "break",
-    "continue", "defer", "as", "where", "unsafe", "extern", "async", "await", "comptime", "move", "static",
-    "class", "dyn", "ref", "self", "Self", "true", "false", "macro",
+    "let", "mut", "fn", "struct", "enum", "extend", "with", "trait", "mod", "use", "pub", "crate",
+    "super", "const", "type", "when", "if", "else", "while", "loop", "for", "in", "return",
+    "break", "continue", "defer", "as", "where", "unsafe", "extern", "async", "await", "comptime",
+    "move", "static", "class", "dyn", "ref", "self", "Self", "true", "false", "macro",
 ];
 
 const BUILTIN_TYPES: &[&str] = &[

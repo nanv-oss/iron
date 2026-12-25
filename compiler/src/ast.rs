@@ -625,7 +625,7 @@ pub struct MacroDecl {
 }
 
 /// A Python-inspired class: fields plus methods in one declaration. It is
-/// lowered to a struct and an impl block.
+/// lowered to a struct and an extend block.
 #[derive(Debug, Clone)]
 pub struct ClassDecl {
     pub name: Ident,
