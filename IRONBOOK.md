@@ -1168,7 +1168,7 @@ is imported into every module.
 | Module | Contents |
 | --- | --- |
 | `std::prelude` | `Option<T>`, `Result<T, E>` and their methods |
-| `std::fs` | `read_to_string(path)`, `write(path, contents)`, `append(path, contents)`, `exists(path)`, `is_file(path)`, `is_dir(path)`, `create_dir(path)`, `create_dir_all(path)`, `remove_file(path)`, `remove_dir(path)`, `remove_dir_all(path)`, `rename(from, to)`, `copy(from, to)`, `read_dir(path) -> Result<Vec<String>, String>` |
+| `std::fs` | `read_to_string(path)`, `write(path, contents)`, `append(path, contents)`, `exists(path)`, `is_file(path)`, `is_dir(path)`, `create_dir(path)`, `create_dir_all(path)`, `remove_file(path)`, `remove_dir(path)`, `remove_dir_all(path)`, `rename(from, to)`, `copy(from, to)`, `read_dir(path) -> Result<Vec<String>, String>`; streams: `open(path)`, `create(path)`, `open_append(path)`, `open_read_write(path)`, `open_mode(path, OpenMode) -> Result<Stream, String>` (`Stream`, aliased as `File`, with `read_to_string`, `read_line`, `write`, `flush`, `seek`, `tell`, `close`, `is_open`, and automatic `Drop`) |
 | `std::io` | `read_line() -> String` (reads stdin without the trailing newline) |
 | `std::env` | `args() -> Vec<String>`, `var(name: &str) -> Option<String>` |
 | `std::time` | `now_millis() -> i64` (Unix epoch ms), `sleep_millis(ms: u64)` |
@@ -1197,6 +1197,32 @@ fn main() -> Result<(), String> {
 zeros, trailing commas and out-of-range numbers. `stringify` emits compact JSON and writes
 non-finite `Number` values as `null`; `std::marshal` owns C strings safely and validates UTF-16
 surrogate pairs.
+
+File streams are opened with `fs::open` (read-only), `fs::create` (create/truncate for
+writing), `fs::open_append`, `fs::open_read_write`, or `fs::open_mode` with
+`OpenMode::{Read, Write, Append, ReadWrite}`:
+
+```rust
+use std::fs;
+
+fn main() -> Result<(), String> {
+    let mut out = fs::create("data.txt")?;
+    out.write("alpha\nbeta\n")?;
+    out.close()?;
+
+    let mut input = fs::open("data.txt")?;
+    while let Some(line) = input.read_line()? {
+        println!("{}", line);
+    }
+    Ok(())
+}
+```
+
+`Stream::read_line` returns `Ok(None)` at end of file and strips the trailing newline.
+`write` writes all bytes, `flush` flushes buffered output, `seek(offset)` moves from the start
+of the file, and `tell` returns the current byte offset. Streams close automatically when
+dropped; calling `close` explicitly marks the stream closed and makes later operations return
+an error.
 
 Networking, HTTP, crypto, async, regex, logging, CLI and database modules are not
 implemented yet.

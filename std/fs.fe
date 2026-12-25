@@ -13,6 +13,14 @@ extern "C" {
     fn iron_fs_rename(from: &str, to: &str) -> bool;
     fn iron_fs_copy(from: &str, to: &str) -> bool;
     fn iron_fs_read_dir(path: &str, out: &mut String) -> bool;
+    fn iron_fs_stream_open(path: &str, mode: i32) -> *mut c_void;
+    fn iron_fs_stream_write(handle: *mut c_void, contents: &str) -> bool;
+    fn iron_fs_stream_flush(handle: *mut c_void) -> bool;
+    fn iron_fs_stream_read_to_string(handle: *mut c_void, out: &mut String) -> bool;
+    fn iron_fs_stream_read_line(handle: *mut c_void, out: &mut String) -> i32;
+    fn iron_fs_stream_close(handle: *mut c_void) -> bool;
+    fn iron_fs_stream_seek(handle: *mut c_void, offset: i64, whence: i32) -> bool;
+    fn iron_fs_stream_tell(handle: *mut c_void) -> i64;
 }
 
 /// Read a whole file as UTF-8 text.
@@ -134,4 +142,168 @@ pub fn read_dir(path: &str) -> Result<Vec<String>, String> {
         i += 1;
     }
     Result::Ok(names)
+}
+
+/// How a file stream is opened.
+pub enum OpenMode {
+    Read,
+    Write,
+    Append,
+    ReadWrite,
+}
+
+/// A file stream backed by a C `FILE*`.
+///
+/// The stream is closed automatically when dropped unless `close` was
+/// called first.
+pub struct Stream {
+    handle: *mut c_void,
+}
+
+/// Alias for [`Stream`].
+pub type File = Stream;
+
+impl Stream {
+    /// True while the underlying handle has not been closed.
+    pub fn is_open(&self) -> bool {
+        self.handle != 0 as *mut c_void
+    }
+
+    /// Read from the current position to the end of the file.
+    pub fn read_to_string(&mut self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut out = String::new();
+        if iron_fs_stream_read_to_string(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read from stream"))
+        }
+    }
+
+    /// Read the next line without its trailing newline.
+    /// Returns `Ok(None)` at end of file.
+    pub fn read_line(&mut self) -> Result<Option<String>, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut line = String::new();
+        let status = iron_fs_stream_read_line(self.handle, &mut line);
+        if status < 0 {
+            Result::Err(String::from("could not read from stream"))
+        } else if status == 0 {
+            Result::Ok(Option::None)
+        } else {
+            Result::Ok(Option::Some(line))
+        }
+    }
+
+    /// Write all bytes at the current position.
+    pub fn write(&mut self, contents: &str) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        if iron_fs_stream_write(self.handle, contents) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not write to stream"))
+        }
+    }
+
+    /// Flush buffered output to the file.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        if iron_fs_stream_flush(self.handle) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not flush stream"))
+        }
+    }
+
+    /// Seek to `offset` bytes from the start of the file.
+    pub fn seek(&mut self, offset: i64) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        if iron_fs_stream_seek(self.handle, offset, 0) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not seek stream"))
+        }
+    }
+
+    /// Current byte offset from the start of the file.
+    pub fn tell(&mut self) -> Result<i64, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let pos = iron_fs_stream_tell(self.handle);
+        if pos < 0 {
+            Result::Err(String::from("could not get stream position"))
+        } else {
+            Result::Ok(pos)
+        }
+    }
+
+    /// Close the stream explicitly. Dropping also closes it.
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is already closed"));
+        }
+        let handle = self.handle;
+        self.handle = 0 as *mut c_void;
+        if iron_fs_stream_close(handle) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not close stream"))
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.handle != 0 as *mut c_void {
+            iron_fs_stream_close(self.handle);
+            self.handle = 0 as *mut c_void;
+        }
+    }
+}
+
+/// Open a file for reading and return a stream.
+pub fn open(path: &str) -> Result<Stream, String> {
+    open_mode(path, OpenMode::Read)
+}
+
+/// Create or truncate a file for writing and return a stream.
+pub fn create(path: &str) -> Result<Stream, String> {
+    open_mode(path, OpenMode::Write)
+}
+
+/// Open (or create) a file for appending and return a stream.
+pub fn open_append(path: &str) -> Result<Stream, String> {
+    open_mode(path, OpenMode::Append)
+}
+
+/// Open (or create) a file for reading and writing and return a stream.
+pub fn open_read_write(path: &str) -> Result<Stream, String> {
+    open_mode(path, OpenMode::ReadWrite)
+}
+
+/// Open a file with an explicit mode and return a stream.
+pub fn open_mode(path: &str, mode: OpenMode) -> Result<Stream, String> {
+    let code: i32 = match mode {
+        OpenMode::Read => 0,
+        OpenMode::Write => 1,
+        OpenMode::Append => 2,
+        OpenMode::ReadWrite => 3,
+    };
+    let handle = iron_fs_stream_open(path, code);
+    if handle == 0 as *mut c_void {
+        Result::Err(format!("could not open file: {}", path))
+    } else {
+        Result::Ok(Stream { handle: handle })
+    }
 }

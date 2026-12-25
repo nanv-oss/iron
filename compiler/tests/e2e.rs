@@ -1055,6 +1055,107 @@ fn main() -> Result<(), String> {
 }
 
 #[test]
+fn std_fs_stream_runs() {
+    expect_run_leak_check(
+        "std_fs_stream",
+        &[(
+            "root.fe",
+            r#"
+use std::fs;
+
+fn main() -> Result<(), String> {
+    if fs::exists("stream_test.txt") {
+        fs::remove_file("stream_test.txt")?;
+    }
+    let mut out = fs::create("stream_test.txt")?;
+    out.write("alpha\nbeta\n")?;
+    out.flush()?;
+    println!("open_out={}", out.is_open());
+    out.close()?;
+    println!("closed={}", out.is_open());
+    match out.write("x") {
+        Ok(_) => println!("closed_write=ok"),
+        Err(_) => println!("closed_write=err"),
+    }
+    let mut app = fs::open_append("stream_test.txt")?;
+    app.write("gamma")?;
+    app.close()?;
+    let mut input: fs::File = fs::open("stream_test.txt")?;
+    match input.read_line()? {
+        Some(line) => println!("line1={}", line),
+        None => println!("line1=none"),
+    }
+    println!("tell1={}", input.tell()?);
+    match input.read_line()? {
+        Some(line) => println!("line2={}", line),
+        None => println!("line2=none"),
+    }
+    match input.read_line()? {
+        Some(line) => println!("line3={}", line),
+        None => println!("line3=none"),
+    }
+    match input.read_line()? {
+        Some(line) => println!("line4={}", line),
+        None => println!("line4=none"),
+    }
+    input.seek(0)?;
+    let all = input.read_to_string()?;
+    println!("all={}", all.replace("\n", "|"));
+    input.close()?;
+
+    let mut rw = fs::open_read_write("stream_rw.txt")?;
+    rw.write("hello")?;
+    rw.flush()?;
+    rw.seek(0)?;
+    println!("rw={}", rw.read_to_string()?);
+    rw.close()?;
+
+    {
+        let mut dropped = fs::create("stream_drop.txt")?;
+        dropped.write("auto")?;
+    }
+    println!("drop_content={}", fs::read_to_string("stream_drop.txt")?);
+    fs::remove_file("stream_drop.txt")?;
+
+    match fs::open("stream_missing_file.txt") {
+        Ok(mut stream) => {
+            stream.close()?;
+            println!("missing=ok");
+        }
+        Err(_) => println!("missing=err"),
+    }
+
+    fs::remove_file("stream_test.txt")?;
+    fs::remove_file("stream_rw.txt")?;
+
+    let mut mode_file = fs::open_mode("stream_mode.txt", fs::OpenMode::Write)?;
+    mode_file.write("mode")?;
+    mode_file.close()?;
+    println!("mode={}", fs::read_to_string("stream_mode.txt")?);
+    fs::remove_file("stream_mode.txt")?;
+    Result::Ok(())
+}
+"#,
+        )],
+        &[
+            "open_out=true",
+            "closed=false",
+            "closed_write=err",
+            "line1=alpha",
+            "tell1=6",
+            "line2=beta",
+            "line3=gamma",
+            "line4=none",
+            "all=alpha|beta|gamma",
+            "rw=hello",
+            "drop_content=auto",
+            "missing=err",
+            "mode=mode",
+        ],
+    );
+}
+
+#[test]
 fn std_json_runs() {
     expect_run_leak_check(
         "std_json",

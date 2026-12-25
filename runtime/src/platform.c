@@ -432,6 +432,111 @@ bool iron_fs_read_dir(IronStr path, IronString* out) {
 #endif
 }
 
+void* iron_fs_stream_open(IronStr path, int32_t mode) {
+    char* p = dup_str(path);
+    FILE* f = NULL;
+    if (mode == 0) {
+        f = fopen(p, "rb");
+    } else if (mode == 1) {
+        f = fopen(p, "wb");
+    } else if (mode == 2) {
+        f = fopen(p, "ab");
+    } else if (mode == 3) {
+        f = fopen(p, "r+b");
+        if (f == NULL) {
+            f = fopen(p, "w+b");
+        }
+    }
+    iron_free(p);
+    return (void*)f;
+}
+
+bool iron_fs_stream_write(void* handle, IronStr contents) {
+    if (handle == NULL) {
+        return false;
+    }
+    FILE* f = (FILE*)handle;
+    if (contents.len > 0 &&
+        fwrite(contents.data, 1, contents.len, f) != contents.len) {
+        return false;
+    }
+    return true;
+}
+
+bool iron_fs_stream_flush(void* handle) {
+    if (handle == NULL) {
+        return false;
+    }
+    return fflush((FILE*)handle) == 0;
+}
+
+bool iron_fs_stream_read_to_string(void* handle, IronString* out) {
+    if (handle == NULL) {
+        return false;
+    }
+    FILE* f = (FILE*)handle;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        iron_string_append_str(out, iron_str(buf, n));
+    }
+    return ferror(f) == 0;
+}
+
+int32_t iron_fs_stream_read_line(void* handle, IronString* out) {
+    if (handle == NULL) {
+        return -1;
+    }
+    FILE* f = (FILE*)handle;
+    int c = 0;
+    bool any = false;
+    while ((c = fgetc(f)) != EOF) {
+        any = true;
+        if (c == '\n') {
+            break;
+        }
+        if (c == '\r') {
+            continue;
+        }
+        iron_string_append_char(out, (uint32_t)(unsigned char)c);
+    }
+    if (ferror(f)) {
+        return -1;
+    }
+    if (!any) {
+        return 0;
+    }
+    return 1;
+}
+
+bool iron_fs_stream_close(void* handle) {
+    if (handle == NULL) {
+        return false;
+    }
+    return fclose((FILE*)handle) == 0;
+}
+
+bool iron_fs_stream_seek(void* handle, int64_t offset, int32_t whence) {
+    if (handle == NULL) {
+        return false;
+    }
+    int origin = SEEK_SET;
+    if (whence == 1) {
+        origin = SEEK_CUR;
+    } else if (whence == 2) {
+        origin = SEEK_END;
+    }
+    return fseek((FILE*)handle, (long)offset, origin) == 0;
+}
+
+int64_t iron_fs_stream_tell(void* handle) {
+    if (handle == NULL) {
+        return -1;
+    }
+    long pos = ftell((FILE*)handle);
+    return pos < 0 ? -1 : (int64_t)pos;
+}
+
 bool iron_str_parse_f64(IronStr s, double* out) {
     char* p = (char*)iron_alloc(s.len + 1);
     if (s.len > 0 && s.data != NULL) {

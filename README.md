@@ -52,9 +52,10 @@ Requirements: Rust and a C compiler (MSVC auto-detected on Windows; `cc`/`clang`
   (with the runtime included; Windows shared builds also install the import library),
   `-l`/`-L` and `#[link("...")]` for native libraries.
 - **Standard library**: prelude `Option`/`Result`, file system (`std::fs` with recursive
-  directory operations and directory listing), environment/process/threads/time, JSON parsing
-  and serialization (`std::json`), C-string/UTF-16 marshaling (`std::marshal`), and extended
-  `String`/`str` search, slicing, replacement, repeat, reverse and Unicode helpers.
+  directory operations, directory listing, and streaming `open`/`create`/append/read-write
+  `Stream` handles), environment/process/threads/time, JSON parsing and serialization
+  (`std::json`), C-string/UTF-16 marshaling (`std::marshal`), and extended `String`/`str`
+  search, slicing, replacement, repeat, reverse and Unicode helpers.
 - **Module search paths**: `-M` / `--module-path`, `IRON_PATH`, and an implicit `modules/`
   directory next to the root file, in addition to the declaring file's directory.
 - **Incremental builds & optimization**: each source file's TIR is cached under

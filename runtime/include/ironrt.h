@@ -131,6 +131,14 @@ bool iron_fs_remove_dir_all(IronStr path);
 bool iron_fs_rename(IronStr from, IronStr to);
 bool iron_fs_copy(IronStr from, IronStr to);
 bool iron_fs_read_dir(IronStr path, IronString* out);
+void* iron_fs_stream_open(IronStr path, int32_t mode);
+bool iron_fs_stream_write(void* handle, IronStr contents);
+bool iron_fs_stream_flush(void* handle);
+bool iron_fs_stream_read_to_string(void* handle, IronString* out);
+int32_t iron_fs_stream_read_line(void* handle, IronString* out);
+bool iron_fs_stream_close(void* handle);
+bool iron_fs_stream_seek(void* handle, int64_t offset, int32_t whence);
+int64_t iron_fs_stream_tell(void* handle);
 bool iron_str_parse_f64(IronStr s, double* out);
 
 /* Marshaling helpers: owned C strings and UTF-8 <-> UTF-16 conversion. */
