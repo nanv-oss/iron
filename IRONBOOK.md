@@ -943,10 +943,12 @@ Reference lifetimes are checked at function/method boundaries:
 - Elision follows the usual rules: a method return reference is tied to the receiver; a free
   function with one reference input ties it to that input; a function returning a literal with
   no reference inputs may use `'static` (or an elided return treated as static).
-- Returned references are tracked by origin. Returning a reference to a local value (directly,
-  through a variable, method call, or block result) is rejected. Returning a parameter
-  reference with a different lifetime than the declared return lifetime is a lifetime
-  mismatch.
+- Returned references and borrowed slices (`&str`, `&[T]`) are tracked by origin. Returning one
+  that borrows a local value (directly, through a variable or temporary such as
+  `utf8_to_utf16(...).as_slice()`, method call, or block result) is rejected. Returning a
+  parameter reference with a different lifetime than the declared return lifetime is a
+  lifetime mismatch. Temporary owning values promoted to support a local slice stay alive for
+  the enclosing scope; slices are copyable views.
 - Calls returning references inherit the origins of arguments matching the return lifetime;
   a returned reference borrowed from a caller's local is rejected if that local dies before
   the return.

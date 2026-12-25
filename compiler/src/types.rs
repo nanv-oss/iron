@@ -243,6 +243,7 @@ impl Ty {
             | Ty::Ref(..)
             | Ty::RawPtr(..)
             | Ty::FnPtr(..)
+            | Ty::Slice(_)
             | Ty::Dyn(_) => true,
             Ty::Tuple(items) => items.iter().all(|t| t.is_copy()),
             _ => false,

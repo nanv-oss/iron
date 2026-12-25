@@ -3414,11 +3414,10 @@ impl Checker {
 
     fn ty_contains_ref(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Str | Ty::Ref(..) => true,
-            Ty::Vec(inner)
-            | Ty::Slice(inner)
-            | Ty::Array(inner, _)
-            | Ty::RawPtr(_, inner) => self.ty_contains_ref(inner),
+            Ty::Str | Ty::Ref(..) | Ty::Slice(_) => true,
+            Ty::Vec(inner) | Ty::Array(inner, _) | Ty::RawPtr(_, inner) => {
+                self.ty_contains_ref(inner)
+            }
             Ty::Tuple(items) => items.iter().any(|t| self.ty_contains_ref(t)),
             Ty::HashMap(k, v) => self.ty_contains_ref(k) || self.ty_contains_ref(v),
             Ty::Adt { args, .. } => args.iter().any(|t| self.ty_contains_ref(t)),
@@ -3436,12 +3435,15 @@ impl Checker {
         }
         if let Some((root, path)) = Self::place_path_from_expr(e) {
             if let Some(local) = self.lookup_local_by_c(&root) {
-                if matches!(local.ty, Ty::Ref(..) | Ty::RawPtr(..)) {
+                if matches!(local.ty, Ty::Ref(..) | Ty::RawPtr(..) | Ty::Slice(_)) {
                     if !local.origins.is_empty() {
                         return local.origins.clone();
                     }
                     if matches!(local.ty, Ty::RawPtr(..)) {
                         return vec![RefOrigin::Static];
+                    }
+                    if matches!(local.ty, Ty::Slice(_)) {
+                        return vec![RefOrigin::Local(root, path)];
                     }
                 } else {
                     return vec![RefOrigin::Local(root, path)];
@@ -3527,6 +3529,8 @@ impl Checker {
                 .get(&(e.span.start, e.span.end))
                 .cloned()
                 .unwrap_or_default(),
+            TExprKind::VecAsSlice { vec, .. } => self.borrow_origins_of_expr(vec),
+            TExprKind::ArrayAsSlice { array, .. } => self.borrow_origins_of_expr(array),
             TExprKind::Deref(inner) => self.expr_origins(inner),
             _ => Vec::new(),
         }
@@ -11331,9 +11335,8 @@ fn type_expr_contains_ref(te: &TypeExpr) -> bool {
             _ => false,
         }),
         TypeExprKind::RawPtr { inner, .. } => type_expr_contains_ref(inner),
-        TypeExprKind::Array { elem, .. } | TypeExprKind::Slice(elem) => {
-            type_expr_contains_ref(elem)
-        }
+        TypeExprKind::Slice(_) => true,
+        TypeExprKind::Array { elem, .. } => type_expr_contains_ref(elem),
         TypeExprKind::Tuple(items) => items.iter().any(type_expr_contains_ref),
         TypeExprKind::FnPtr { params, ret } => {
             params.iter().any(type_expr_contains_ref) || type_expr_contains_ref(ret)

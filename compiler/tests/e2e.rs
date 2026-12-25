@@ -1710,6 +1710,66 @@ fn main() {
 }
 
 #[test]
+fn lifetime_rejects_local_slice_return() {
+    expect_error(
+        "lifetime_local_slice_temp",
+        &[(
+            "root.fe",
+            r#"
+use std::marshal;
+fn names() -> &[u16] {
+    marshal::utf8_to_utf16("Iron").as_slice()
+}
+fn main() {
+    println!("{}", names().len());
+}
+"#,
+        )],
+        "cannot return reference to local",
+    );
+    expect_error(
+        "lifetime_local_slice_vec",
+        &[(
+            "root.fe",
+            r#"
+fn local_vec() -> &[i32] {
+    let values = vec![1, 2];
+    values.as_slice()
+}
+fn main() {
+    println!("{}", local_vec().len());
+}
+"#,
+        )],
+        "cannot return reference to local",
+    );
+}
+
+#[test]
+fn slice_lifetimes_run() {
+    expect_run_leak_check(
+        "slice_lifetimes",
+        &[(
+            "root.fe",
+            r#"
+use std::marshal;
+
+fn passthrough<'a>(values: &'a [u16]) -> &'a [u16] {
+    values
+}
+
+fn main() {
+    let class_name = marshal::utf8_to_utf16("IronWin32\0").as_slice();
+    let copy = passthrough(class_name);
+    println!("len={} first={} copy={}", class_name.len(), class_name[0], copy.len());
+}
+"#,
+        )],
+        &["len=10 first=73 copy=10"],
+    );
+}
+
+#[test]
 fn lifetime_rejects_mismatch_and_unknown() {
     expect_error(
         "lifetime_mismatch",
