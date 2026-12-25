@@ -1,5 +1,6 @@
 mod win32;
 use win32::*;
+use std::marshal;
 
 extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == WM_DESTROY {
@@ -11,10 +12,8 @@ extern "C" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> is
 
 fn main() {
     // UTF-16 class name "IronWin32" and window title "Iron Win32 Demo".
-    let class_name: [u16; 10] = [73, 114, 111, 110, 87, 105, 110, 51, 50, 0];
-    let window_title: [u16; 16] = [
-        73, 114, 111, 110, 32, 87, 105, 110, 51, 50, 32, 68, 101, 109, 111, 0,
-    ];
+    let class_name = marshal::utf8_to_utf16("IronWin32\0").as_slice();
+    let window_title = marshal::utf8_to_utf16("Iron Win32 Demo\0").as_slice();
 
     let instance = unsafe { GetModuleHandleW(0 as *const u16) };
     let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };

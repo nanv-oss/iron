@@ -1,5 +1,6 @@
 mod win32;
 use win32::*;
+use std::marshal;
 
 const PADDLE_WIDTH: i32 = 12;
 const PADDLE_HEIGHT: i32 = 84;
@@ -37,9 +38,8 @@ fn clamp_paddle(y: i32, max_y: i32) -> i32 {
 }
 
 fn main() {
-    // UTF-16 class name "IronPong" and window title "Iron Pong".
-    let class_name: [u16; 9] = [73, 114, 111, 110, 80, 111, 110, 103, 0];
-    let window_title: [u16; 10] = [73, 114, 111, 110, 32, 80, 111, 110, 103, 0];
+    let class_name = marshal::utf8_to_utf16("IronPong\0").as_slice();
+    let window_title = marshal::utf8_to_utf16("Iron Pong\0").as_slice();
 
     let instance = unsafe { GetModuleHandleW(0 as *const u16) };
     let cursor = unsafe { LoadCursorW(0 as *mut c_void, IDC_ARROW as *const u16) };

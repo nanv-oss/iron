@@ -1,3 +1,9 @@
+fn mutate(x: &mut String) {
+    x.push_str(", World!");
+}
+
 fn main() {
-    println!("Hello, Iron!");
+    let mut val: String = String::from("Hello");
+    mutate(&mut val);
+    println!("{}", val);
 }
