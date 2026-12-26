@@ -960,3 +960,7 @@ int64_t iron_net_udp_recv_from(void* ptr, size_t max, IronString* data_out,
     free(buf);
     return (int64_t)got;
 }
+
+void iron_net_bytes_to_string(IronNetBytes data, IronString* out) {
+    iron_string_append_str(out, iron_str((const char*)data.data, data.len));
+}

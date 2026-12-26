@@ -1,0 +1,1342 @@
+//! HTTP/1.1 client and server helpers built on `std::net`.
+//!
+//! Plain HTTP (`http://`) is supported; HTTPS/TLS is not implemented. The
+//! client sends `Connection: close` by default and the server writes one
+//! response per connection.
+//!
+//! ```iron
+//! use std::http::{Client, Response};
+//!
+//! let mut client = Client::new();
+//! let response = client.get("http://127.0.0.1:8080/health").unwrap();
+//! println!("{} {}", response.status, response.body.as_str());
+//! ```
+
+use std::net;
+use std::net::{TcpListener, TcpStream};
+
+/// HTTP request method.
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Head,
+    Options,
+    Trace,
+    Connect,
+}
+
+extend Method {
+    /// Uppercase method name.
+    pub fn as_str(&self) -> &str {
+        when self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Patch => "PATCH",
+            Method::Head => "HEAD",
+            Method::Options => "OPTIONS",
+            Method::Trace => "TRACE",
+            Method::Connect => "CONNECT",
+        }
+    }
+}
+
+/// Parse an HTTP method name.
+pub fn parse_method(text: &str) -> Option<Method> {
+    let upper = text.trim().to_uppercase();
+    if upper.as_str() == "GET" {
+        return Option::Some(Method::Get);
+    }
+    if upper.as_str() == "POST" {
+        return Option::Some(Method::Post);
+    }
+    if upper.as_str() == "PUT" {
+        return Option::Some(Method::Put);
+    }
+    if upper.as_str() == "DELETE" {
+        return Option::Some(Method::Delete);
+    }
+    if upper.as_str() == "PATCH" {
+        return Option::Some(Method::Patch);
+    }
+    if upper.as_str() == "HEAD" {
+        return Option::Some(Method::Head);
+    }
+    if upper.as_str() == "OPTIONS" {
+        return Option::Some(Method::Options);
+    }
+    if upper.as_str() == "TRACE" {
+        return Option::Some(Method::Trace);
+    }
+    if upper.as_str() == "CONNECT" {
+        return Option::Some(Method::Connect);
+    }
+    Option::None
+}
+
+/// Reason phrase for a standard HTTP status code.
+pub fn status_text(code: u16) -> String {
+    if code == 200 {
+        return String::from("OK");
+    }
+    if code == 201 {
+        return String::from("Created");
+    }
+    if code == 202 {
+        return String::from("Accepted");
+    }
+    if code == 204 {
+        return String::from("No Content");
+    }
+    if code == 206 {
+        return String::from("Partial Content");
+    }
+    if code == 301 {
+        return String::from("Moved Permanently");
+    }
+    if code == 302 {
+        return String::from("Found");
+    }
+    if code == 303 {
+        return String::from("See Other");
+    }
+    if code == 304 {
+        return String::from("Not Modified");
+    }
+    if code == 307 {
+        return String::from("Temporary Redirect");
+    }
+    if code == 308 {
+        return String::from("Permanent Redirect");
+    }
+    if code == 400 {
+        return String::from("Bad Request");
+    }
+    if code == 401 {
+        return String::from("Unauthorized");
+    }
+    if code == 403 {
+        return String::from("Forbidden");
+    }
+    if code == 404 {
+        return String::from("Not Found");
+    }
+    if code == 405 {
+        return String::from("Method Not Allowed");
+    }
+    if code == 408 {
+        return String::from("Request Timeout");
+    }
+    if code == 409 {
+        return String::from("Conflict");
+    }
+    if code == 411 {
+        return String::from("Length Required");
+    }
+    if code == 413 {
+        return String::from("Payload Too Large");
+    }
+    if code == 415 {
+        return String::from("Unsupported Media Type");
+    }
+    if code == 418 {
+        return String::from("I'm a teapot");
+    }
+    if code == 429 {
+        return String::from("Too Many Requests");
+    }
+    if code == 500 {
+        return String::from("Internal Server Error");
+    }
+    if code == 501 {
+        return String::from("Not Implemented");
+    }
+    if code == 502 {
+        return String::from("Bad Gateway");
+    }
+    if code == 503 {
+        return String::from("Service Unavailable");
+    }
+    if code == 504 {
+        return String::from("Gateway Timeout");
+    }
+    String::from("Unknown")
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    b
+}
+
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if ascii_lower_byte(a.byte_at(i)) != ascii_lower_byte(b.byte_at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn lower_ascii(text: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < text.len() {
+        out.push(ascii_lower_byte(text.byte_at(i)) as char);
+        i += 1;
+    }
+    out
+}
+
+/// A single HTTP header.
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// Ordered HTTP headers with case-insensitive name lookup.
+pub struct Headers {
+    pub entries: Vec<Header>,
+}
+
+extend Headers {
+    /// Create an empty header collection.
+    pub fn new() -> Headers {
+        Headers { entries: Vec::new() }
+    }
+
+    /// Append a header without removing existing values with the same name.
+    pub fn add(&mut self, name: &str, value: &str) {
+        self.entries.push(Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    /// Replace all existing values for `name` with a single value.
+    pub fn set(&mut self, name: &str, value: &str) {
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if eq_ignore_case(self.entries[i].name.as_str(), name) {
+                let _ = self.entries.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.entries.push(Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    /// First value for `name`, or `None`.
+    pub fn get(&self, name: &str) -> Option<String> {
+        for item in &self.entries {
+            if eq_ignore_case(item.name.as_str(), name) {
+                return Option::Some(item.value.as_str().to_string());
+            }
+        }
+        Option::None
+    }
+
+    /// All values for `name`, in order.
+    pub fn get_all(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for item in &self.entries {
+            if eq_ignore_case(item.name.as_str(), name) {
+                out.push(item.value.as_str().to_string());
+            }
+        }
+        out
+    }
+
+    /// Whether a header named `name` is present.
+    pub fn contains(&self, name: &str) -> bool {
+        for item in &self.entries {
+            if eq_ignore_case(item.name.as_str(), name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove all values for `name`.
+    pub fn remove(&mut self, name: &str) {
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if eq_ignore_case(self.entries[i].name.as_str(), name) {
+                let _ = self.entries.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Number of header lines.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when there are no headers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() == 0
+    }
+
+    /// Remove all headers.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Append a header line directly from an existing [`Header`].
+    pub fn push_header(&mut self, header: &Header) {
+        self.entries.push(Header {
+            name: header.name.as_str().to_string(),
+            value: header.value.as_str().to_string(),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL and query helpers
+// ---------------------------------------------------------------------------
+
+/// A parsed `http://` URL.
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+}
+
+/// One decoded `key=value` query component.
+pub struct QueryPair {
+    pub key: String,
+    pub value: String,
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b as i64) - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return (b as i64) - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return (b as i64) - 87;
+    }
+    return -1;
+}
+
+/// Percent-encode a string for use in a URL component.
+pub fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    let hex = "0123456789ABCDEF";
+    let mut i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126;
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex.byte_at((b >> 4) as usize) as char);
+            out.push(hex.byte_at((b & 15) as usize) as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn percent_decode_bytes(text: &str, plus_as_space: bool) -> Result<String, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 37 {
+            if i + 2 >= text.len() {
+                return Result::Err(String::from("incomplete percent escape"));
+            }
+            let hi = hex_value(text.byte_at(i + 1));
+            let lo = hex_value(text.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Result::Err(String::from("invalid percent escape"));
+            }
+            bytes.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else if b == 43 && plus_as_space {
+            bytes.push(32);
+            i += 1;
+        } else {
+            bytes.push(b);
+            i += 1;
+        }
+    }
+    Result::Ok(net::bytes_to_string(bytes.as_slice()))
+}
+
+/// Decode percent-escapes in a URL component.
+pub fn percent_decode(text: &str) -> Result<String, String> {
+    percent_decode_bytes(text, false)
+}
+
+/// Parse a URL query string into decoded key/value pairs.
+pub fn parse_query(query: &str) -> Vec<QueryPair> {
+    let mut out: Vec<QueryPair> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    let len = query.len();
+    while i <= len {
+        if i == len || query.byte_at(i) == 38 {
+            if i > start {
+                let part = query.substring(start, i);
+                let eq = part.find("=");
+                let mut raw_key = part.as_str().to_string();
+                let mut raw_val = String::new();
+                if eq >= 0 {
+                    let pos = eq as usize;
+                    raw_key = part.substring(0, pos);
+                    raw_val = part.substring(pos + 1, part.len());
+                }
+                let key = when percent_decode_bytes(raw_key.as_str(), true) {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => raw_key.as_str().to_string(),
+                };
+                let value = when percent_decode_bytes(raw_val.as_str(), true) {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => raw_val.as_str().to_string(),
+                };
+                out.push(QueryPair { key: key, value: value });
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_first(text: &str, a: u8, b: u8) -> i64 {
+    let mut i = 0;
+    while i < text.len() {
+        let c = text.byte_at(i);
+        if c == a || c == b {
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn parse_decimal_u16(text: &str) -> Result<u16, String> {
+    if text.len() == 0 {
+        return Result::Err(String::from("empty number"));
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return Result::Err(format!("invalid number `{}`", text));
+        }
+        value = value * 10 + (b - 48) as u64;
+        if value > 65535 {
+            return Result::Err(format!("number out of range `{}`", text));
+        }
+        i += 1;
+    }
+    Result::Ok(value as u16)
+}
+
+fn parse_decimal_usize(text: &str) -> Result<usize, String> {
+    if text.len() == 0 {
+        return Result::Err(String::from("empty number"));
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return Result::Err(format!("invalid number `{}`", text));
+        }
+        let digit = (b - 48) as u64;
+        if value > (9223372036854775807u64 - digit) / 10 {
+            return Result::Err(format!("number out of range `{}`", text));
+        }
+        value = value * 10 + digit;
+        i += 1;
+    }
+    Result::Ok(value as usize)
+}
+
+fn parse_hex_usize(text: &str) -> Result<usize, String> {
+    if text.len() == 0 {
+        return Result::Err(String::from("empty hexadecimal number"));
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let d = hex_value(text.byte_at(i));
+        if d < 0 {
+            return Result::Err(format!("invalid hexadecimal number `{}`", text));
+        }
+        if value > (9223372036854775807u64 - (d as u64)) / 16 {
+            return Result::Err(format!("hexadecimal number out of range `{}`", text));
+        }
+        value = value * 16 + (d as u64);
+        i += 1;
+    }
+    Result::Ok(value as usize)
+}
+
+extend Url {
+    /// Parse an absolute `http://host[:port][/path][?query]` URL.
+    pub fn parse(input: &str) -> Result<Url, String> {
+        let trimmed = input.trim();
+        let hash = trimmed.find("#");
+        let without_fragment = if hash >= 0 {
+            trimmed.substring(0, hash as usize)
+        } else {
+            trimmed.to_string()
+        };
+        let scheme_end = without_fragment.find("://");
+        if scheme_end < 0 {
+            return Result::Err(String::from("URL must include a scheme"));
+        }
+        let scheme_pos = scheme_end as usize;
+        let scheme = without_fragment.substring(0, scheme_pos);
+        if !eq_ignore_case(scheme.as_str(), "http") {
+            if eq_ignore_case(scheme.as_str(), "https") {
+                return Result::Err(String::from("HTTPS is not supported by std::http"));
+            }
+            return Result::Err(format!("unsupported URL scheme `{}`", scheme.as_str()));
+        }
+        let after = without_fragment.substring(scheme_pos + 3, without_fragment.len());
+        let mut auth_end = after.len();
+        let slash = after.find("/");
+        if slash >= 0 && (slash as usize) < auth_end {
+            auth_end = slash as usize;
+        }
+        let question = after.find("?");
+        if question >= 0 && (question as usize) < auth_end {
+            auth_end = question as usize;
+        }
+        let authority = after.substring(0, auth_end);
+        let remainder = after.substring(auth_end, after.len());
+        if authority.len() == 0 {
+            return Result::Err(String::from("URL host is empty"));
+        }
+        let mut host = String::new();
+        let mut port_value: u16 = 80;
+        if authority.starts_with("[") {
+            let close = authority.find("]");
+            if close < 0 {
+                return Result::Err(String::from("invalid IPv6 host"));
+            }
+            let close_pos = close as usize;
+            host = authority.substring(1, close_pos);
+            if close_pos + 1 < authority.len() {
+                if authority.byte_at(close_pos + 1) != 58 {
+                    return Result::Err(String::from("invalid URL authority"));
+                }
+                let port_text = authority.substring(close_pos + 2, authority.len());
+                port_value = parse_decimal_u16(port_text.as_str())?;
+            }
+        } else {
+            let colon = authority.find(":");
+            if colon >= 0 {
+                let colon_pos = colon as usize;
+                host = authority.substring(0, colon_pos);
+                let port_text = authority.substring(colon_pos + 1, authority.len());
+                if port_text.len() > 0 {
+                    port_value = parse_decimal_u16(port_text.as_str())?;
+                } else {
+                    return Result::Err(String::from("URL port is empty"));
+                }
+            } else {
+                host = authority.as_str().to_string();
+            }
+        }
+        if host.len() == 0 {
+            return Result::Err(String::from("URL host is empty"));
+        }
+        let mut path = String::from("/");
+        let mut query = String::new();
+        if remainder.len() > 0 {
+            if remainder.starts_with("?") {
+                query = remainder.substring(1, remainder.len());
+            } else {
+                let q = remainder.find("?");
+                if q >= 0 {
+                    let qpos = q as usize;
+                    path = remainder.substring(0, qpos);
+                    query = remainder.substring(qpos + 1, remainder.len());
+                } else {
+                    path = remainder.as_str().to_string();
+                }
+            }
+        }
+        if path.len() == 0 {
+            path = String::from("/");
+        }
+        Result::Ok(Url {
+            scheme: scheme,
+            host: host,
+            port: port_value,
+            path: path,
+            query: query,
+        })
+    }
+
+    /// Request target (`/path` plus `?query` when present).
+    pub fn request_target(&self) -> String {
+        if self.query.len() == 0 {
+            return self.path.as_str().to_string();
+        }
+        format!("{}?{}", self.path.as_str(), self.query.as_str())
+    }
+
+    fn host_literal(&self) -> String {
+        let mut host_part = String::new();
+        let has_colon = self.host.find(":") >= 0;
+        if has_colon {
+            host_part.push('[');
+            host_part.push_str(self.host.as_str());
+            host_part.push(']');
+        } else {
+            host_part.push_str(self.host.as_str());
+        }
+        host_part
+    }
+
+    /// Value for the HTTP `Host` header.
+    pub fn host_header(&self) -> String {
+        let host_part = self.host_literal();
+        if self.port == 80 {
+            return format!("{}", host_part.as_str());
+        }
+        format!("{}:{}", host_part.as_str(), self.port)
+    }
+
+    /// `host:port` address suitable for [`TcpStream::connect`].
+    pub fn socket_addr(&self) -> String {
+        format!("{}:{}", self.host_literal().as_str(), self.port)
+    }
+
+    /// First query parameter with the given decoded name.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        let pairs = parse_query(self.query.as_str());
+        for pair in &pairs {
+            if pair.key.as_str() == name {
+                return Option::Some(pair.value.as_str().to_string());
+            }
+        }
+        Option::None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and responses
+// ---------------------------------------------------------------------------
+
+/// An HTTP request.
+pub struct Request {
+    pub method: Method,
+    pub path: String,
+    pub query: String,
+    pub version: String,
+    pub headers: Headers,
+    pub body: String,
+}
+
+/// An HTTP response.
+pub struct Response {
+    pub status: u16,
+    pub reason: String,
+    pub version: String,
+    pub headers: Headers,
+    pub body: String,
+}
+
+struct TargetParts {
+    path: String,
+    query: String,
+}
+
+fn split_target(target: &str) -> TargetParts {
+    let q = target.find("?");
+    if q < 0 {
+        return TargetParts {
+            path: target.to_string(),
+            query: String::new(),
+        };
+    }
+    let pos = q as usize;
+    let path = target.substring(0, pos);
+    let query = target.substring(pos + 1, target.len());
+    TargetParts {
+        path: path,
+        query: query,
+    }
+}
+
+extend Request {
+    /// Create a request for `target` (path and optional `?query`).
+    pub fn new(method: Method, target: &str) -> Request {
+        let split = split_target(target);
+        let p = split.path;
+        let q = split.query;
+        Request {
+            method: method,
+            path: p,
+            query: q,
+            version: String::from("HTTP/1.1"),
+            headers: Headers::new(),
+            body: String::new(),
+        }
+    }
+
+    /// Create a `GET` request.
+    pub fn get(target: &str) -> Request {
+        Request::new(Method::Get, target)
+    }
+
+    /// Create a `POST` request.
+    pub fn post(target: &str) -> Request {
+        Request::new(Method::Post, target)
+    }
+
+    /// Set a header (replacing existing values with the same name).
+    pub fn with_header(mut self, name: &str, value: &str) -> Request {
+        self.headers.set(name, value);
+        self
+    }
+
+    /// Set the request body from UTF-8 text.
+    pub fn with_body(mut self, body: &str) -> Request {
+        self.body = body.to_string();
+        self
+    }
+
+    /// Set the request body from raw bytes.
+    pub fn with_bytes(mut self, data: &[u8]) -> Request {
+        self.body = net::bytes_to_string(data);
+        self
+    }
+
+    /// Request target (`path` plus `?query` when present).
+    pub fn target(&self) -> String {
+        if self.query.len() == 0 {
+            return self.path.as_str().to_string();
+        }
+        format!("{}?{}", self.path.as_str(), self.query.as_str())
+    }
+
+    /// First query parameter with the given decoded name.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        let pairs = parse_query(self.query.as_str());
+        for pair in &pairs {
+            if pair.key.as_str() == name {
+                return Option::Some(pair.value.as_str().to_string());
+            }
+        }
+        Option::None
+    }
+
+    /// Body as raw bytes.
+    pub fn body_bytes(&self) -> Vec<u8> {
+        net::bytes(self.body.as_str())
+    }
+
+    /// Serialize the request to wire format (header section followed by body).
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str(self.method.as_str());
+        out.push(' ');
+        out.push_str(self.target().as_str());
+        out.push(' ');
+        out.push_str(self.version.as_str());
+        out.push_str("\r\n");
+        let mut headers = self.headers.clone_headers();
+        if !headers.contains("Content-Length") {
+            headers.set("Content-Length", format!("{}", self.body.len()).as_str());
+        }
+        for header in &headers.entries {
+            out.push_str(header.name.as_str());
+            out.push_str(": ");
+            out.push_str(header.value.as_str());
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+        out.push_str(self.body.as_str());
+        out
+    }
+}
+
+extend Response {
+    /// Create a response with the given status code and standard reason.
+    pub fn new(status: u16) -> Response {
+        Response {
+            status: status,
+            reason: status_text(status).to_string(),
+            version: String::from("HTTP/1.1"),
+            headers: Headers::new(),
+            body: String::new(),
+        }
+    }
+
+    /// A `200 OK` response.
+    pub fn ok() -> Response {
+        Response::new(200)
+    }
+
+    /// A `200 OK` plain-text response.
+    pub fn text(body: &str) -> Response {
+        let mut response = Response::new(200);
+        response.headers.set("Content-Type", "text/plain; charset=utf-8");
+        response.body = body.to_string();
+        response
+    }
+
+    /// A `200 OK` HTML response.
+    pub fn html(body: &str) -> Response {
+        let mut response = Response::new(200);
+        response.headers.set("Content-Type", "text/html; charset=utf-8");
+        response.body = body.to_string();
+        response
+    }
+
+    /// A `200 OK` JSON response.
+    pub fn json(body: &str) -> Response {
+        let mut response = Response::new(200);
+        response.headers.set("Content-Type", "application/json; charset=utf-8");
+        response.body = body.to_string();
+        response
+    }
+
+    /// A response with a custom status code and standard reason phrase.
+    pub fn status(code: u16) -> Response {
+        Response::new(code)
+    }
+
+    /// Replace the status code and standard reason phrase.
+    pub fn with_status(mut self, code: u16) -> Response {
+        self.status = code;
+        self.reason = status_text(code).to_string();
+        self
+    }
+
+    /// Set a header (replacing existing values with the same name).
+    pub fn with_header(mut self, name: &str, value: &str) -> Response {
+        self.headers.set(name, value);
+        self
+    }
+
+    /// Set the body from UTF-8 text.
+    pub fn with_body(mut self, body: &str) -> Response {
+        self.body = body.to_string();
+        self
+    }
+
+    /// Set the body from raw bytes.
+    pub fn with_bytes(mut self, data: &[u8]) -> Response {
+        self.body = net::bytes_to_string(data);
+        self
+    }
+
+    /// Set a header in place.
+    pub fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.set(name, value);
+    }
+
+    /// Body as raw bytes.
+    pub fn body_bytes(&self) -> Vec<u8> {
+        net::bytes(self.body.as_str())
+    }
+
+    /// True for 2xx status codes.
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    /// True for 3xx status codes.
+    pub fn is_redirect(&self) -> bool {
+        self.status >= 300 && self.status < 400
+    }
+
+    /// True for 4xx status codes.
+    pub fn is_client_error(&self) -> bool {
+        self.status >= 400 && self.status < 500
+    }
+
+    /// True for 5xx status codes.
+    pub fn is_server_error(&self) -> bool {
+        self.status >= 500 && self.status < 600
+    }
+
+    /// Serialize the response to wire format.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str(self.version.as_str());
+        out.push(' ');
+        out.push_str(format!("{}", self.status).as_str());
+        out.push(' ');
+        out.push_str(self.reason.as_str());
+        out.push_str("\r\n");
+        let mut headers = self.headers.clone_headers();
+        if !headers.contains("Connection") {
+            headers.set("Connection", "close");
+        }
+        if self.status != 204 && self.status != 304 && !headers.contains("Content-Length") {
+            headers.set("Content-Length", format!("{}", self.body.len()).as_str());
+        }
+        for header in &headers.entries {
+            out.push_str(header.name.as_str());
+            out.push_str(": ");
+            out.push_str(header.value.as_str());
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+        out.push_str(self.body.as_str());
+        out
+    }
+}
+
+extend Headers {
+    /// Copy all headers into a new collection.
+    pub fn clone_headers(&self) -> Headers {
+        let mut out = Headers::new();
+        for item in &self.entries {
+            out.push_header(item);
+        }
+        out
+    }
+}
+
+fn split_ws(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    let len = line.len();
+    while i < len {
+        while i < len && (line.byte_at(i) == 32 || line.byte_at(i) == 9) {
+            i += 1;
+        }
+        let start = i;
+        while i < len && line.byte_at(i) != 32 && line.byte_at(i) != 9 {
+            i += 1;
+        }
+        if i > start {
+            out.push(line.substring(start, i));
+        }
+    }
+    out
+}
+
+fn read_headers(stream: &mut TcpStream) -> Result<Headers, String> {
+    let mut headers = Headers::new();
+    loop {
+        let maybe = stream.read_line()?;
+        if maybe.is_none() {
+            return Result::Err(String::from("unexpected end of stream while reading headers"));
+        }
+        let line = maybe.unwrap();
+        if line.len() == 0 {
+            break;
+        }
+        let colon = line.find(":");
+        if colon < 0 {
+            return Result::Err(format!("malformed header line `{}`", line.as_str()));
+        }
+        let pos = colon as usize;
+        let name = line.substring(0, pos);
+        let value = line.substring(pos + 1, line.len());
+        headers.add(name.trim(), value.trim());
+    }
+    Result::Ok(headers)
+}
+
+fn read_exact(stream: &mut TcpStream, len: usize) -> Result<String, String> {
+    let mut out = String::new();
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = stream.read(remaining)?;
+        if chunk.len() == 0 {
+            return Result::Err(String::from("unexpected end of stream while reading body"));
+        }
+        let piece = net::bytes_to_string(chunk.as_slice());
+        out.push_str(piece.as_str());
+        remaining -= chunk.len();
+    }
+    Result::Ok(out)
+}
+
+fn header_has_chunked(headers: &Headers) -> bool {
+    when headers.get("Transfer-Encoding") {
+        Option::Some(value) => lower_ascii(value.as_str()).contains("chunked"),
+        Option::None => false,
+    }
+}
+
+fn read_chunked(stream: &mut TcpStream) -> Result<String, String> {
+    let mut body = String::new();
+    loop {
+        let maybe = stream.read_line()?;
+        if maybe.is_none() {
+            return Result::Err(String::from("unexpected end of stream in chunked body"));
+        }
+        let line = maybe.unwrap();
+        let trimmed = line.trim().to_string();
+        let semi = trimmed.find(";");
+        let size_text = if semi >= 0 {
+            trimmed.substring(0, semi as usize)
+        } else {
+            trimmed.as_str().to_string()
+        };
+        let size = parse_hex_usize(size_text.trim())?;
+        if size == 0 {
+            loop {
+                let trailer = stream.read_line()?;
+                if trailer.is_none() {
+                    return Result::Err(String::from("unexpected end of stream in chunk trailers"));
+                }
+                let line_t = trailer.unwrap();
+                if line_t.len() == 0 {
+                    break;
+                }
+            }
+            break;
+        }
+        let chunk = read_exact(stream, size)?;
+        body.push_str(chunk.as_str());
+        let terminator = stream.read_line()?;
+        if terminator.is_none() {
+            return Result::Err(String::from("unexpected end of stream after chunk"));
+        }
+    }
+    Result::Ok(body)
+}
+
+fn read_message_body(stream: &mut TcpStream, headers: &Headers, no_body: bool) -> Result<String, String> {
+    if no_body {
+        return Result::Ok(String::new());
+    }
+    if header_has_chunked(headers) {
+        return read_chunked(stream);
+    }
+    when headers.get("Content-Length") {
+        Option::Some(text) => {
+            let len = parse_decimal_usize(text.trim())?;
+            read_exact(stream, len)
+        }
+        Option::None => Result::Ok(String::new()),
+    }
+}
+
+/// Read and parse one HTTP request from a connected stream.
+pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+    let maybe = stream.read_line()?;
+    if maybe.is_none() {
+        return Result::Err(String::from("connection closed before request"));
+    }
+    let line = maybe.unwrap();
+    if line.len() == 0 {
+        return Result::Err(String::from("empty request line"));
+    }
+    let tokens = split_ws(line.as_str());
+    if tokens.len() < 3 {
+        return Result::Err(String::from("malformed request line"));
+    }
+    let method = when parse_method(tokens[0].as_str()) {
+        Option::Some(m) => m,
+        Option::None => return Result::Err(format!("unsupported HTTP method `{}`", tokens[0].as_str())),
+    };
+    let target = tokens[1].as_str();
+    let version = tokens[2].as_str().to_string();
+    if !version.starts_with("HTTP/") {
+        return Result::Err(String::from("unsupported HTTP version"));
+    }
+    let headers = read_headers(stream)?;
+    let body = read_message_body(stream, &headers, false)?;
+    let split = split_target(target);
+    let path = split.path;
+    let query = split.query;
+    Result::Ok(Request {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+/// Read and parse one HTTP response, skipping the body for HEAD requests and
+/// statuses that cannot have a body.
+pub fn read_response(stream: &mut TcpStream, request_method: Method) -> Result<Response, String> {
+    let maybe = stream.read_line()?;
+    if maybe.is_none() {
+        return Result::Err(String::from("connection closed before response"));
+    }
+    let line = maybe.unwrap();
+    if line.len() == 0 {
+        return Result::Err(String::from("empty response status line"));
+    }
+    let first_space = line.find(" ");
+    if first_space < 0 {
+        return Result::Err(String::from("malformed response status line"));
+    }
+    let fpos = first_space as usize;
+    let version = line.substring(0, fpos);
+    let rest = line.substring(fpos + 1, line.len());
+    let second_space = rest.find(" ");
+    let mut status_text_raw = rest.as_str().to_string();
+    let mut reason = String::new();
+    if second_space >= 0 {
+        let spos = second_space as usize;
+        status_text_raw = rest.substring(0, spos);
+        reason = rest.substring(spos + 1, rest.len()).trim().to_string();
+    }
+    let code_u16 = parse_decimal_u16(status_text_raw.trim())?;
+    let mut final_reason = reason;
+    if final_reason.len() == 0 {
+        final_reason = status_text(code_u16);
+    }
+    let headers = read_headers(stream)?;
+    let no_body = request_method.as_str() == "HEAD" || code_u16 == 204 ||
+        code_u16 == 304 || (code_u16 >= 100 && code_u16 < 200);
+    let body: String = if no_body {
+        String::new()
+    } else if header_has_chunked(&headers) {
+        read_chunked(stream)?
+    } else if headers.contains("Content-Length") {
+        let length_text = headers.get("Content-Length").unwrap();
+        let length = parse_decimal_usize(length_text.trim())?;
+        read_exact(stream, length)?
+    } else {
+        stream.read_to_string()?
+    };
+    Result::Ok(Response {
+        status: code_u16,
+        reason: final_reason,
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+/// Write a response to a stream.
+pub fn write_response(stream: &TcpStream, response: &Response) -> Result<(), String> {
+    let data = response.serialize();
+    stream.write(data.as_str())
+}
+
+/// HTTP/1.1 client with default headers and a timeout.
+pub struct Client {
+    timeout_ms: u64,
+    default_headers: Headers,
+}
+
+extend Client {
+    /// Create a client with a 30 second timeout and no default headers.
+    pub fn new() -> Client {
+        Client {
+            timeout_ms: 30000,
+            default_headers: Headers::new(),
+        }
+    }
+
+    /// Set the connect/read/write timeout in milliseconds.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Client {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Add a default header sent on every request unless overridden.
+    pub fn with_header(mut self, name: &str, value: &str) -> Client {
+        self.default_headers.add(name, value);
+        self
+    }
+
+    /// Send a request and return the parsed response.
+    pub fn request(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String> {
+        let parsed = Url::parse(url)?;
+        let mut stream = TcpStream::connect_timeout(parsed.socket_addr().as_str(), self.timeout_ms)?;
+        stream.set_timeout_ms(self.timeout_ms)?;
+        let mut req = Request::new(method, parsed.request_target().as_str());
+        let mut merged = Headers::new();
+        for header in &headers.entries {
+            merged.add(header.name.as_str(), header.value.as_str());
+        }
+        for header in &self.default_headers.entries {
+            if !merged.contains(header.name.as_str()) {
+                merged.add(header.name.as_str(), header.value.as_str());
+            }
+        }
+        if !merged.contains("Host") {
+            merged.set("Host", parsed.host_header().as_str());
+        }
+        if !merged.contains("Connection") {
+            merged.set("Connection", "close");
+        }
+        req.headers = merged;
+        req.body = body.to_string();
+        let wire = req.serialize();
+        stream.write(wire.as_str())?;
+        read_response(&mut stream, method)
+    }
+
+    /// Send a `GET` request.
+    pub fn get(&self, url: &str) -> Result<Response, String> {
+        let headers = Headers::new();
+        self.request(Method::Get, url, &headers, "")
+    }
+
+    /// Send a `GET` request with extra headers.
+    pub fn get_with_headers(&self, url: &str, headers: &Headers) -> Result<Response, String> {
+        self.request(Method::Get, url, headers, "")
+    }
+
+    /// Send a `POST` request with the given body and no extra headers.
+    pub fn post(&self, url: &str, body: &str) -> Result<Response, String> {
+        let mut headers = Headers::new();
+        headers.set("Content-Type", "text/plain; charset=utf-8");
+        self.request(Method::Post, url, &headers, body)
+    }
+
+    /// Send a `PUT` request with the given body.
+    pub fn put(&self, url: &str, body: &str) -> Result<Response, String> {
+        let headers = Headers::new();
+        self.request(Method::Put, url, &headers, body)
+    }
+
+    /// Send a `DELETE` request.
+    pub fn delete(&self, url: &str) -> Result<Response, String> {
+        let headers = Headers::new();
+        self.request(Method::Delete, url, &headers, "")
+    }
+
+    /// Send a `HEAD` request.
+    pub fn head(&self, url: &str) -> Result<Response, String> {
+        let headers = Headers::new();
+        self.request(Method::Head, url, &headers, "")
+    }
+}
+
+/// Send a `GET` request using the default client.
+pub fn get(url: &str) -> Result<Response, String> {
+    Client::new().get(url)
+}
+
+/// Send a `POST` request using the default client.
+pub fn post(url: &str, body: &str) -> Result<Response, String> {
+    Client::new().post(url, body)
+}
+
+// ---------------------------------------------------------------------------
+// Server helpers
+// ---------------------------------------------------------------------------
+
+/// A single accepted HTTP connection.
+pub struct Connection {
+    stream: TcpStream,
+}
+
+extend Connection {
+    /// Read one request from the connection.
+    pub fn read_request(&mut self) -> Result<Request, String> {
+        read_request(&mut self.stream)
+    }
+
+    /// Write one response to the connection.
+    pub fn write_response(&self, response: &Response) -> Result<(), String> {
+        write_response(&self.stream, response)
+    }
+
+    /// Read a request, call `handler`, and write the returned response.
+    pub fn handle(&mut self, handler: fn(&Request) -> Response) -> Result<(), String> {
+        let request = self.read_request()?;
+        let response = handler(&request);
+        self.write_response(&response)
+    }
+
+    /// Borrow the underlying TCP stream for custom protocol handling.
+    pub fn stream(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    /// Close the connection.
+    pub fn close(&mut self) {
+        self.stream.close();
+    }
+}
+
+/// A TCP listener that accepts HTTP connections.
+pub struct Server {
+    listener: TcpListener,
+}
+
+extend Server {
+    /// Bind an HTTP server listener to `addr` (for example `127.0.0.1:8080`).
+    pub fn bind(addr: &str) -> Result<Server, String> {
+        when TcpListener::bind(addr) {
+            Result::Ok(listener) => Result::Ok(Server { listener: listener }),
+            Result::Err(err) => Result::Err(err),
+        }
+    }
+
+    /// The address the server is listening on.
+    pub fn local_addr(&self) -> Result<String, String> {
+        self.listener.local_addr()
+    }
+
+    /// Accept the next connection.
+    pub fn accept(&self) -> Result<Connection, String> {
+        when self.listener.accept() {
+            Result::Ok(stream) => Result::Ok(Connection { stream: stream }),
+            Result::Err(err) => Result::Err(err),
+        }
+    }
+
+    /// Accept the next connection, waiting at most `timeout_ms` milliseconds.
+    pub fn accept_timeout(&self, timeout_ms: u64) -> Result<Connection, String> {
+        when self.listener.accept_timeout(timeout_ms) {
+            Result::Ok(stream) => Result::Ok(Connection { stream: stream }),
+            Result::Err(err) => Result::Err(err),
+        }
+    }
+
+    /// Accept a single connection, handle one request and close it.
+    pub fn serve_one(&self, handler: fn(&Request) -> Response) -> Result<(), String> {
+        let mut connection = self.accept()?;
+        let result = connection.handle(handler);
+        connection.close();
+        result
+    }
+
+    /// Accept and handle connections forever.
+    pub fn serve_forever(&self, handler: fn(&Request) -> Response) -> Result<(), String> {
+        loop {
+            let mut connection = self.accept()?;
+            when connection.handle(handler) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {}
+            }
+            connection.close();
+        }
+    }
+
+    /// Close the listening socket.
+    pub fn close(&mut self) {
+        self.listener.close();
+    }
+}

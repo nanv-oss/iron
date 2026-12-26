@@ -57,6 +57,21 @@ extern "C" {
         from: &mut String,
         err: &mut String,
     ) -> i64;
+    fn iron_net_bytes_to_string(data: &[u8], out: &mut String);
+}
+
+/// Copy the UTF-8 bytes of `text` into a byte vector.
+pub fn bytes(text: &str) -> Vec<u8> {
+    bytes_from_text(text)
+}
+
+/// Build a raw byte string from a byte slice. The bytes are not UTF-8
+/// validated; textual operations on the result should only be used with
+/// valid UTF-8 content.
+pub fn bytes_to_string(data: &[u8]) -> String {
+    let mut out = String::new();
+    iron_net_bytes_to_string(data, &mut out);
+    out
 }
 
 fn bytes_from_text(text: &str) -> Vec<u8> {

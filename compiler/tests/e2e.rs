@@ -4344,3 +4344,97 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn http_client_server_url_and_chunked() {
+    let files = &[(
+        "root.fe",
+        r#"use std::http;
+use std::http::{Client, Headers, Method, Request, Response, Server, Url, parse_method, parse_query, percent_encode, percent_decode, status_text};
+use std::async::block_on;
+
+async fn serve_three(server: Server) -> Result<String, String> {
+    let mut c1 = server.accept()?;
+    let req1 = c1.read_request()?;
+    let q = req1.query_param("x").unwrap_or("none".to_string());
+    let has_headers = format!("{}:{}", req1.headers.contains("X-Client"), req1.headers.contains("X-Default"));
+    let text = format!("ok:{}:{}:{}:{}:{}", req1.method.as_str(), req1.path.as_str(), q, req1.body.as_str(), has_headers);
+    let resp1 = Response::text(text.as_str());
+    c1.write_response(&resp1)?;
+    c1.close();
+
+    let mut c2 = server.accept()?;
+    let req2 = c2.read_request()?;
+    let default_header = req2.headers.get("X-Default").unwrap_or("none".to_string());
+    let resp2 = Response::status(404).with_header("X-Test", "yes").with_body("missing");
+    c2.write_response(&resp2)?;
+    c2.close();
+
+    let mut c3 = server.accept()?;
+    let req3 = c3.read_request()?;
+    c3.stream().write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap();
+    c3.close();
+
+    Ok(format!("served:{}:{}:{}", req2.path.as_str(), default_header.as_str(), req3.path.as_str()))
+}
+
+fn main() {
+    let server = Server::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let task = serve_three(server);
+    let client = Client::new().with_timeout_ms(5000).with_header("X-Default", "d");
+    let mut client_headers = Headers::new();
+    client_headers.set("X-Client", "c");
+    let url1 = format!("http://{}/hello?x=1%202&y=a+b", addr.as_str());
+    let resp1 = client.request(Method::Post, url1.as_str(), &client_headers, "payload").unwrap();
+    println!("r1={} {} {}", resp1.status, resp1.reason.as_str(), resp1.body.as_str());
+    println!("r1_headers={} {}", resp1.headers.get("Content-Type").unwrap(), resp1.is_success());
+    let url2 = format!("http://{}/missing", addr.as_str());
+    let resp2 = client.get(url2.as_str()).unwrap();
+    println!("r2={} {} {} {} {}", resp2.status, resp2.reason.as_str(), resp2.body.as_str(), resp2.headers.get("X-Test").unwrap(), resp2.is_client_error());
+    let url3 = format!("http://{}/chunked", addr.as_str());
+    let resp3 = client.get(url3.as_str()).unwrap();
+    println!("r3={} {} {}", resp3.status, resp3.body.as_str(), resp3.headers.get("Transfer-Encoding").unwrap());
+    let served = block_on(task).unwrap();
+    println!("served={}", served);
+
+    let u = Url::parse("http://Example.COM:8080/path/to?q=hello%20world&n=2#frag").unwrap();
+    println!("url={} {} {} {} {}", u.scheme.as_str(), u.host.as_str(), u.port, u.path.as_str(), u.query.as_str());
+    println!("url_parts={} {} {}", u.request_target(), u.host_header(), u.socket_addr());
+    let u6 = Url::parse("http://[::1]:80/").unwrap();
+    println!("url6={} {}", u6.host_header(), u6.socket_addr());
+    println!("url_err={} {} {} {}", Url::parse("https://x/").is_err(), Url::parse("ftp://x/").is_err(), Url::parse("no-scheme").is_err(), Url::parse("http:///path").is_err());
+    let qpairs = parse_query("a=1&b=hello+world");
+    println!("qp={} {} {}", u.query_param("q").unwrap(), qpairs.len(), qpairs[1].value.as_str());
+    println!("enc={} dec={}", percent_encode("a b&c"), percent_decode("a%20b%26c").unwrap());
+    println!("method={} {} {}", parse_method("post").unwrap().as_str(), parse_method("nope").is_none(), status_text(418));
+
+    let req = Request::get("/x?y=1").with_header("Accept", "*/*").with_body("abc");
+    let req_wire = req.serialize();
+    println!("req_wire={} {} {}", req_wire.starts_with("GET /x?y=1 HTTP/1.1\r\n"), req_wire.contains("Content-Length: 3\r\n"), req_wire.ends_with("\r\n\r\nabc"));
+    let resp_wire = Response::new(201).with_header("X-A", "1").with_body("hi").serialize();
+    println!("resp_wire={} {} {}", resp_wire.starts_with("HTTP/1.1 201 Created\r\n"), resp_wire.contains("Content-Length: 2\r\n"), resp_wire.contains("Connection: close\r\n"));
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "http_basic",
+        files,
+        &[
+            "r1=200 OK ok:POST:/hello:1 2:payload:true:true",
+            "r1_headers=text/plain; charset=utf-8 true",
+            "r2=404 Not Found missing yes true",
+            "r3=200 Wikipedia chunked",
+            "served=served:/missing:d:/chunked",
+            "url=http Example.COM 8080 /path/to q=hello%20world&n=2",
+            "url_parts=/path/to?q=hello%20world&n=2 Example.COM:8080 Example.COM:8080",
+            "url6=[::1] [::1]:80",
+            "url_err=true true true true",
+            "qp=hello world 2 hello world",
+            "enc=a%20b%26c dec=a b&c",
+            "method=POST true I'm a teapot",
+            "req_wire=true true true",
+            "resp_wire=true true true",
+        ],
+    );
+}
