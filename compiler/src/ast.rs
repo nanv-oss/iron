@@ -471,6 +471,8 @@ pub struct FnDecl {
     pub abi: Option<String>,
     /// `true` for C variadic declarations (`extern "C" { fn f(x: i32, ...); }`).
     pub variadic: bool,
+    /// `async fn` returns a `Future` and may use `.await`.
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone)]

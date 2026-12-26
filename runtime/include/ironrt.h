@@ -156,6 +156,15 @@ void iron_time_sleep_millis(uint64_t ms);
 size_t iron_thread_spawn(IronClosure f);
 void iron_thread_join(size_t handle);
 
+/* Async task runtime. */
+typedef struct IronTask IronTask;
+typedef void (*IronTaskRun)(void* env, IronTask* task);
+typedef void (*IronTaskDropFn)(void* result);
+IronTask* iron_task_spawn(IronTaskRun run, void* env, size_t result_size, IronTaskDropFn result_drop);
+void iron_task_complete(IronTask* task, const void* result);
+void iron_task_wait_into(IronTask* task, void* out, size_t out_size);
+void iron_task_drop(size_t handle);
+
 /* Grow a dynamic array so it can hold at least `min_cap` elements. */
 void iron_vec_reserve(void** data, size_t* cap, size_t elem_size, size_t min_cap);
 

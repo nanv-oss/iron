@@ -1,0 +1,36 @@
+//! Async/await support and the task runtime bridge.
+//!
+//! Calling an `async fn` starts the function on a task immediately and returns
+//! a `Future<T>`. Use `.await` (or `block_on`) to join the task and obtain `T`.
+
+extern "C" {
+    fn iron_time_sleep_millis(ms: u64);
+    fn iron_task_drop(handle: usize);
+}
+
+/// A handle to an asynchronously computed value of type `T`.
+pub struct Future<T> {
+    handle: usize,
+}
+
+extend<T> Future<T> with Drop {
+    fn drop(&mut self) {
+        iron_task_drop(self.handle);
+        self.handle = 0;
+    }
+}
+
+/// Suspend the current async function for `millis` milliseconds.
+pub async fn sleep(millis: u64) {
+    iron_time_sleep_millis(millis);
+}
+
+/// Yield the current async task, letting other tasks run.
+pub async fn yield_now() {
+    iron_time_sleep_millis(0);
+}
+
+/// Block the current thread until `future` completes and return its value.
+pub fn block_on<T>(future: Future<T>) -> T {
+    future.await
+}

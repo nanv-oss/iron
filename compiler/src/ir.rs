@@ -903,6 +903,7 @@ impl Refs {
             }
             TExprKind::StringClear { string } => self.expr(string),
             TExprKind::MakeAny { value } => self.expr(value),
+            TExprKind::Await { future } => self.expr(future),
         }
     }
 }
@@ -1161,6 +1162,7 @@ fn simplify_expr_children(expr: &mut TExpr) {
         }
         TExprKind::StringClear { string } => simplify_expr(string),
         TExprKind::MakeAny { value } => simplify_expr(value),
+        TExprKind::Await { future } => simplify_expr(future),
         TExprKind::DynCall { object, args, .. } => {
             simplify_expr(object);
             for a in args {
@@ -1576,6 +1578,7 @@ fn collect_expr_names(expr: &TExpr, used: &mut HashSet<String>) {
         }
         TExprKind::StringClear { string } => collect_expr_names(string, used),
         TExprKind::MakeAny { value } => collect_expr_names(value, used),
+        TExprKind::Await { future } => collect_expr_names(future, used),
         TExprKind::VecLen { vec, .. }
         | TExprKind::VecAsSlice { vec, .. }
         | TExprKind::VecPop { vec, .. }
@@ -1970,6 +1973,7 @@ fn collect_expr_types(expr: &TExpr, out: &mut Vec<Ty>) {
         }
         TExprKind::StringClear { string } => collect_expr_types(string, out),
         TExprKind::MakeAny { value } => collect_expr_types(value, out),
+        TExprKind::Await { future } => collect_expr_types(future, out),
         _ => {}
     }
 }

@@ -3694,3 +3694,72 @@ fn linter_reports_issues_as_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+
+#[test]
+fn async_await_runs_tasks_and_returns_values() {
+    let files = &[(
+        "root.fe",
+        r#"use std::async::{sleep, yield_now, block_on};
+
+async fn add(a: i32, b: i32) -> i32 {
+    yield_now().await;
+    sleep(10).await;
+    a + b
+}
+
+async fn early(flag: bool) -> i32 {
+    if flag {
+        sleep(2).await;
+        return 9;
+    }
+    sleep(2).await;
+    0
+}
+
+async fn greet(name: String) -> String {
+    sleep(5).await;
+    let mut out = String::from("hello ");
+    out.push_str(name.as_str());
+    out
+}
+
+async fn ignored_result() -> String {
+    sleep(3).await;
+    String::from("dropped with its future")
+}
+
+fn main() {
+    let first = add(20, 22);
+    let second = greet(String::from("iron"));
+    let unused = ignored_result();
+    let sum = block_on(first);
+    let text = block_on(second);
+    println!("{} {}", sum, text.as_str());
+    println!("{} {} {}", block_on(add(1, 2)), block_on(early(true)), block_on(early(false)));
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "async_basic",
+        files,
+        &["42 hello iron", "3 9 0"],
+    );
+}
+
+#[test]
+fn await_outside_async_is_rejected() {
+    let files = &[(
+        "root.fe",
+        r#"use std::async::block_on;
+
+async fn value() -> i32 { 7 }
+
+fn main() {
+    let f = value();
+    println!("{}", f.await);
+}
+"#,
+    )];
+    expect_error("await_outside_async", files, "only allowed inside `async`");
+}

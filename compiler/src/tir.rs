@@ -117,6 +117,9 @@ pub struct TFn {
     /// Captured environment fields when this is a closure thunk function.
     #[serde(default)]
     pub closure_env: Option<Vec<TParam>>,
+    /// `async fn`: emitted as a worker task plus a wrapper returning `Future<T>`.
+    #[serde(default)]
+    pub is_async: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -589,6 +592,9 @@ pub enum TExprKind {
     },
     MakeAny {
         value: Box<TExpr>,
+    },
+    Await {
+        future: Box<TExpr>,
     },
     Unit,
 }

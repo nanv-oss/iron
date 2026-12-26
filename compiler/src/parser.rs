@@ -136,6 +136,10 @@ impl Parser {
                 let token = self.bump();
                 Ok(Ident::new("crate", token.span))
             }
+            TokenKind::KwAsync => {
+                let token = self.bump();
+                Ok(Ident::new("async", token.span))
+            }
             other => self.error(format!("expected path segment, found {}", other.describe())),
         }
     }
@@ -335,7 +339,9 @@ impl Parser {
             TokenKind::KwAsync => {
                 self.bump();
                 self.expect(&TokenKind::KwFn)?;
-                ItemKind::Fn(self.parse_fn_rest()?)
+                let mut decl = self.parse_fn_rest()?;
+                decl.is_async = true;
+                ItemKind::Fn(decl)
             }
             TokenKind::KwUnsafe => {
                 self.bump();
@@ -416,6 +422,7 @@ impl Parser {
             body,
             abi: None,
             variadic,
+            is_async: false,
         })
     }
 
@@ -943,9 +950,11 @@ impl Parser {
                     });
                 }
                 TokenKind::KwAsync | TokenKind::KwUnsafe | TokenKind::KwComptime => {
+                    let is_async = matches!(self.peek(), TokenKind::KwAsync);
                     self.bump();
                     self.expect(&TokenKind::KwFn)?;
-                    let decl = self.parse_fn_rest()?;
+                    let mut decl = self.parse_fn_rest()?;
+                    decl.is_async = is_async;
                     methods.push(Item {
                         kind: ItemKind::Fn(decl),
                         attrs,

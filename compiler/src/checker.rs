@@ -237,6 +237,8 @@ struct FnSig {
     params: Vec<ParamSig>,
     ret: Ty,
     variadic: bool,
+    /// Inner return type of an `async fn` (the value stored in its `Future`).
+    async_inner_ret: Option<Ty>,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +268,8 @@ struct Instance {
     exported: bool,
     volatile: bool,
     path: String,
+    /// Inner return type of an `async fn`, before wrapping in `Future<T>`.
+    async_inner_ret: Option<Ty>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -441,6 +445,8 @@ struct FnState {
     defer_nested_locals: Option<HashSet<String>>,
     /// Highest scope index whose locals are visible at function exit.
     exit_scope_max: usize,
+    /// True while lowering the body of an `async fn`.
+    in_async: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2241,15 +2247,23 @@ impl Checker {
                 decl.name.span,
             ));
         }
-        let ret = match &decl.ret {
+        let inner_ret = match &decl.ret {
             Some(t) => self.resolve_type_in(t, &subst, module, self_ty)?,
             None => Ty::Unit,
+        };
+        let (ret, async_inner_ret) = if decl.is_async {
+            let future = Ty::adt("std::async::Future", vec![inner_ret.clone()]);
+            self.ensure_type(&future)?;
+            (future, Some(inner_ret))
+        } else {
+            (inner_ret, None)
         };
         Ok(FnSig {
             generics,
             params,
             ret,
             variadic: decl.variadic,
+            async_inner_ret,
         })
     }
 
@@ -2517,6 +2531,10 @@ impl Checker {
             exported: base.exported,
             volatile: base.volatile,
             path: base.path.clone(),
+            async_inner_ret: sig
+                .async_inner_ret
+                .as_ref()
+                .map(|t| t.substitute(subst)),
         };
         self.queue_instance(instance);
         Ok(c_name)
@@ -2552,6 +2570,10 @@ impl Checker {
         for (_, ty) in &params {
             self.ensure_type(ty)?;
         }
+        let async_inner_ret = sig
+            .async_inner_ret
+            .as_ref()
+            .map(|t| t.substitute(&subst));
         let instance = Instance {
             c_name: c_name.clone(),
             source_name: m.method.name.name.clone(),
@@ -2575,6 +2597,7 @@ impl Checker {
             exported: false,
             volatile: false,
             path: m.self_ty.to_string(),
+            async_inner_ret,
         };
         self.queue_instance(instance);
         Ok(())
@@ -2600,6 +2623,10 @@ impl Checker {
             .body
             .as_ref()
             .ok_or_else(|| Diagnostic::error("function has no body", inst.decl.name.span))?;
+        let body_ret = inst
+            .async_inner_ret
+            .clone()
+            .unwrap_or_else(|| inst.ret.clone());
         let lifetime_info = self.lifetime_info_for(&inst.decl, &inst.impl_lifetimes)?;
         let mut last_uses = HashMap::new();
         collect_last_uses_block(body, &mut last_uses, false);
@@ -2608,7 +2635,7 @@ impl Checker {
             semantic_module: None,
             subst: inst.subst.clone(),
             self_ty: inst.self_ty.clone(),
-            ret_ty: inst.ret.clone(),
+            ret_ty: body_ret.clone(),
             scopes: vec![HashMap::new()],
             block_bufs: vec![Vec::new()],
             loop_depth: 0,
@@ -2628,6 +2655,11 @@ impl Checker {
             in_defer: 0,
             defer_nested_locals: None,
             exit_scope_max: 1,
+            in_async: inst.async_inner_ret.is_some()
+                || (inst.module.len() == 2
+                    && inst.module[0] == "std"
+                    && inst.module[1] == "async"
+                    && inst.source_name == "block_on"),
         };
         let mut c_params = Vec::new();
         for (index, (name, ty)) in inst.params.iter().enumerate() {
@@ -2655,20 +2687,20 @@ impl Checker {
                 ty: ty.clone(),
             });
         }
-        let mut block = self.lower_block(body, Some(&inst.ret))?;
+        let mut block = self.lower_block(body, Some(&body_ret))?;
         if let Some(tail) = block.tail.take() {
-            let coerced = self.coerce_expr(*tail, &inst.ret, body.span)?;
+            let coerced = self.coerce_expr(*tail, &body_ret, body.span)?;
             self.check_return_lifetime(&coerced, body.span)?;
-            if inst.ret == Ty::Unit || coerced.ty.is_never() {
+            if body_ret == Ty::Unit || coerced.ty.is_never() {
                 block.stmts.push(TStmt::Expr(coerced));
             } else {
                 block.stmts.push(TStmt::Return(Some(coerced)));
             }
-        } else if inst.ret != Ty::Unit && !block_diverges(&block) {
+        } else if body_ret != Ty::Unit && !block_diverges(&block) {
             return Err(Diagnostic::error(
                 format!(
                     "function `{}` may not return a value of type `{}`",
-                    inst.source_name, inst.ret
+                    inst.source_name, body_ret
                 ),
                 body.span,
             ));
@@ -2678,7 +2710,7 @@ impl Checker {
             name: inst.c_name.clone(),
             source_name: inst.source_name.clone(),
             params: c_params,
-            ret: inst.ret.clone(),
+            ret: body_ret.clone(),
             body: block,
             is_test: inst.is_test,
             no_mangle: inst.no_mangle,
@@ -2687,6 +2719,7 @@ impl Checker {
             unit: self.unit_for_module(&inst.module),
             defers,
             closure_env: None,
+            is_async: inst.async_inner_ret.is_some(),
         };
         self.program.fns.push(tf);
         Ok(())
@@ -5186,7 +5219,7 @@ impl Checker {
                 self.lower_match(scrutinee, arms, expected, expr.span)
             }
             ExprKind::Try(inner) => self.lower_try(inner, expr.span),
-            ExprKind::Await(_) => self.err("`await` is not supported yet", expr.span),
+            ExprKind::Await(inner) => self.lower_await(inner, expr.span),
             ExprKind::Return(value) => {
                 if self.cur.in_defer > 0 {
                     return self.err("`return` is not allowed inside a deferred action", expr.span);
@@ -6931,6 +6964,7 @@ impl Checker {
             unit: closure_unit,
             defers,
             closure_env: Some(capture_params),
+            is_async: false,
         });
         Ok(TExpr::new(
             TExprKind::ClosureLit {
@@ -7391,6 +7425,7 @@ impl Checker {
             params: sig.params.iter().skip(if receiver.is_some() { 1 } else { 0 }).cloned().collect(),
             ret: sig.ret.clone(),
             variadic: false,
+            async_inner_ret: sig.async_inner_ret.clone(),
         };
         let mut arg_exprs =
             self.lower_sig_args(&sig_without_receiver, args, &mut subst, expected, span)?;
@@ -9580,6 +9615,36 @@ impl Checker {
             owned: !was_ref,
         });
         Ok(tmp)
+    }
+
+    #[inline(never)]
+    fn lower_await(&mut self, inner: &Expr, span: Span) -> Result<TExpr> {
+        let future = self.lower_expr(inner, None)?;
+        let inner_ty = match &future.ty {
+            Ty::Adt { base, args } if base == "std::async::Future" && args.len() == 1 => {
+                args[0].clone()
+            }
+            other => {
+                return self.err(
+                    format!("`await` expects a `Future<T>`, found `{}`", other),
+                    span,
+                )
+            }
+        };
+        if !self.cur.in_async {
+            return self.err(
+                "`await` is only allowed inside `async` functions or `block_on`",
+                span,
+            );
+        }
+        self.consume_value(&future)?;
+        Ok(TExpr::new(
+            TExprKind::Await {
+                future: Box::new(future),
+            },
+            inner_ty,
+            span,
+        ))
     }
 
     fn lower_try(&mut self, inner: &Expr, span: Span) -> Result<TExpr> {

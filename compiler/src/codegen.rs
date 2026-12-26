@@ -67,6 +67,8 @@ struct Codegen<'a> {
     /// Signature key -> generated indirect-call helper name.
     indirect_calls: HashMap<String, String>,
     helper_idx: usize,
+    /// Inside an async worker, the `IronTask*` completing the current task.
+    async_task_var: Option<String>,
 }
 
 impl<'a> Codegen<'a> {
@@ -104,6 +106,7 @@ impl<'a> Codegen<'a> {
             fn_thunks: HashMap::new(),
             indirect_calls: HashMap::new(),
             helper_idx: 0,
+            async_task_var: None,
         }
     }
 
@@ -215,7 +218,7 @@ impl<'a> Codegen<'a> {
                 "{}{}{} {}({});",
                 storage,
                 export,
-                self.c_ret_ty(&f.ret),
+                self.c_ret_ty(&self.fn_exposed_ret(f)),
                 f.name,
                 params
             );
@@ -805,7 +808,18 @@ impl<'a> Codegen<'a> {
     // Functions
     // -----------------------------------------------------------------
 
+    fn fn_exposed_ret(&self, f: &TFn) -> Ty {
+        if f.is_async {
+            Ty::adt("std::async::Future", vec![f.ret.clone()])
+        } else {
+            f.ret.clone()
+        }
+    }
+
     fn emit_fn(&mut self, f: &TFn, out: &mut String) -> Result<()> {
+        if f.is_async {
+            return self.emit_async_fn(f, out);
+        }
         let params = if f.params.is_empty() {
             "void".to_string()
         } else {
@@ -874,6 +888,183 @@ impl<'a> Codegen<'a> {
         out.push_str(&body);
         let _ = writeln!(out, "}}\n");
         Ok(())
+    }
+
+    fn emit_async_fn(&mut self, f: &TFn, out: &mut String) -> Result<()> {
+        let inner = f.ret.clone();
+        let future_ty = Ty::adt("std::async::Future", vec![inner.clone()]);
+        let future_c = self.c_ty(&future_ty);
+        let inner_c = self.c_ty(&inner);
+        let worker = format!("{}__worker", f.name);
+        let env_ty = format!("__iron_async_env_{}", sanitize_ident(&f.name));
+
+        if !f.params.is_empty() {
+            let _ = writeln!(out, "typedef struct {} {{", env_ty);
+            for (i, p) in f.params.iter().enumerate() {
+                let _ = writeln!(out, "    {} f{};", self.c_ty(&p.ty), i);
+            }
+            let _ = writeln!(out, "}} {};\n", env_ty);
+        }
+
+        // Worker: unpack moved arguments from the environment, then run the
+        // body. Returns complete the task through `iron_task_complete`.
+        let _ = writeln!(
+            out,
+            "static void {}(void* __raw, IronTask* __iron_task) {{",
+            worker
+        );
+        let mut body = String::new();
+        if !f.params.is_empty() {
+            let _ = writeln!(body, "    {}* __env = ({}*)__raw;", env_ty, env_ty);
+            for (i, p) in f.params.iter().enumerate() {
+                let _ = writeln!(
+                    body,
+                    "    {} {} = __env->f{};",
+                    self.c_ty(&p.ty),
+                    p.name,
+                    i
+                );
+            }
+            let _ = writeln!(body, "    iron_free(__raw);");
+        }
+        self.drop_scopes.clear();
+        self.loop_drop_depths.clear();
+        self.droppable.clear();
+        self.alive_vars.clear();
+        self.alive_flag_keys.clear();
+        self.cur_defers = f.defers.clone();
+        self.cur_closure_env = None;
+        self.async_task_var = Some("__iron_task".to_string());
+        self.drop_scopes.push(Vec::new());
+        for id in 0..f.defers.len() {
+            let _ = writeln!(body, "    bool {} = false;", defer_flag_name(id));
+        }
+        for p in &f.params {
+            if self.type_needs_drop(&p.ty) {
+                self.droppable.insert(p.name.clone());
+                self.declare_alive_flags(&p.name, &p.ty, &mut body, 1)?;
+                self.drop_scopes[0].push((p.name.clone(), p.ty.clone()));
+            }
+        }
+        self.drop_scopes.push(Vec::new());
+        self.emit_block_contents(&f.body, &mut body, 1)?;
+        if inner == Ty::Unit {
+            self.indent(&mut body, 1);
+            let _ = writeln!(body, "iron_task_complete(__iron_task, NULL);");
+        }
+        self.emit_all_defers(&mut body, 1)?;
+        self.emit_scope_drops(1, &mut body, 1)?;
+        self.drop_scopes.pop();
+        self.emit_scope_drops(0, &mut body, 1)?;
+        self.drop_scopes.pop();
+        self.async_task_var = None;
+        self.cur_defers.clear();
+        out.push_str(&body);
+        let _ = writeln!(out, "}}\n");
+
+        // Wrapper: move arguments into an environment and eagerly spawn.
+        let params = if f.params.is_empty() {
+            "void".to_string()
+        } else {
+            f.params
+                .iter()
+                .map(|p| format!("{} {}", self.c_ty(&p.ty), p.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let storage = if f.exported { "" } else { "static " };
+        let export = if f.exported { "IRON_SHARED_EXPORT " } else { "" };
+        let _ = writeln!(
+            out,
+            "{}{}{} {}({}) {{",
+            storage, export, future_c, f.name, params
+        );
+        if !f.params.is_empty() {
+            let _ = writeln!(
+                out,
+                "    {}* __env = ({}*)iron_alloc(sizeof({}));",
+                env_ty, env_ty, env_ty
+            );
+            for (i, p) in f.params.iter().enumerate() {
+                let _ = writeln!(out, "    __env->f{} = {};", i, p.name);
+            }
+        }
+        let env_arg = if f.params.is_empty() { "NULL" } else { "__env" };
+        let result_size = if inner == Ty::Unit {
+            "0".to_string()
+        } else {
+            format!("sizeof({})", inner_c)
+        };
+        let result_drop = self.emit_async_result_drop(&inner)?;
+        let drop_arg = result_drop.as_deref().unwrap_or("NULL");
+        let _ = writeln!(
+            out,
+            "    IronTask* __task = iron_task_spawn({}, {}, {}, {});",
+            worker, env_arg, result_size, drop_arg
+        );
+        let _ = writeln!(out, "    {} __future;", future_c);
+        let _ = writeln!(out, "    __future.f0 = (size_t)__task;");
+        let _ = writeln!(out, "    return __future;");
+        let _ = writeln!(out, "}}\n");
+        Ok(())
+    }
+
+    fn emit_async_result_drop(&mut self, inner: &Ty) -> Result<Option<String>> {
+        let Some(drop_fn) = self.emit_drop_fn(inner)? else {
+            return Ok(None);
+        };
+        let cty = self.c_ty(inner);
+        let name = format!("iron_async_drop_{}", sanitize_ident(&c_type_name(inner)));
+        let key = format!("async_result_drop:{}", inner);
+        if self.emitted_helpers.insert(key) {
+            let mut f = String::new();
+            let _ = writeln!(f, "static void {}(void* raw) {{", name);
+            let _ = writeln!(f, "    {}(({}*)raw);", drop_fn, cty);
+            let _ = writeln!(f, "}}");
+            self.helper_protos
+                .push(format!("static void {}(void* raw);", name));
+            self.helpers.push(f);
+        }
+        Ok(Some(name))
+    }
+
+    fn emit_await_helper(&mut self, inner: &Ty) -> Result<String> {
+        let key = format!("await:{}", inner);
+        let name = format!(
+            "iron_await_{}",
+            sanitize_ident(&c_type_name(inner))
+        );
+        if self.emitted_helpers.insert(key) {
+            let future_ty = Ty::adt("std::async::Future", vec![inner.clone()]);
+            let future_c = self.c_ty(&future_ty);
+            let inner_c = self.c_ty(inner);
+            let mut f = String::new();
+            if *inner == Ty::Unit {
+                let _ = writeln!(f, "static uint8_t {}({} f) {{", name, future_c);
+                let _ = writeln!(
+                    f,
+                    "    iron_task_wait_into((IronTask*)f.f0, NULL, 0);"
+                );
+                let _ = writeln!(f, "    return 0;");
+                let _ = writeln!(f, "}}");
+                self.helper_protos
+                    .push(format!("static uint8_t {}({} f);", name, future_c));
+            } else {
+                let _ = writeln!(f, "static {} {}({} f) {{", inner_c, name, future_c);
+                let _ = writeln!(f, "    {} out;", inner_c);
+                let _ = writeln!(f, "    memset(&out, 0, sizeof(out));");
+                let _ = writeln!(
+                    f,
+                    "    iron_task_wait_into((IronTask*)f.f0, &out, sizeof(out));"
+                );
+                let _ = writeln!(f, "    return out;");
+                let _ = writeln!(f, "}}");
+                self.helper_protos
+                    .push(format!("static {} {}({} f);", inner_c, name, future_c));
+            }
+            self.helpers.push(f);
+        }
+        Ok(name)
     }
 
     fn emit_block(
@@ -1701,6 +1892,51 @@ impl<'a> Codegen<'a> {
                 }
             }
             TStmt::Return(value) => {
+                if let Some(task) = self.async_task_var.clone() {
+                    match value {
+                        Some(v) => {
+                            let e = self.emit_expr(v)?;
+                            if v.ty.is_never() {
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "{};", e);
+                                self.emit_all_defers(out, indent)?;
+                                self.emit_all_drops(out, indent)?;
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "iron_task_complete({}, NULL);", task);
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "return;");
+                            } else if v.ty.is_unit() {
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "{};", e);
+                                self.emit_all_defers(out, indent)?;
+                                self.emit_all_drops(out, indent)?;
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "iron_task_complete({}, NULL);", task);
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "return;");
+                            } else {
+                                self.tmp_id += 1;
+                                let tmp = format!("_retval_{}", self.tmp_id);
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "{} {} = {};", self.c_ty(&v.ty), tmp, e);
+                                self.emit_all_defers(out, indent)?;
+                                self.emit_all_drops(out, indent)?;
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "iron_task_complete({}, &{});", task, tmp);
+                                self.indent(out, indent);
+                                let _ = writeln!(out, "return;");
+                            }
+                        }
+                        None => {
+                            self.emit_all_defers(out, indent)?;
+                            self.emit_all_drops(out, indent)?;
+                            self.indent(out, indent);
+                            let _ = writeln!(out, "iron_task_complete({}, NULL);", task);
+                            self.indent(out, indent);
+                            let _ = writeln!(out, "return;");
+                        }
+                    }
+                } else {
                 match value {
                     Some(v) => {
                         let e = self.emit_expr(v)?;
@@ -1733,6 +1969,7 @@ impl<'a> Codegen<'a> {
                         self.indent(out, indent);
                         let _ = writeln!(out, "return;");
                     }
+                }
                 }
             }
             TStmt::Match { scrutinee, arms, owned } => {
@@ -2526,6 +2763,11 @@ impl<'a> Codegen<'a> {
                         )))
                     }
                 }
+            }
+            TExprKind::Await { future } => {
+                let f = self.emit_expr(future)?;
+                let helper = self.emit_await_helper(&expr.ty)?;
+                format!("{}({})", helper, f)
             }
             TExprKind::Unit => "((uint8_t)0)".into(),
         })
@@ -4376,6 +4618,7 @@ fn collect_expr_tys(e: &TExpr, out: &mut Vec<Ty>) {
         }
         TExprKind::StringClear { string } => collect_expr_tys(string, out),
         TExprKind::MakeAny { value } => collect_expr_tys(value, out),
+        TExprKind::Await { future } => collect_expr_tys(future, out),
         _ => {}
     }
 }

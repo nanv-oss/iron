@@ -99,6 +99,7 @@ pub fn load_project_with_overrides(
         ("marshal", include_str!("../../std/marshal.fe")),
         ("mem", include_str!("../../std/mem.fe")),
         ("math", include_str!("../../std/math.fe")),
+        ("async", include_str!("../../std/async.fe")),
     ];
     let base_dir = root_file
         .parent()
