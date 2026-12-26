@@ -1488,6 +1488,188 @@ fn main() {
 }
 
 #[test]
+fn std_fs_ergonomic_runs() {
+    expect_run_leak_check(
+        "std_fs_ergonomic",
+        &[(
+            "root.fe",
+            r#"
+use std::fs;
+
+fn main() -> Result<(), String> {
+    let base = "iron_fs_ergo";
+    if fs::exists(base) {
+        fs::remove_dir_all(base)?;
+    }
+    fs::create_dir_all("iron_fs_ergo/a/b")?;
+
+    let p = fs::Path::new("iron_fs_ergo/a/b/file.tar.gz");
+    println!("path={}", p.file_name().unwrap() == "file.tar.gz" && p.file_stem().unwrap() == "file.tar" && p.extension().unwrap() == "gz");
+    println!("parent={}", p.parent().unwrap().as_str() == "iron_fs_ergo/a/b");
+    println!("ext={}", p.with_extension("txt").file_name().unwrap() == "file.tar.txt");
+    println!("ext_dot={}", p.with_extension(".md").file_name().unwrap() == "file.tar.md");
+    println!("ext_none={}", p.with_extension("").file_name().unwrap() == "file.tar");
+    println!("with_name={}", p.with_file_name("other.bin").file_name().unwrap() == "other.bin");
+    let mut pushed = fs::Path::new("one");
+    pushed.push("two");
+    pushed.push("three");
+    let popped = pushed.pop();
+    println!("pushpop={} {}", pushed.as_str() == "one/two", popped);
+    let norm = fs::Path::new("x/./y/../z/./w").normalize();
+    println!("normalize={} {}", norm.as_str() == "x/z/w", fs::Path::new("/a/../b").normalize().as_str() == "/b");
+    println!("helpers={}", fs::parent("a/b/c").unwrap() == "a/b" && fs::parent("single").is_none() && fs::parent("/top").unwrap() == "/" && fs::file_name("a/b/c.txt").unwrap() == "c.txt" && fs::extension("a/b/c.txt").unwrap() == "txt" && fs::file_stem("a/b.c").unwrap() == "b" && fs::with_extension("a/b.c", "md") == "a/b.md" && fs::join("a", "b") == "a/b" && fs::join("a/b", "c") == "a/b/c" && fs::join("a", "/abs") == "/abs");
+    println!("components={}", fs::components("a//b/./c").len() == 3 && fs::is_absolute("/x") && fs::is_absolute("C:\\x") && !fs::is_absolute("rel"));
+
+    let notes = base.join("notes.txt");
+    println!("str_write={}", notes.write("hello").is_ok() && notes.exists() && notes.read_to_string()? == "hello");
+    println!("path_write={}", fs::Path::new(base).join("path.txt").write("path").is_ok());
+    println!("str_bytes={}", "iron_fs_ergo/bytes.bin".write_bytes(&[0u8, 1u8, 255u8, 65u8]).is_ok());
+    "iron_fs_ergo/bytes.bin".append_bytes(&[66u8])?;
+    let bytes = "iron_fs_ergo/bytes.bin".read_bytes()?;
+    println!("bytes={} {} {} {}", bytes.len(), bytes[0], bytes[2], bytes[4]);
+
+    let copied = base.join("bytes_copy.bin");
+    fs::copy(base.join("bytes.bin").as_str(), copied.as_str())?;
+    let copy_bytes = copied.read_bytes()?;
+    println!("binary_copy={}", copy_bytes.len() == 5 && copy_bytes[2] == 255 && copy_bytes[4] == 66);
+
+    let mut out = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open("iron_fs_ergo/opts.txt")?;
+    out.write("abc")?;
+    out.rewind()?;
+    let first = out.read_to_string()?;
+    println!("opts_rw={}", first == "abc");
+    out.seek(1)?;
+    out.seek_from_current(1)?;
+    println!("tell={}", out.tell()?);
+    out.seek_from_end(-1)?;
+    let tail = out.read_line()?;
+    println!("tail={}", tail.unwrap() == "c");
+    out.close()?;
+
+    let mut lines_file = fs::open_with("iron_fs_ergo/lines.txt", &fs::OpenOptions::new().write(true).create(true).truncate(true))?;
+    lines_file.write_line("one")?;
+    lines_file.write_line("two")?;
+    lines_file.close()?;
+    let lines = "iron_fs_ergo/lines.txt".read_lines()?;
+    println!("lines={} {} {}", lines.len(), lines[0].as_str(), lines[1].as_str());
+
+    let mut missing = fs::OpenOptions::new().read(true).write(true).create_new(true).open("iron_fs_ergo/created.txt")?;
+    missing.write("new")?;
+    missing.close()?;
+    println!("created={}", "iron_fs_ergo/created.txt".read_to_string()? == "new");
+    when fs::OpenOptions::new().write(true).create_new(true).open("iron_fs_ergo/created.txt") {
+        Ok(mut f) => { f.close()?; println!("create_new=ok"); }
+        Err(_) => println!("create_new=err"),
+    }
+    when fs::OpenOptions::new().append(true).open("iron_fs_ergo/no_such.txt") {
+        Ok(mut f) => { f.close()?; println!("append_missing=ok"); }
+        Err(_) => println!("append_missing=err"),
+    }
+    let mut appended = fs::OpenOptions::new().append(true).create(true).open("iron_fs_ergo/created.txt")?;
+    appended.write("+more")?;
+    appended.close()?;
+    println!("appended={}", "iron_fs_ergo/created.txt".read_to_string()? == "new+more");
+
+    let data = fs::Path::new("iron_fs_ergo/a/b/data.txt");
+    data.write("hello")?;
+    let meta = data.metadata()?;
+    println!("meta={} {} {} {} {}", meta.len(), meta.is_file(), meta.is_dir(), meta.is_symlink(), meta.modified_millis() > 0);
+    println!("meta2={}", meta.clone().len() == 5 && fs::file_size(data.as_str())? == 5 && fs::modified_millis(data.as_str())? > 0);
+    data.set_readonly(true)?;
+    println!("readonly={}", data.is_readonly() && data.metadata()?.is_readonly());
+    data.set_readonly(false)?;
+    println!("readonly_clear={}", !data.is_readonly());
+    fs::set_readonly(data.as_str(), true)?;
+    data.remove_file()?;
+    println!("readonly_remove={}", !data.exists());
+
+    let dir = base.join("list");
+    dir.create_dir_all()?;
+    dir.join("z.txt").write("z")?;
+    dir.join("a.txt").write("a")?;
+    dir.join("m.txt").write("m")?;
+    let names = dir.read_dir()?;
+    println!("sorted={} {} {} {}", names.len(), names[0].as_str(), names[1].as_str(), names[2].as_str());
+    let entries = dir.entries()?;
+    println!("entry={} {} {} {}", entries[0].file_name(), entries[0].path(), entries[0].is_file(), entries[0].read_to_string()?);
+    println!("entry_path={}", entries[2].to_path().file_name().unwrap() == "z.txt" && entries[1].metadata()?.len() == 1);
+
+    let tree = base.join("walk");
+    tree.join("sub/deep").create_dir_all()?;
+    tree.join("root.txt").write("r")?;
+    tree.join("sub/deep/leaf.txt").write("l")?;
+    tree.join("sub/top.txt").write("t")?;
+    let walked = tree.walk()?;
+    let listed = tree.list_files()?;
+    println!("walk={} {} {}", walked.len(), walked[0].ends_with("walk"), walked[walked.len() - 1].ends_with("top.txt"));
+    println!("list_files={} {} {}", listed.len(), listed[0].ends_with("root.txt"), listed[2].ends_with("top.txt"));
+
+    let cwd = fs::current_dir()?;
+    let tmp = fs::temp_dir()?;
+    println!("env_dirs={} {} {}", cwd.is_absolute(), tmp.is_dir(), tmp.exists());
+    let target = cwd.join("iron_fs_ergo/a");
+    fs::set_current_dir(target.as_str())?;
+    let now = fs::current_dir()?;
+    println!("chdir={}", fs::canonicalize(now.as_str())? == fs::canonicalize(target.as_str())?);
+    fs::set_current_dir(cwd.as_str())?;
+    let canon = fs::canonicalize(base)?;
+    let abs = fs::absolute("iron_fs_ergo/a/b")?;
+    let expected_canon = cwd.join("iron_fs_ergo/a/b").canonicalize()?;
+    let pcanon = fs::Path::new(base).canonicalize()?;
+    println!("canonical={} {} {} {}", fs::is_absolute(canon.as_str()), abs.ends_with("b") && abs.contains("iron_fs_ergo"), pcanon.is_absolute(), fs::canonicalize(abs.as_str())? == expected_canon.as_str());
+
+    entries[0].remove()?;
+    println!("dir_entry_remove={}", !dir.join("a.txt").exists());
+    let extra = fs::remove(base);
+    println!("cleanup={} {}", extra.is_ok(), !fs::exists(base));
+    Result::Ok(())
+}
+"#,
+        )],
+        &[
+            "path=true",
+            "parent=true",
+            "ext=true",
+            "ext_dot=true",
+            "ext_none=true",
+            "with_name=true",
+            "pushpop=true true",
+            "normalize=true true",
+            "helpers=true",
+            "components=true",
+            "str_write=true",
+            "path_write=true",
+            "str_bytes=true",
+            "bytes=5 0 255 66",
+            "binary_copy=true",
+            "opts_rw=true",
+            "tell=2",
+            "tail=true",
+            "lines=2 one two",
+            "created=true",
+            "create_new=err",
+            "append_missing=err",
+            "appended=true",
+            "meta=5 true false false true",
+            "meta2=true",
+            "readonly=true",
+            "readonly_clear=true",
+            "readonly_remove=true",
+            "sorted=3 a.txt m.txt z.txt",
+            "entry=a.txt iron_fs_ergo/list/a.txt true a",
+            "entry_path=true",
+            "walk=6 true true",
+            "list_files=3 true true",
+            "env_dirs=true true true",
+            "chdir=true",
+            "canonical=true true true true",
+            "dir_entry_remove=true",
+            "cleanup=true true",
+        ],
+    );
+}
+
+#[test]
 fn std_math_runs() {
     expect_run_leak_check(
         "std_math",

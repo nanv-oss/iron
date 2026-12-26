@@ -6,6 +6,7 @@
 
 #include "ironrt.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,23 @@ static bool iron_fs_path_is_file(const char* p) {
     return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 #endif
 }
+
+static bool iron_fs_path_exists_c(const char* p) {
+#if defined(_WIN32)
+    return _access(p, 0) == 0;
+#else
+    return access(p, F_OK) == 0;
+#endif
+}
+
+#if defined(_WIN32)
+static int64_t iron_filetime_to_unix_millis(FILETIME ft) {
+    ULARGE_INTEGER t;
+    t.LowPart = ft.dwLowDateTime;
+    t.HighPart = ft.dwHighDateTime;
+    return (int64_t)(t.QuadPart / 10000ULL) - 11644473600000LL;
+}
+#endif
 
 static bool iron_fs_mkdir_one(const char* p) {
 #if defined(_WIN32)
@@ -142,8 +160,30 @@ bool iron_fs_rename(IronStr from, IronStr to) {
     return ok;
 }
 
+static int iron_fs_name_cmp(const void* a, const void* b) {
+    const char* const* sa = (const char* const*)a;
+    const char* const* sb = (const char* const*)b;
+    return strcmp(*sa, *sb);
+}
+
+static void iron_fs_names_push(char*** names, size_t* len, size_t* cap, const char* name) {
+    if (*len == *cap) {
+        size_t next = *cap == 0 ? 16 : *cap * 2;
+        char** grown = (char**)iron_realloc(*names, next * sizeof(char*));
+        *names = grown;
+        *cap = next;
+    }
+    size_t n = strlen(name);
+    char* copy = (char*)iron_alloc(n + 1);
+    memcpy(copy, name, n + 1);
+    (*names)[(*len)++] = copy;
+}
+
 bool iron_fs_read_dir(IronStr path, IronString* out) {
     char* p = dup_str(path);
+    char** names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
 #if defined(_WIN32)
     size_t plen = strlen(p);
     char* pattern = (char*)iron_alloc(plen + 3);
@@ -168,11 +208,9 @@ bool iron_fs_read_dir(IronStr path, IronString* out) {
             strcmp(data.cFileName, "..") == 0) {
             continue;
         }
-        iron_string_append_str(out, iron_str_cstr(data.cFileName));
-        iron_string_append_char(out, 0);
+        iron_fs_names_push(&names, &count, &cap, data.cFileName);
     } while (FindNextFileA(h, &data));
     FindClose(h);
-    return true;
 #else
     DIR* d = opendir(p);
     iron_free(p);
@@ -184,12 +222,20 @@ bool iron_fs_read_dir(IronStr path, IronString* out) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        iron_string_append_str(out, iron_str_cstr(ent->d_name));
-        iron_string_append_char(out, 0);
+        iron_fs_names_push(&names, &count, &cap, ent->d_name);
     }
     closedir(d);
-    return true;
 #endif
+    if (count > 1) {
+        qsort(names, count, sizeof(char*), iron_fs_name_cmp);
+    }
+    for (size_t i = 0; i < count; i++) {
+        iron_string_append_cstr(out, names[i]);
+        iron_string_append_char(out, 0);
+        iron_free(names[i]);
+    }
+    iron_free(names);
+    return true;
 }
 
 void* iron_fs_stream_open(IronStr path, int32_t mode) {
@@ -209,6 +255,303 @@ void* iron_fs_stream_open(IronStr path, int32_t mode) {
     }
     iron_free(p);
     return (void*)f;
+}
+
+/* Bit flags for iron_fs_stream_open_options. */
+#define IRON_OPEN_READ 1
+#define IRON_OPEN_WRITE 2
+#define IRON_OPEN_APPEND 4
+#define IRON_OPEN_CREATE 8
+#define IRON_OPEN_CREATE_NEW 16
+#define IRON_OPEN_TRUNCATE 32
+
+void* iron_fs_stream_open_options(IronStr path, int32_t flags) {
+    char* p = dup_str(path);
+    bool read = (flags & IRON_OPEN_READ) != 0;
+    bool write = (flags & IRON_OPEN_WRITE) != 0;
+    bool append = (flags & IRON_OPEN_APPEND) != 0;
+    bool create = (flags & IRON_OPEN_CREATE) != 0;
+    bool create_new = (flags & IRON_OPEN_CREATE_NEW) != 0;
+    bool truncate = (flags & IRON_OPEN_TRUNCATE) != 0;
+    if ((!read && !write && !append) || (truncate && !write && !append)) {
+        iron_free(p);
+        return NULL;
+    }
+    bool exists = iron_fs_path_exists_c(p);
+    if (create_new) {
+        if (exists || (!write && !append)) {
+            iron_free(p);
+            return NULL;
+        }
+        create = true;
+        truncate = true;
+    }
+    if (!create && !exists) {
+        iron_free(p);
+        return NULL;
+    }
+    FILE* f = NULL;
+    if (append) {
+        f = fopen(p, read ? "a+b" : "ab");
+    } else if (write) {
+        if (truncate) {
+            f = fopen(p, read ? "w+b" : "wb");
+        } else if (exists) {
+            f = fopen(p, "r+b");
+        } else {
+            f = fopen(p, read ? "w+b" : "wb");
+        }
+    } else {
+        if (create && !exists) {
+            FILE* empty = fopen(p, "wb");
+            if (empty == NULL) {
+                iron_free(p);
+                return NULL;
+            }
+            fclose(empty);
+        }
+        f = fopen(p, "rb");
+    }
+    iron_free(p);
+    return (void*)f;
+}
+
+bool iron_fs_stream_write_byte(void* handle, int32_t byte) {
+    if (handle == NULL) {
+        return false;
+    }
+    return fputc((unsigned char)(byte & 0xFF), (FILE*)handle) != EOF;
+}
+
+int32_t iron_fs_stream_read_byte(void* handle) {
+    if (handle == NULL) {
+        return -1;
+    }
+    int c = fgetc((FILE*)handle);
+    return c == EOF ? -1 : (int32_t)(unsigned char)c;
+}
+
+int64_t iron_fs_file_size(IronStr path) {
+    char* p = dup_str(path);
+    int64_t result = -1;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (GetFileAttributesExA(p, GetFileExInfoStandard, &data)) {
+        ULARGE_INTEGER size;
+        size.LowPart = data.nFileSizeLow;
+        size.HighPart = data.nFileSizeHigh;
+        result = (int64_t)size.QuadPart;
+    }
+#else
+    struct stat st;
+    if (stat(p, &st) == 0) {
+        result = (int64_t)st.st_size;
+    }
+#endif
+    iron_free(p);
+    return result;
+}
+
+int64_t iron_fs_modified_millis(IronStr path) {
+    char* p = dup_str(path);
+    int64_t result = -1;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (GetFileAttributesExA(p, GetFileExInfoStandard, &data)) {
+        result = iron_filetime_to_unix_millis(data.ftLastWriteTime);
+    }
+#else
+    struct stat st;
+    if (stat(p, &st) == 0) {
+#if defined(__APPLE__)
+        result = (int64_t)st.st_mtimespec.tv_sec * 1000 +
+                 (int64_t)(st.st_mtimespec.tv_nsec / 1000000);
+#else
+        result = (int64_t)st.st_mtim.tv_sec * 1000 +
+                 (int64_t)(st.st_mtim.tv_nsec / 1000000);
+#endif
+    }
+#endif
+    iron_free(p);
+    return result;
+}
+
+bool iron_fs_is_symlink(IronStr path) {
+    char* p = dup_str(path);
+    bool result = false;
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    result = attr != INVALID_FILE_ATTRIBUTES &&
+             (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    result = lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+    iron_free(p);
+    return result;
+}
+
+bool iron_fs_is_readonly(IronStr path) {
+    char* p = dup_str(path);
+    bool result = false;
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    result = attr != INVALID_FILE_ATTRIBUTES &&
+             (attr & FILE_ATTRIBUTE_READONLY) != 0;
+#else
+    struct stat st;
+    if (stat(p, &st) == 0) {
+        result = (st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0;
+    }
+#endif
+    iron_free(p);
+    return result;
+}
+
+bool iron_fs_set_readonly(IronStr path, bool readonly) {
+    char* p = dup_str(path);
+    bool ok = false;
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(p);
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (readonly) {
+            attr |= FILE_ATTRIBUTE_READONLY;
+        } else {
+            attr &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+        }
+        ok = SetFileAttributesA(p, attr) != 0;
+    }
+#else
+    struct stat st;
+    if (stat(p, &st) == 0) {
+        mode_t mode = st.st_mode;
+        if (readonly) {
+            mode &= (mode_t)~(S_IWUSR | S_IWGRP | S_IWOTH);
+        } else {
+            mode |= (mode_t)S_IWUSR;
+        }
+        ok = chmod(p, mode) == 0;
+    }
+#endif
+    iron_free(p);
+    return ok;
+}
+
+bool iron_fs_canonicalize(IronStr path, IronString* out) {
+    char* p = dup_str(path);
+    if (!iron_fs_path_exists_c(p)) {
+        iron_free(p);
+        return false;
+    }
+    char* resolved = NULL;
+#if defined(_WIN32)
+    resolved = _fullpath(NULL, p, 0);
+#else
+    resolved = realpath(p, NULL);
+#endif
+    iron_free(p);
+    if (resolved == NULL) {
+        return false;
+    }
+    iron_string_append_cstr(out, resolved);
+    free(resolved);
+    return true;
+}
+
+bool iron_fs_current_dir(IronString* out) {
+    size_t cap = 256;
+    char* buf = (char*)iron_alloc(cap);
+    for (;;) {
+#if defined(_WIN32)
+        char* ok = _getcwd(buf, (int)cap);
+#else
+        char* ok = getcwd(buf, cap);
+#endif
+        if (ok != NULL) {
+            iron_string_append_cstr(out, buf);
+            iron_free(buf);
+            return true;
+        }
+        if (errno != ERANGE || cap >= 65536) {
+            iron_free(buf);
+            return false;
+        }
+        iron_free(buf);
+        cap *= 2;
+        buf = (char*)iron_alloc(cap);
+    }
+}
+
+bool iron_fs_set_current_dir(IronStr path) {
+    char* p = dup_str(path);
+#if defined(_WIN32)
+    bool ok = _chdir(p) == 0;
+#else
+    bool ok = chdir(p) == 0;
+#endif
+    iron_free(p);
+    return ok;
+}
+
+bool iron_fs_temp_dir(IronString* out) {
+#if defined(_WIN32)
+    char buf[1024];
+    DWORD n = GetTempPathA((DWORD)sizeof(buf), buf);
+    if (n == 0 || n >= (DWORD)sizeof(buf)) {
+        return false;
+    }
+    iron_string_append_str(out, iron_str(buf, (size_t)n));
+    return true;
+#else
+    const char* tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') {
+        tmp = "/tmp";
+    }
+    iron_string_append_cstr(out, tmp);
+    return true;
+#endif
+}
+
+bool iron_fs_copy(IronStr from, IronStr to) {
+    char* a = dup_str(from);
+    char* b = dup_str(to);
+    FILE* in = fopen(a, "rb");
+    if (in == NULL) {
+        iron_free(a);
+        iron_free(b);
+        return false;
+    }
+    FILE* out = fopen(b, "wb");
+    if (out == NULL) {
+        fclose(in);
+        iron_free(a);
+        iron_free(b);
+        return false;
+    }
+    char buf[8192];
+    bool ok = true;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in)) {
+        ok = false;
+    }
+    if (fclose(in) != 0) {
+        ok = false;
+    }
+    if (fclose(out) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(b);
+    }
+    iron_free(a);
+    iron_free(b);
+    return ok;
 }
 
 bool iron_fs_stream_write(void* handle, IronStr contents) {

@@ -1425,7 +1425,7 @@ is imported into every module.
 | Module | Contents |
 | --- | --- |
 | `std::prelude` | `Option<T>`, `Result<T, E>` and their methods |
-| `std::fs` | `read_to_string(path)`, `write(path, contents)`, `append(path, contents)`, `exists(path)`, `is_file(path)`, `is_dir(path)`, `create_dir(path)`, `create_dir_all(path)`, `remove_file(path)`, `remove_dir(path)`, `remove_dir_all(path)`, `rename(from, to)`, `copy(from, to)`, `read_dir(path) -> Result<Vec<String>, String>`; streams: `open(path)`, `create(path)`, `open_append(path)`, `open_read_write(path)`, `open_mode(path, OpenMode) -> Result<Stream, String>` (`Stream`, aliased as `File`, with `read_to_string`, `read_line`, `write`, `flush`, `seek`, `tell`, `close`, `is_open`, and automatic `Drop`) |
+| `std::fs` | Whole-file helpers: `read_to_string`, `read_bytes`, `read_lines`, `write`, `write_bytes`, `write_lines`, `append`, `append_bytes`, `exists`, `is_file`, `is_dir`, `is_symlink`, `is_readonly`, `set_readonly`, `metadata`, `file_size`, `modified_millis`, `copy`, `rename`, `remove`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `remove_dir_all`, `read_dir` (sorted names), `read_dir_entries` / `entries` (`DirEntry` with `path`, `file_name`/`name`, `to_path`, `is_file`, `is_dir`, `is_symlink`, `metadata`, `open`, `create`, `read_to_string`, `read_bytes`, `remove`), `walk_dir`, `list_files`; paths: `Path` (`new`, `from_string`, `as_str`, `to_string`, `into_string`, `clone`, `is_absolute`, `is_relative`, `join`, `join_path`, `push`, `pop`, `parent`, `file_name`, `file_stem`, `extension`, `with_extension`, `with_file_name`, `normalize`, `components`, `absolute`, `canonicalize`, and chained fs operations), free helpers `join`, `parent`, `file_name`, `file_stem`, `extension`, `with_extension`, `with_file_name`, `components`, `normalize`, `is_absolute`, `absolute`, `canonicalize`, `current_dir`, `set_current_dir`, `temp_dir`; streams: `open`, `create`, `open_append`, `open_read_write`, `open_mode` (`OpenMode`), `open_with` (`OpenOptions` builder with `read`, `write`, `append`, `create`, `create_new`, `truncate`), `Stream`/`File` with `read_to_string`, `read_bytes`, `read_line`, `read_lines`, `write`, `write_line`, `write_bytes`, `flush`, `seek`, `seek_from_current`, `seek_from_end`, `rewind`, `tell`, `close`, `is_open`, automatic `Drop`; `Metadata` (`len`, `is_empty`, `modified_millis`, `is_file`, `is_dir`, `is_symlink`, `is_readonly`, `clone`). `str` and `String` gain convenience methods (`exists`, `read_to_string`, `write`, `append`, `open`, `join`, `entries`, `walk`, `canonicalize`, ...) |
 | `std::io` | `read_line() -> String` (reads stdin without the trailing newline) |
 | `std::env` | `args() -> Vec<String>`, `var(name: &str) -> Option<String>` |
 | `std::time` | `now_millis() -> i64` (Unix epoch ms), `sleep_millis(ms: u64)` |
@@ -1492,11 +1492,84 @@ fn main() -> Result<(), String> {
 }
 ```
 
-`Stream::read_line` returns `Ok(None)` at end of file and strips the trailing newline.
-`write` writes all bytes, `flush` flushes buffered output, `seek(offset)` moves from the start
-of the file, and `tell` returns the current byte offset. Streams close automatically when
-dropped; calling `close` explicitly marks the stream closed and makes later operations return
-an error.
+`Stream::read_line` returns `Ok(None)` at end of file and strips trailing newlines.
+`write` writes all bytes, `write_line` appends a newline, `write_bytes`/`read_bytes` are
+binary-safe, `flush` flushes buffered output, `seek(offset)` moves from the start, and
+`seek_from_current`/`seek_from_end`/`rewind` move relative to the current position or end.
+`tell` returns the current byte offset. Streams close automatically when dropped; calling
+`close` explicitly marks the stream closed and makes later operations return an error.
+
+For explicit control over opening, use `OpenOptions`:
+
+```rust
+use std::fs;
+
+fn main() -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("data.txt")?;
+    file.write("hello")?;
+    file.rewind()?;
+    println!("{}", file.read_to_string()?);
+    Ok(())
+}
+```
+
+`OpenOptions::create_new(true)` fails when the file already exists; `append(true)` without
+`create(true)` requires an existing file. The original `fs::write`, `fs::open`,
+`fs::create`, `fs::open_append`, `fs::open_read_write`, `fs::open_mode` helpers remain
+available and unchanged in signature.
+
+### Paths, metadata and directory walking
+
+`fs::Path` owns a path and chains operations without manual string plumbing. Strings and
+`&str` also expose convenience methods such as `write`, `read_to_string`, `exists`, `open` and
+`join`.
+
+```rust
+use std::fs;
+
+fn main() -> Result<(), String> {
+    let root = fs::Path::new("build").join("notes");
+    root.create_dir_all()?;
+    let report = root.join("report.txt");
+    report.write("hello")?;
+    report.append(" world")?;
+
+    let meta = report.metadata()?;
+    println!("{} bytes, modified={}", meta.len(), meta.modified_millis());
+
+    for entry in root.entries()? {
+        println!("{} file={} size={}", entry.file_name(), entry.is_file(), entry.metadata()?.len());
+    }
+    for file in root.list_files()? {
+        println!("found {}", file);
+    }
+    root.remove_dir_all()?;
+    Ok(())
+}
+```
+
+- `Path` supports `parent`, `file_name`, `file_stem`, `extension`, `with_extension`,
+  `with_file_name`, `normalize`, `components`, `absolute`, `canonicalize`, `push`, `pop`, and
+  every filesystem operation (`read_to_string`, `write`, `open`, `create_dir_all`, `entries`,
+  `list_files`, `remove`, ...). `fs::join`, `fs::parent`, `fs::file_name`, `fs::file_stem`,
+  `fs::extension`, `fs::with_extension`, `fs::normalize`, `fs::current_dir`,
+  `fs::set_current_dir` and `fs::temp_dir` are also available as free functions.
+- `read_dir` returns sorted entry names; `read_dir_entries`/`entries` return `DirEntry` values
+  with full paths and metadata. `walk_dir` returns the root plus descendants in sorted
+  depth-first order (listing but not following directory symlinks), and `list_files` filters
+  that walk to regular files.
+- `metadata(path)` returns `Metadata` (`len`, `is_empty`, `modified_millis`, `is_file`,
+  `is_dir`, `is_symlink`, `is_readonly`); `set_readonly` toggles the read-only flag, and
+  `remove_file` clears a read-only flag before retrying removal. `copy` copies binary data
+  directly, and `remove`/`remove_dir_all` handle files, symlinks and directory trees.
+- `write_bytes(path, &[u8])`, `append_bytes`, `read_bytes`, `write_lines` and `read_lines`
+  provide byte/text conveniences without manual stream loops; binary values may include NUL
+  and arbitrary bytes.
 
 Networking, HTTP, crypto, async, regex, logging, CLI and database modules are not
 implemented yet.

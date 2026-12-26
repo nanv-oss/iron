@@ -1,3 +1,14 @@
+//! Filesystem paths, file streams, directories and metadata.
+//!
+//! The original string-based helpers remain available (`fs::write`, `fs::copy`,
+//! `fs::open`, ...), and two ergonomic layers sit on top:
+//!
+//! - [`Path`] for path manipulation and chained filesystem operations.
+//! - [`OpenOptions`] for explicit read/write/create/append/truncate control.
+//!
+//! `str` and `String` also gain convenience methods such as `read_to_string`,
+//! `write`, `exists`, `open` and `join`, so `"notes.txt".write("hi")?` works.
+
 extern "C" {
     fn iron_fs_exists(path: &str) -> bool;
     fn iron_fs_is_file(path: &str) -> bool;
@@ -8,37 +19,93 @@ extern "C" {
     fn iron_fs_rename(from: &str, to: &str) -> bool;
     fn iron_fs_read_dir(path: &str, out: &mut String) -> bool;
     fn iron_fs_stream_open(path: &str, mode: i32) -> *mut c_void;
+    fn iron_fs_stream_open_options(path: &str, flags: i32) -> *mut c_void;
     fn iron_fs_stream_write(handle: *mut c_void, contents: &str) -> bool;
+    fn iron_fs_stream_write_byte(handle: *mut c_void, byte: i32) -> bool;
+    fn iron_fs_stream_read_byte(handle: *mut c_void) -> i32;
     fn iron_fs_stream_flush(handle: *mut c_void) -> bool;
     fn iron_fs_stream_read_to_string(handle: *mut c_void, out: &mut String) -> bool;
     fn iron_fs_stream_read_line(handle: *mut c_void, out: &mut String) -> i32;
     fn iron_fs_stream_close(handle: *mut c_void) -> bool;
     fn iron_fs_stream_seek(handle: *mut c_void, offset: i64, whence: i32) -> bool;
     fn iron_fs_stream_tell(handle: *mut c_void) -> i64;
+    fn iron_fs_file_size(path: &str) -> i64;
+    fn iron_fs_modified_millis(path: &str) -> i64;
+    fn iron_fs_is_symlink(path: &str) -> bool;
+    fn iron_fs_is_readonly(path: &str) -> bool;
+    fn iron_fs_set_readonly(path: &str, readonly: bool) -> bool;
+    fn iron_fs_canonicalize(path: &str, out: &mut String) -> bool;
+    fn iron_fs_current_dir(out: &mut String) -> bool;
+    fn iron_fs_set_current_dir(path: &str) -> bool;
+    fn iron_fs_temp_dir(out: &mut String) -> bool;
+    fn iron_fs_copy(from: &str, to: &str) -> bool;
 }
 
-/// Read a whole file as UTF-8 text.
-pub fn read_to_string(path: &str) -> Result<String, String> {
+const OPEN_READ: i32 = 1;
+const OPEN_WRITE: i32 = 2;
+const OPEN_APPEND: i32 = 4;
+const OPEN_CREATE: i32 = 8;
+const OPEN_CREATE_NEW: i32 = 16;
+const OPEN_TRUNCATE: i32 = 32;
+
+// ---------------------------------------------------------------------------
+// Whole-file helpers
+// ---------------------------------------------------------------------------
+
+/// Read a whole file as text.
+pub fn read_to_string(path: &str) -> Result<String, String > {
     let mut file = when open(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
-    };
+    } ;
     let content = when file.read_to_string() {
         Result::Ok(text) => text,
         Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
-    };
+    } ;
     if file.close().is_err() {
         return Result::Err(format!("could not read file: {}", path));
     }
     Result::Ok(content)
 }
 
+/// Read a whole file as raw bytes.
+pub fn read_bytes(path: &str) -> Result<Vec<u8>, String > {
+    let raw = when read_to_string(path) {
+        Result::Ok(text) => text,
+        Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
+    } ;
+    let mut out: Vec<u8 > = Vec::new();
+    let view = raw.as_str();
+    let mut i = 0;
+    while i < view.len() {
+        out.push(view.byte_at(i));
+        i += 1;
+    }
+    Result::Ok(out)
+}
+
+/// Read a whole file as lines, excluding line terminators.
+pub fn read_lines(path: &str) -> Result<Vec<String>, String > {
+    let mut file = when open(path) {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
+    } ;
+    let lines = when file.read_lines() {
+        Result::Ok(lines) => lines,
+        Result::Err(_) => return Result::Err(format!("could not read file: {}", path)),
+    } ;
+    if file.close().is_err() {
+        return Result::Err(format!("could not read file: {}", path));
+    }
+    Result::Ok(lines)
+}
+
 /// Write text to a file, replacing its contents.
-pub fn write(path: &str, contents: &str) -> Result<(), String> {
+pub fn write(path: &str, contents: &str) -> Result<(), String > {
     let mut file = when create(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not write file: {}", path)),
-    };
+    } ;
     if file.write(contents).is_err() {
         return Result::Err(format!("could not write file: {}", path));
     }
@@ -48,13 +115,60 @@ pub fn write(path: &str, contents: &str) -> Result<(), String> {
     Result::Ok(())
 }
 
+/// Write each line followed by a newline, replacing the file's contents.
+pub fn write_lines(path: &str, lines: &[String]) -> Result<(), String > {
+    let mut file = when create(path) {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => return Result::Err(format!("could not write file: {}", path)),
+    } ;
+    for line in lines {
+        if file.write_line(line.as_str()).is_err() {
+            return Result::Err(format!("could not write file: {}", path));
+        }
+    }
+    if file.close().is_err() {
+        return Result::Err(format!("could not write file: {}", path));
+    }
+    Result::Ok(())
+}
+
+/// Write raw bytes to a file, replacing its contents.
+pub fn write_bytes(path: &str, data: &[u8]) -> Result<(), String > {
+    let mut file = when create(path) {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => return Result::Err(format!("could not write file: {}", path)),
+    } ;
+    if file.write_bytes(data).is_err() {
+        return Result::Err(format!("could not write file: {}", path));
+    }
+    if file.close().is_err() {
+        return Result::Err(format!("could not write file: {}", path));
+    }
+    Result::Ok(())
+}
+
 /// Append text to a file, creating it if needed.
-pub fn append(path: &str, contents: &str) -> Result<(), String> {
+pub fn append(path: &str, contents: &str) -> Result<(), String > {
     let mut file = when open_append(path) {
         Result::Ok(stream) => stream,
         Result::Err(_) => return Result::Err(format!("could not append to file: {}", path)),
-    };
+    } ;
     if file.write(contents).is_err() {
+        return Result::Err(format!("could not append to file: {}", path));
+    }
+    if file.close().is_err() {
+        return Result::Err(format!("could not append to file: {}", path));
+    }
+    Result::Ok(())
+}
+
+/// Append raw bytes to a file, creating it if needed.
+pub fn append_bytes(path: &str, data: &[u8]) -> Result<(), String > {
+    let mut file = when open_append(path) {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => return Result::Err(format!("could not append to file: {}", path)),
+    } ;
+    if file.write_bytes(data).is_err() {
         return Result::Err(format!("could not append to file: {}", path));
     }
     if file.close().is_err() {
@@ -75,7 +189,28 @@ pub fn is_dir(path: &str) -> bool {
     iron_fs_is_dir(path)
 }
 
-pub fn create_dir(path: &str) -> Result<(), String> {
+pub fn is_symlink(path: &str) -> bool {
+    iron_fs_is_symlink(path)
+}
+
+pub fn is_readonly(path: &str) -> bool {
+    iron_fs_is_readonly(path)
+}
+
+/// Make a file or directory read-only or writable again.
+pub fn set_readonly(path: &str, readonly: bool) -> Result<(), String > {
+    if iron_fs_set_readonly(path, readonly) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not change permissions: {}", path))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory operations
+// ---------------------------------------------------------------------------
+
+pub fn create_dir(path: &str) -> Result<(), String > {
     if iron_fs_create_dir(path) {
         Result::Ok(())
     } else {
@@ -83,20 +218,43 @@ pub fn create_dir(path: &str) -> Result<(), String> {
     }
 }
 
+fn strip_trailing_separators(path: &str) -> String {
+    let mut end = path.len();
+    while end > 1 {
+        let b = path.byte_at(end - 1);
+        if b == 47 || b == 92 {
+            if end == 3 && path.byte_at(1) == 58 {
+                break;
+            }
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    path.slice(0, end).to_string()
+}
+
 /// Create a directory and any missing parent directories.
-pub fn create_dir_all(path: &str) -> Result<(), String> {
-    if path.is_empty() {
+pub fn create_dir_all(path: &str) -> Result<(), String > {
+    let clean = strip_trailing_separators(path);
+    if clean.is_empty() {
         return Result::Err(format!("could not create directory: {}", path));
     }
-    let len = path.len();
+    if is_dir(clean.as_str()) {
+        return Result::Ok(());
+    }
+    let len = clean.len();
     let mut ok = true;
     let mut i = 1;
     while i <= len {
-        if i == len || path.byte_at(i) == 47 || path.byte_at(i) == 92 {
-            let prefix = path.slice(0, i);
-            let skip = prefix.is_empty() || (prefix.len() == 2 && prefix.byte_at(1) == 58);
-            if !skip && !is_dir(prefix) {
-                if create_dir(prefix).is_err() && !is_dir(prefix) {
+        if i == len || clean.byte_at(i) == 47 || clean.byte_at(i) == 92 {
+            let prefix = clean.slice(0, i);
+            let skip = prefix.is_empty()
+            || (prefix.len() == 2 && prefix.byte_at(1) == 58)
+            || (prefix.len() == 1
+                && (prefix.byte_at(0) == 47 || prefix.byte_at(0) == 92));
+            if! skip && ! is_dir(prefix) {
+                if create_dir(prefix).is_err() && ! is_dir(prefix) {
                     ok = false;
                     break;
                 }
@@ -105,7 +263,7 @@ pub fn create_dir_all(path: &str) -> Result<(), String> {
         i += 1;
     }
     if ok {
-        ok = is_dir(path);
+        ok = is_dir(clean.as_str());
     }
     if ok {
         Result::Ok(())
@@ -114,16 +272,21 @@ pub fn create_dir_all(path: &str) -> Result<(), String> {
     }
 }
 
-pub fn remove_file(path: &str) -> Result<(), String> {
+pub fn remove_file(path: &str) -> Result<(), String > {
     if iron_fs_remove_file(path) {
-        Result::Ok(())
-    } else {
-        Result::Err(format!("could not remove file: {}", path))
+        return Result::Ok(());
     }
+    if is_readonly(path) {
+        let _ = iron_fs_set_readonly(path, false);
+        if iron_fs_remove_file(path) {
+            return Result::Ok(());
+        }
+    }
+    Result::Err(format!("could not remove file: {}", path))
 }
 
 /// Remove an empty directory.
-pub fn remove_dir(path: &str) -> Result<(), String> {
+pub fn remove_dir(path: &str) -> Result<(), String > {
     if iron_fs_remove_dir(path) {
         Result::Ok(())
     } else {
@@ -131,32 +294,25 @@ pub fn remove_dir(path: &str) -> Result<(), String> {
     }
 }
 
-fn join_path(parent: &str, name: &str) -> String {
-    let mut out = String::new();
-    out.push_str(parent);
-    if parent.len() > 0 {
-        let last = parent.byte_at(parent.len() - 1);
-        if last != 47 && last != 92 {
-            if parent.contains("\\") {
-                out.push('\\');
-            } else {
-                out.push('/');
-            }
-        }
+fn remove_link(path: &str) -> bool {
+    if iron_fs_remove_file(path) {
+        return true;
     }
-    out.push_str(name);
-    out
+    iron_fs_remove_dir(path)
 }
 
 fn remove_tree(path: &str) -> bool {
+    if is_symlink(path) {
+        return remove_link(path);
+    }
     if is_dir(path) {
         let names = when read_dir(path) {
             Result::Ok(entries) => entries,
             Result::Err(_) => return false,
-        };
-        for name in &names {
-            let child = join_path(path, name.as_str());
-            if !remove_tree(child.as_str()) {
+        } ;
+        for name in&names {
+            let child = join(path, name.as_str());
+            if! remove_tree(child.as_str()) {
                 return false;
             }
         }
@@ -166,7 +322,7 @@ fn remove_tree(path: &str) -> bool {
 }
 
 /// Remove a directory and all of its contents.
-pub fn remove_dir_all(path: &str) -> Result<(), String> {
+pub fn remove_dir_all(path: &str) -> Result<(), String > {
     if remove_tree(path) {
         Result::Ok(())
     } else {
@@ -174,8 +330,23 @@ pub fn remove_dir_all(path: &str) -> Result<(), String> {
     }
 }
 
+/// Remove a file, symlink or directory tree.
+pub fn remove(path: &str) -> Result<(), String > {
+    if is_symlink(path) {
+        if remove_link(path) {
+            return Result::Ok(());
+        }
+        return Result::Err(format!("could not remove: {}", path));
+    }
+    if is_dir(path) {
+        remove_dir_all(path)
+    } else {
+        remove_file(path)
+    }
+}
+
 /// Rename or move a file or directory.
-pub fn rename(from: &str, to: &str) -> Result<(), String> {
+pub fn rename(from: &str, to: &str) -> Result<(), String > {
     if iron_fs_rename(from, to) {
         Result::Ok(())
     } else {
@@ -184,39 +355,22 @@ pub fn rename(from: &str, to: &str) -> Result<(), String> {
 }
 
 /// Copy a file's contents to another path.
-pub fn copy(from: &str, to: &str) -> Result<(), String> {
-    let mut input = when open(from) {
-        Result::Ok(stream) => stream,
-        Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
-    };
-    let data = when input.read_to_string() {
-        Result::Ok(text) => text,
-        Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
-    };
-    if input.close().is_err() {
-        return Result::Err(format!("could not copy {} to {}", from, to));
+pub fn copy(from: &str, to: &str) -> Result<(), String > {
+    if iron_fs_copy(from, to) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not copy {} to {}", from, to))
     }
-    let mut output = when create(to) {
-        Result::Ok(stream) => stream,
-        Result::Err(_) => return Result::Err(format!("could not copy {} to {}", from, to)),
-    };
-    if output.write(data.as_str()).is_err() {
-        return Result::Err(format!("could not copy {} to {}", from, to));
-    }
-    if output.close().is_err() {
-        return Result::Err(format!("could not copy {} to {}", from, to));
-    }
-    Result::Ok(())
 }
 
-/// List directory entry names, excluding `.` and `..`.
-pub fn read_dir(path: &str) -> Result<Vec<String>, String> {
+/// List directory entry names in sorted order, excluding `.` and `..`.
+pub fn read_dir(path: &str) -> Result<Vec<String>, String > {
     let mut raw = String::new();
     let found = iron_fs_read_dir(path, &mut raw);
-    if !found {
+    if! found {
         return Result::Err(format!("could not read directory: {}", path));
     }
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<String > = Vec::new();
     let view = raw.as_str();
     let mut start = 0;
     let mut i = 0;
@@ -230,12 +384,973 @@ pub fn read_dir(path: &str) -> Result<Vec<String>, String> {
     Result::Ok(names)
 }
 
-/// How a file stream is opened.
+/// An entry returned by [`read_dir_entries`] or [`Path::entries`].
+pub struct DirEntry {
+    path: String,
+    name: String,
+}
+
+extend DirEntry {
+    /// Full path of the entry, including its parent directory.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+
+    /// Entry name without the parent directory.
+    pub fn file_name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Entry name without the parent directory.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Owned [`Path`] for this entry.
+    pub fn to_path(&self) -> Path {
+        Path::new(self.path.as_str())
+    }
+
+    /// Copy of this entry.
+    pub fn clone(&self) -> DirEntry {
+        DirEntry {
+            path: self.path.as_str().to_string(),
+            name: self.name.as_str().to_string(),
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        is_file(self.path.as_str())
+    }
+
+    pub fn is_dir(&self) -> bool {
+        is_dir(self.path.as_str())
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        is_symlink(self.path.as_str())
+    }
+
+    pub fn metadata(&self) -> Result<Metadata, String > {
+        metadata(self.path.as_str())
+    }
+
+    pub fn open(&self) -> Result<Stream, String > {
+        open(self.path.as_str())
+    }
+
+    pub fn create(&self) -> Result<Stream, String > {
+        create(self.path.as_str())
+    }
+
+    pub fn read_to_string(&self) -> Result<String, String > {
+        read_to_string(self.path.as_str())
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>, String > {
+        read_bytes(self.path.as_str())
+    }
+
+    /// Remove the entry; directories are removed recursively.
+    pub fn remove(&self) -> Result<(), String > {
+        remove(self.path.as_str())
+    }
+}
+
+/// List directory entries with names and full paths.
+pub fn read_dir_entries(path: &str) -> Result<Vec<DirEntry>, String > {
+    let names = when read_dir(path) {
+        Result::Ok(entries) => entries,
+        Result::Err(_) => return Result::Err(format!("could not read directory: {}", path)),
+    } ;
+    let mut out: Vec<DirEntry > = Vec::new();
+    for name in&names {
+        let child = join(path, name.as_str());
+        out.push(DirEntry {
+                path: child,
+                name: name.as_str().to_string(),
+            } );
+    }
+    Result::Ok(out)
+}
+
+/// Ergonomic alias for [`read_dir_entries`].
+pub fn entries(path: &str) -> Result<Vec<DirEntry>, String > {
+    read_dir_entries(path)
+}
+
+fn walk_collect(dir: &str, out: &mut Vec<String>) -> Result<(), String > {
+    let names = when read_dir(dir) {
+        Result::Ok(entries) => entries,
+        Result::Err(_) => return Result::Err(format!("could not read directory: {}", dir)),
+    } ;
+    for name in&names {
+        let child = join(dir, name.as_str());
+        out.push(child.as_str().to_string());
+        if is_dir(child.as_str()) && ! is_symlink(child.as_str()) {
+            walk_collect(child.as_str(), out)?;
+        }
+    }
+    Result::Ok(())
+}
+
+/// Return `path` followed by every descendant in sorted depth-first order.
+///
+/// Directory symlinks are listed but not followed, avoiding cycles.
+pub fn walk_dir(path: &str) -> Result<Vec<String>, String > {
+    if! is_dir(path) {
+        return Result::Err(format!("not a directory: {}", path));
+    }
+    let mut out: Vec<String > = Vec::new();
+    out.push(path.to_string());
+    walk_collect(path, &mut out)?;
+    Result::Ok(out)
+}
+
+/// Return all regular files under `path` in sorted depth-first order.
+pub fn list_files(path: &str) -> Result<Vec<String>, String > {
+    let all = when walk_dir(path) {
+        Result::Ok(items) => items,
+        Result::Err(_) => return Result::Err(format!("could not walk directory: {}", path)),
+    } ;
+    let mut out: Vec<String > = Vec::new();
+    for item in&all {
+        if is_file(item.as_str()) {
+            out.push(item.as_str().to_string());
+        }
+    }
+    Result::Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers
+// ---------------------------------------------------------------------------
+
+/// True for a leading `/`, `\` or a Windows drive prefix such as `C:`.
+pub fn is_absolute(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let first = path.byte_at(0);
+    if first == 47 || first == 92 {
+        return true;
+    }
+    path.len() >= 2 && path.byte_at(1) == 58
+}
+
+fn is_root_only(path: &str) -> bool {
+    if path == "/" || path == "\\" {
+        return true;
+    }
+    if path.len() == 3 && path.byte_at(1) == 58 {
+        let last = path.byte_at(2);
+        return last == 47 || last == 92;
+    }
+    path.len() == 2 && path.byte_at(1) == 58
+}
+
+/// Join two path fragments without duplicating separators.
+///
+/// An absolute `child` replaces `parent`.
+pub fn join(parent: &str, child: &str) -> String {
+    if child.len() > 0 && is_absolute(child) {
+        return child.to_string();
+    }
+    if parent.len() == 0 {
+        return child.to_string();
+    }
+    let mut out = String::new();
+    out.push_str(parent);
+    if child.len() > 0 {
+        let last = parent.byte_at(parent.len() - 1);
+        if last != 47 && last != 92 {
+            if parent.contains("\\") {
+                out.push('\\');
+            } else {
+                out.push('/');
+            }
+        }
+        out.push_str(child);
+    }
+    out
+}
+
+/// Parent directory of `path`, or `None` at the root or for a single name.
+pub fn parent(path: &str) -> Option<String > {
+    let trimmed = strip_trailing_separators(path);
+    if trimmed.is_empty() || is_root_only(trimmed.as_str()) {
+        return Option::None;
+    }
+    let mut sep: i64 = -1;
+    let mut i = 0;
+    while i < trimmed.len() {
+        let b = trimmed.byte_at(i);
+        if b == 47 || b == 92 {
+            sep = i as i64;
+        }
+        i += 1;
+    }
+    if sep < 0 {
+        return Option::None;
+    }
+    let idx = sep as usize;
+    if idx == 0 {
+        return Option::Some(trimmed.slice(0, 1).to_string());
+    }
+    if idx == 2 && trimmed.byte_at(1) == 58 {
+        return Option::Some(trimmed.slice(0, 3).to_string());
+    }
+    Option::Some(trimmed.slice(0, idx).to_string())
+}
+
+/// Final component name of `path`.
+pub fn file_name(path: &str) -> Option<String > {
+    let trimmed = strip_trailing_separators(path);
+    if trimmed.is_empty() || is_root_only(trimmed.as_str()) {
+        return Option::None;
+    }
+    let mut sep: i64 = -1;
+    let mut i = 0;
+    while i < trimmed.len() {
+        let b = trimmed.byte_at(i);
+        if b == 47 || b == 92 {
+            sep = i as i64;
+        }
+        i += 1;
+    }
+    let start: usize = if sep < 0 {
+        0
+    } else {
+        (sep as usize) + 1
+    } ;
+    if start >= trimmed.len() {
+        return Option::None;
+    }
+    let name = trimmed.slice(start, trimmed.len());
+    if name == "." || name == ".." {
+        return Option::None;
+    }
+    Option::Some(name.to_string())
+}
+
+fn extension_dot(name: &str) -> i64 {
+    let mut dot: i64 = -1;
+    let mut i = 1;
+    while i < name.len() {
+        if name.byte_at(i) == 46 {
+            dot = i as i64;
+        }
+        i += 1;
+    }
+    dot
+}
+
+/// File extension without the leading dot.
+pub fn extension(path: &str) -> Option<String > {
+    when file_name(path) {
+        Option::Some(name) => {
+            let dot = extension_dot(name.as_str());
+            if dot < 0 {
+                Option::None
+            } else {
+                Option::Some(name.as_str().slice((dot as usize) + 1, name.len()).to_string())
+            }
+        }
+        Option::None => Option::None,
+    }
+}
+
+/// File name without its final extension.
+pub fn file_stem(path: &str) -> Option<String > {
+    when file_name(path) {
+        Option::Some(name) => {
+            let dot = extension_dot(name.as_str());
+            if dot < 0 {
+                Option::Some(name)
+            } else {
+                Option::Some(name.as_str().slice(0, dot as usize).to_string())
+            }
+        }
+        Option::None => Option::None,
+    }
+}
+
+/// Replace (or remove, for an empty `ext`) the file extension.
+pub fn with_extension(path: &str, ext: &str) -> String {
+    when file_name(path) {
+        Option::Some(name) => {
+            let stem = when file_stem(path) {
+                Option::Some(value) => value,
+                Option::None => name,
+            } ;
+            let mut new_name = String::new();
+            new_name.push_str(stem.as_str());
+            if ext.len() > 0 {
+                new_name.push('.');
+                if ext.byte_at(0) == 46 {
+                    new_name.push_str(ext.slice(1, ext.len()));
+                } else {
+                    new_name.push_str(ext);
+                }
+            }
+            when parent(path) {
+                Option::Some(dir) => {
+                    if dir.is_empty() {
+                        new_name
+                    } else {
+                        join(dir.as_str(), new_name.as_str())
+                    }
+                }
+                Option::None => new_name,
+            }
+        }
+        Option::None => path.to_string(),
+    }
+}
+
+/// Replace the final file name component.
+pub fn with_file_name(path: &str, name: &str) -> String {
+    when parent(path) {
+        Option::Some(dir) => {
+            if dir.is_empty() {
+                name.to_string()
+            } else {
+                join(dir.as_str(), name)
+            }
+        }
+        Option::None => name.to_string(),
+    }
+}
+
+/// Split a path into non-empty components, ignoring redundant separators.
+pub fn components(path: &str) -> Vec<String > {
+    let mut out: Vec<String > = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        let at_end = i == path.len();
+        let is_sep = ! at_end && (path.byte_at(i) == 47 || path.byte_at(i) == 92);
+        if at_end || is_sep {
+            if i > start {
+                let part = path.slice(start, i);
+                if part != "." {
+                    out.push(part.to_string());
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Lexically clean `.` and `..` components and redundant separators.
+pub fn normalize(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let sep = if path.contains("\\") {
+        '\\'
+    } else {
+        '/'
+    } ;
+    let mut prefix = String::new();
+    let mut i = 0;
+    let first = path.byte_at(0);
+    if first == 47 || first == 92 {
+        prefix.push(sep);
+        i = 1;
+    } else if path.len() >= 2 && path.byte_at(1) == 58 {
+        prefix.push(path.byte_at(0) as char);
+        prefix.push(':');
+        i = 2;
+        if i < path.len() {
+            let next = path.byte_at(i);
+            if next == 47 || next == 92 {
+                prefix.push(sep);
+                i += 1;
+            }
+        }
+    }
+    let mut parts: Vec<&str > = Vec::new();
+    let mut start = i;
+    while i <= path.len() {
+        let at_end = i == path.len();
+        let is_sep = ! at_end && (path.byte_at(i) == 47 || path.byte_at(i) == 92);
+        if at_end || is_sep {
+            if i > start {
+                let part = path.slice(start, i);
+                if part == ".." {
+                    if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                        let _ = parts.pop();
+                    } else if prefix.is_empty() {
+                        parts.push(part);
+                    }
+                } else if part != "." {
+                    parts.push(part);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    out.push_str(prefix.as_str());
+    let mut k = 0;
+    while k < parts.len() {
+        if k > 0 {
+            out.push(sep);
+        }
+        out.push_str(parts[k]);
+        k += 1;
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+/// Resolve a path to an absolute, normalized path without requiring it to exist.
+pub fn absolute(path: &str) -> Result<String, String > {
+    if is_absolute(path) {
+        return Result::Ok(normalize(path));
+    }
+    let cwd = when current_dir() {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return Result::Err(String::from("could not get current directory")),
+    } ;
+    let mut base = String::new();
+    base.push_str(cwd.as_str());
+    Result::Ok(normalize(join(base.as_str(), path).as_str()))
+}
+
+/// Resolve a path to a canonical absolute path.
+pub fn canonicalize(path: &str) -> Result<String, String > {
+    let mut out = String::new();
+    if iron_fs_canonicalize(path, &mut out) {
+        Result::Ok(out)
+    } else {
+        Result::Err(format!("could not canonicalize: {}", path))
+    }
+}
+
+/// Current working directory.
+pub fn current_dir() -> Result<Path, String > {
+    let mut out = String::new();
+    if iron_fs_current_dir(&mut out) {
+        Result::Ok(Path::new(out.as_str()))
+    } else {
+        Result::Err(String::from("could not get current directory"))
+    }
+}
+
+/// Change the current working directory.
+pub fn set_current_dir(path: &str) -> Result<(), String > {
+    if iron_fs_set_current_dir(path) {
+        Result::Ok(())
+    } else {
+        Result::Err(format!("could not set current directory: {}", path))
+    }
+}
+
+/// Platform temporary directory.
+pub fn temp_dir() -> Result<Path, String > {
+    let mut out = String::new();
+    if iron_fs_temp_dir(&mut out) {
+        Result::Ok(Path::new(out.as_str()))
+    } else {
+        Result::Err(String::from("could not determine temporary directory"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+/// Information about a filesystem entry.
+pub struct Metadata {
+    len: u64,
+    modified_millis: i64,
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    readonly: bool,
+}
+
+extend Metadata {
+    /// Size in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// True when the entry has zero size.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Last modification time in milliseconds since the Unix epoch.
+    pub fn modified_millis(&self) -> i64 {
+        self.modified_millis
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.is_file
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.is_symlink
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// Copy of this metadata.
+    pub fn clone(&self) -> Metadata {
+        Metadata {
+            len: self.len,
+            modified_millis: self.modified_millis,
+            is_file: self.is_file,
+            is_dir: self.is_dir,
+            is_symlink: self.is_symlink,
+            readonly: self.readonly,
+        }
+    }
+}
+
+/// Read filesystem metadata for `path`.
+pub fn metadata(path: &str) -> Result<Metadata, String > {
+    if! exists(path) {
+        return Result::Err(format!("could not read metadata: {}", path));
+    }
+    let size = iron_fs_file_size(path);
+    if size < 0 {
+        return Result::Err(format!("could not read metadata: {}", path));
+    }
+    Result::Ok(Metadata {
+            len: size as u64,
+            modified_millis: iron_fs_modified_millis(path),
+            is_file: is_file(path),
+            is_dir: is_dir(path),
+            is_symlink: is_symlink(path),
+            readonly: is_readonly(path),
+        } )
+}
+
+/// Size in bytes of a file or directory.
+pub fn file_size(path: &str) -> Result<u64, String > {
+    when metadata(path) {
+        Result::Ok(meta) => Result::Ok(meta.len()),
+        Result::Err(_) => Result::Err(format!("could not read metadata: {}", path)),
+    }
+}
+
+/// Last modification time in milliseconds since the Unix epoch.
+pub fn modified_millis(path: &str) -> Result<i64, String > {
+    when metadata(path) {
+        Result::Ok(meta) => Result::Ok(meta.modified_millis()),
+        Result::Err(_) => Result::Err(format!("could not read metadata: {}", path)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Path type
+// ---------------------------------------------------------------------------
+
+/// An owned filesystem path with chainable manipulation and I/O helpers.
+pub struct Path {
+    raw: String,
+}
+
+extend Path {
+    pub fn new(path: &str) -> Path {
+        Path {
+            raw: path.to_string(),
+        }
+    }
+
+    pub fn from_string(path: String) -> Path {
+        Path {
+            raw: path
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.raw.as_str()
+    }
+
+    pub fn into_string(self) -> String {
+        self.raw.as_str().to_string()
+    }
+
+    pub fn to_string(&self) -> String {
+        self.raw.as_str().to_string()
+    }
+
+    pub fn clone(&self) -> Path {
+        Path::new(self.raw.as_str())
+    }
+
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    pub fn is_absolute(&self) -> bool {
+        is_absolute(self.raw.as_str())
+    }
+
+    pub fn is_relative(&self) -> bool {
+        ! self.is_absolute()
+    }
+
+    pub fn join(&self, child: &str) -> Path {
+        let joined = join(self.raw.as_str(), child);
+        Path::new(joined.as_str())
+    }
+
+    pub fn join_path(&self, child: &Path) -> Path {
+        self.join(child.as_str())
+    }
+
+    /// Append `child` to this path in place.
+    pub fn push(&mut self, child: &str) {
+        let joined = join(self.raw.as_str(), child);
+        self.raw.clear();
+        self.raw.push_str(joined.as_str());
+    }
+
+    /// Remove the final component, returning false at the root.
+    pub fn pop(&mut self) -> bool {
+        when parent(self.raw.as_str()) {
+            Option::Some(dir) => {
+                self.raw.clear();
+                self.raw.push_str(dir.as_str());
+                true
+            }
+            Option::None => false,
+        }
+    }
+
+    pub fn parent(&self) -> Option<Path > {
+        when parent(self.raw.as_str()) {
+            Option::Some(dir) => Option::Some(Path::new(dir.as_str())),
+            Option::None => Option::None,
+        }
+    }
+
+    pub fn file_name(&self) -> Option<String > {
+        file_name(self.raw.as_str())
+    }
+
+    pub fn file_stem(&self) -> Option<String > {
+        file_stem(self.raw.as_str())
+    }
+
+    pub fn extension(&self) -> Option<String > {
+        extension(self.raw.as_str())
+    }
+
+    pub fn with_extension(&self, ext: &str) -> Path {
+        let path = with_extension(self.raw.as_str(), ext);
+        Path::new(path.as_str())
+    }
+
+    pub fn with_file_name(&self, name: &str) -> Path {
+        let path = with_file_name(self.raw.as_str(), name);
+        Path::new(path.as_str())
+    }
+
+    pub fn normalize(&self) -> Path {
+        let path = normalize(self.raw.as_str());
+        Path::new(path.as_str())
+    }
+
+    pub fn components(&self) -> Vec<String > {
+        components(self.raw.as_str())
+    }
+
+    pub fn absolute(&self) -> Result<Path, String > {
+        let path = when absolute(self.raw.as_str()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return Result::Err(format!("could not resolve path: {}", self.raw.as_str())),
+        } ;
+        Result::Ok(Path::new(path.as_str()))
+    }
+
+    pub fn canonicalize(&self) -> Result<Path, String > {
+        let path = when canonicalize(self.raw.as_str()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return Result::Err(format!("could not canonicalize: {}", self.raw.as_str())),
+        } ;
+        Result::Ok(Path::new(path.as_str()))
+    }
+
+    pub fn exists(&self) -> bool {
+        exists(self.raw.as_str())
+    }
+
+    pub fn is_file(&self) -> bool {
+        is_file(self.raw.as_str())
+    }
+
+    pub fn is_dir(&self) -> bool {
+        is_dir(self.raw.as_str())
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        is_symlink(self.raw.as_str())
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        is_readonly(self.raw.as_str())
+    }
+
+    pub fn set_readonly(&self, readonly: bool) -> Result<(), String > {
+        set_readonly(self.raw.as_str(), readonly)
+    }
+
+    pub fn metadata(&self) -> Result<Metadata, String > {
+        metadata(self.raw.as_str())
+    }
+
+    pub fn file_size(&self) -> Result<u64, String > {
+        file_size(self.raw.as_str())
+    }
+
+    pub fn modified_millis(&self) -> Result<i64, String > {
+        modified_millis(self.raw.as_str())
+    }
+
+    pub fn read_to_string(&self) -> Result<String, String > {
+        read_to_string(self.raw.as_str())
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>, String > {
+        read_bytes(self.raw.as_str())
+    }
+
+    pub fn read_lines(&self) -> Result<Vec<String>, String > {
+        read_lines(self.raw.as_str())
+    }
+
+    pub fn write(&self, contents: &str) -> Result<(), String > {
+        write(self.raw.as_str(), contents)
+    }
+
+    pub fn write_lines(&self, lines: &[String]) -> Result<(), String > {
+        write_lines(self.raw.as_str(), lines)
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) -> Result<(), String > {
+        write_bytes(self.raw.as_str(), data)
+    }
+
+    pub fn append(&self, contents: &str) -> Result<(), String > {
+        append(self.raw.as_str(), contents)
+    }
+
+    pub fn append_bytes(&self, data: &[u8]) -> Result<(), String > {
+        append_bytes(self.raw.as_str(), data)
+    }
+
+    pub fn open(&self) -> Result<Stream, String > {
+        open(self.raw.as_str())
+    }
+
+    pub fn create(&self) -> Result<Stream, String > {
+        create(self.raw.as_str())
+    }
+
+    pub fn open_append(&self) -> Result<Stream, String > {
+        open_append(self.raw.as_str())
+    }
+
+    pub fn open_read_write(&self) -> Result<Stream, String > {
+        open_read_write(self.raw.as_str())
+    }
+
+    pub fn open_mode(&self, mode: OpenMode) -> Result<Stream, String > {
+        open_mode(self.raw.as_str(), mode)
+    }
+
+    pub fn open_with(&self, options: &OpenOptions) -> Result<Stream, String > {
+        open_with(self.raw.as_str(), options)
+    }
+
+    pub fn create_dir(&self) -> Result<(), String > {
+        create_dir(self.raw.as_str())
+    }
+
+    pub fn create_dir_all(&self) -> Result<(), String > {
+        create_dir_all(self.raw.as_str())
+    }
+
+    pub fn remove_file(&self) -> Result<(), String > {
+        remove_file(self.raw.as_str())
+    }
+
+    pub fn remove_dir(&self) -> Result<(), String > {
+        remove_dir(self.raw.as_str())
+    }
+
+    pub fn remove_dir_all(&self) -> Result<(), String > {
+        remove_dir_all(self.raw.as_str())
+    }
+
+    pub fn remove(&self) -> Result<(), String > {
+        remove(self.raw.as_str())
+    }
+
+    pub fn rename(&self, to: &str) -> Result<(), String > {
+        rename(self.raw.as_str(), to)
+    }
+
+    pub fn copy(&self, to: &str) -> Result<(), String > {
+        copy(self.raw.as_str(), to)
+    }
+
+    pub fn read_dir(&self) -> Result<Vec<String>, String > {
+        read_dir(self.raw.as_str())
+    }
+
+    pub fn entries(&self) -> Result<Vec<DirEntry>, String > {
+        read_dir_entries(self.raw.as_str())
+    }
+
+    pub fn walk(&self) -> Result<Vec<String>, String > {
+        walk_dir(self.raw.as_str())
+    }
+
+    pub fn list_files(&self) -> Result<Vec<String>, String > {
+        list_files(self.raw.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File streams and open options
+// ---------------------------------------------------------------------------
+
+/// How a file stream is opened (legacy mode enum).
 pub enum OpenMode {
     Read,
     Write,
     Append,
     ReadWrite,
+}
+
+/// Explicit file open flags for [`open_with`] and [`OpenOptions`].
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    create: bool,
+    create_new: bool,
+    truncate: bool,
+}
+
+extend OpenOptions {
+    pub fn new() -> OpenOptions {
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            create: false,
+            create_new: false,
+            truncate: false,
+        }
+    }
+
+    pub fn read(mut self, enabled: bool) -> OpenOptions {
+        self.read = enabled;
+        self
+    }
+
+    pub fn write(mut self, enabled: bool) -> OpenOptions {
+        self.write = enabled;
+        self
+    }
+
+    pub fn append(mut self, enabled: bool) -> OpenOptions {
+        self.append = enabled;
+        self
+    }
+
+    pub fn create(mut self, enabled: bool) -> OpenOptions {
+        self.create = enabled;
+        self
+    }
+
+    pub fn create_new(mut self, enabled: bool) -> OpenOptions {
+        self.create_new = enabled;
+        self
+    }
+
+    pub fn truncate(mut self, enabled: bool) -> OpenOptions {
+        self.truncate = enabled;
+        self
+    }
+
+    pub fn clone(&self) -> OpenOptions {
+        OpenOptions {
+            read: self.read,
+            write: self.write,
+            append: self.append,
+            create: self.create,
+            create_new: self.create_new,
+            truncate: self.truncate,
+        }
+    }
+
+    pub fn open(&self, path: &str) -> Result<Stream, String > {
+        open_with(path, self)
+    }
+
+    pub fn open_path(&self, path: &Path) -> Result<Stream, String > {
+        open_with(path.as_str(), self)
+    }
+}
+
+fn open_options_flags(options: &OpenOptions) -> i32 {
+    let mut flags: i32 = 0;
+    if options.read {
+        flags |= OPEN_READ;
+    }
+    if options.write {
+        flags |= OPEN_WRITE;
+    }
+    if options.append {
+        flags |= OPEN_APPEND;
+    }
+    if options.create {
+        flags |= OPEN_CREATE;
+    }
+    if options.create_new {
+        flags |= OPEN_CREATE_NEW;
+    }
+    if options.truncate {
+        flags |= OPEN_TRUNCATE;
+    }
+    flags
+}
+
+/// Open a file using explicit [`OpenOptions`].
+pub fn open_with(path: &str, options: &OpenOptions) -> Result<Stream, String > {
+    let handle = iron_fs_stream_open_options(path, open_options_flags(options));
+    if handle == 0 as * mut c_void {
+        Result::Err(format!("could not open file: {}", path))
+    } else {
+        Result::Ok(Stream {
+                handle: handle
+            } )
+    }
 }
 
 /// A file stream backed by a C `FILE*`.
@@ -252,12 +1367,12 @@ pub type File = Stream;
 extend Stream {
     /// True while the underlying handle has not been closed.
     pub fn is_open(&self) -> bool {
-        self.handle != 0 as *mut c_void
+        self.handle != 0 as * mut c_void
     }
 
     /// Read from the current position to the end of the file.
-    pub fn read_to_string(&mut self) -> Result<String, String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn read_to_string(&mut self) -> Result<String, String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         let mut out = String::new();
@@ -268,10 +1383,23 @@ extend Stream {
         }
     }
 
+    /// Read from the current position to the end of the file as raw bytes.
+    pub fn read_bytes(&mut self) -> Result<Vec<u8>, String > {
+        let raw = self.read_to_string()?;
+        let mut out: Vec<u8 > = Vec::new();
+        let view = raw.as_str();
+        let mut i = 0;
+        while i < view.len() {
+            out.push(view.byte_at(i));
+            i += 1;
+        }
+        Result::Ok(out)
+    }
+
     /// Read the next line without its trailing newline.
     /// Returns `Ok(None)` at end of file.
-    pub fn read_line(&mut self) -> Result<Option<String>, String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn read_line(&mut self) -> Result<Option<String>, String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         let mut line = String::new();
@@ -285,9 +1413,22 @@ extend Stream {
         }
     }
 
+    /// Read all remaining lines.
+    pub fn read_lines(&mut self) -> Result<Vec<String>, String > {
+        let mut out: Vec<String > = Vec::new();
+        let mut more = true;
+        while more {
+            when self.read_line()? {
+                Option::Some(line) => out.push(line.as_str().to_string()),
+                Option::None => more = false,
+            }
+        }
+        Result::Ok(out)
+    }
+
     /// Write all bytes at the current position.
-    pub fn write(&mut self, contents: &str) -> Result<(), String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn write(&mut self, contents: &str) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         if iron_fs_stream_write(self.handle, contents) {
@@ -297,9 +1438,30 @@ extend Stream {
         }
     }
 
+    /// Write a line followed by a newline.
+    pub fn write_line(&mut self, line: &str) -> Result<(), String > {
+        self.write(line)?;
+        self.write("\n")
+    }
+
+    /// Write raw bytes at the current position.
+    pub fn write_bytes(&mut self, data: &[u8]) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut i = 0;
+        while i < data.len() {
+            if! iron_fs_stream_write_byte(self.handle, data[i] as i32) {
+                return Result::Err(String::from("could not write to stream"));
+            }
+            i += 1;
+        }
+        Result::Ok(())
+    }
+
     /// Flush buffered output to the file.
-    pub fn flush(&mut self) -> Result<(), String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn flush(&mut self) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         if iron_fs_stream_flush(self.handle) {
@@ -310,8 +1472,8 @@ extend Stream {
     }
 
     /// Seek to `offset` bytes from the start of the file.
-    pub fn seek(&mut self, offset: i64) -> Result<(), String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn seek(&mut self, offset: i64) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         if iron_fs_stream_seek(self.handle, offset, 0) {
@@ -321,9 +1483,38 @@ extend Stream {
         }
     }
 
+    /// Seek to `offset` bytes relative to the current position.
+    pub fn seek_from_current(&mut self, offset: i64) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        if iron_fs_stream_seek(self.handle, offset, 1) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not seek stream"))
+        }
+    }
+
+    /// Seek to `offset` bytes relative to the end of the file.
+    pub fn seek_from_end(&mut self, offset: i64) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        if iron_fs_stream_seek(self.handle, offset, 2) {
+            Result::Ok(())
+        } else {
+            Result::Err(String::from("could not seek stream"))
+        }
+    }
+
+    /// Seek back to the start of the file.
+    pub fn rewind(&mut self) -> Result<(), String > {
+        self.seek(0)
+    }
+
     /// Current byte offset from the start of the file.
-    pub fn tell(&mut self) -> Result<i64, String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn tell(&mut self) -> Result<i64, String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is closed"));
         }
         let pos = iron_fs_stream_tell(self.handle);
@@ -335,12 +1526,12 @@ extend Stream {
     }
 
     /// Close the stream explicitly. Dropping also closes it.
-    pub fn close(&mut self) -> Result<(), String> {
-        if self.handle == 0 as *mut c_void {
+    pub fn close(&mut self) -> Result<(), String > {
+        if self.handle == 0 as * mut c_void {
             return Result::Err(String::from("stream is already closed"));
         }
         let handle = self.handle;
-        self.handle = 0 as *mut c_void;
+        self.handle = 0 as * mut c_void;
         if iron_fs_stream_close(handle) {
             Result::Ok(())
         } else {
@@ -351,45 +1542,376 @@ extend Stream {
 
 extend Stream with Drop {
     fn drop(&mut self) {
-        if self.handle != 0 as *mut c_void {
+        if self.handle != 0 as * mut c_void {
             iron_fs_stream_close(self.handle);
-            self.handle = 0 as *mut c_void;
+            self.handle = 0 as * mut c_void;
         }
     }
 }
 
 /// Open a file for reading and return a stream.
-pub fn open(path: &str) -> Result<Stream, String> {
+pub fn open(path: &str) -> Result<Stream, String > {
     open_mode(path, OpenMode::Read)
 }
 
 /// Create or truncate a file for writing and return a stream.
-pub fn create(path: &str) -> Result<Stream, String> {
+pub fn create(path: &str) -> Result<Stream, String > {
     open_mode(path, OpenMode::Write)
 }
 
 /// Open (or create) a file for appending and return a stream.
-pub fn open_append(path: &str) -> Result<Stream, String> {
+pub fn open_append(path: &str) -> Result<Stream, String > {
     open_mode(path, OpenMode::Append)
 }
 
 /// Open (or create) a file for reading and writing and return a stream.
-pub fn open_read_write(path: &str) -> Result<Stream, String> {
+pub fn open_read_write(path: &str) -> Result<Stream, String > {
     open_mode(path, OpenMode::ReadWrite)
 }
 
 /// Open a file with an explicit mode and return a stream.
-pub fn open_mode(path: &str, mode: OpenMode) -> Result<Stream, String> {
+pub fn open_mode(path: &str, mode: OpenMode) -> Result<Stream, String > {
     let code: i32 = when mode {
         OpenMode::Read => 0,
         OpenMode::Write => 1,
         OpenMode::Append => 2,
         OpenMode::ReadWrite => 3,
-    };
+    } ;
     let handle = iron_fs_stream_open(path, code);
-    if handle == 0 as *mut c_void {
+    if handle == 0 as * mut c_void {
         Result::Err(format!("could not open file: {}", path))
     } else {
-        Result::Ok(Stream { handle: handle })
+        Result::Ok(Stream {
+                handle: handle
+            } )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String convenience methods
+// ---------------------------------------------------------------------------
+
+extend str {
+    /// View this string as an owned [`Path`].
+    pub fn as_path(self) -> Path {
+        Path::new(self)
+    }
+
+    pub fn exists(self) -> bool {
+        exists(self)
+    }
+
+    pub fn is_file(self) -> bool {
+        is_file(self)
+    }
+
+    pub fn is_dir(self) -> bool {
+        is_dir(self)
+    }
+
+    pub fn is_symlink(self) -> bool {
+        is_symlink(self)
+    }
+
+    pub fn metadata(self) -> Result<Metadata, String > {
+        metadata(self)
+    }
+
+    pub fn file_size(self) -> Result<u64, String > {
+        file_size(self)
+    }
+
+    pub fn read_to_string(self) -> Result<String, String > {
+        read_to_string(self)
+    }
+
+    pub fn read_bytes(self) -> Result<Vec<u8>, String > {
+        read_bytes(self)
+    }
+
+    pub fn read_lines(self) -> Result<Vec<String>, String > {
+        read_lines(self)
+    }
+
+    pub fn write(self, contents: &str) -> Result<(), String > {
+        write(self, contents)
+    }
+
+    pub fn write_lines(self, lines: &[String]) -> Result<(), String > {
+        write_lines(self, lines)
+    }
+
+    pub fn write_bytes(self, data: &[u8]) -> Result<(), String > {
+        write_bytes(self, data)
+    }
+
+    pub fn append(self, contents: &str) -> Result<(), String > {
+        append(self, contents)
+    }
+
+    pub fn append_bytes(self, data: &[u8]) -> Result<(), String > {
+        append_bytes(self, data)
+    }
+
+    pub fn open(self) -> Result<Stream, String > {
+        open(self)
+    }
+
+    pub fn create(self) -> Result<Stream, String > {
+        create(self)
+    }
+
+    pub fn open_append(self) -> Result<Stream, String > {
+        open_append(self)
+    }
+
+    pub fn open_read_write(self) -> Result<Stream, String > {
+        open_read_write(self)
+    }
+
+    pub fn open_with(self, options: &OpenOptions) -> Result<Stream, String > {
+        open_with(self, options)
+    }
+
+    pub fn create_dir(self) -> Result<(), String > {
+        create_dir(self)
+    }
+
+    pub fn create_dir_all(self) -> Result<(), String > {
+        create_dir_all(self)
+    }
+
+    pub fn remove_file(self) -> Result<(), String > {
+        remove_file(self)
+    }
+
+    pub fn remove_dir(self) -> Result<(), String > {
+        remove_dir(self)
+    }
+
+    pub fn remove_dir_all(self) -> Result<(), String > {
+        remove_dir_all(self)
+    }
+
+    pub fn remove(self) -> Result<(), String > {
+        remove(self)
+    }
+
+    pub fn rename(self, to: &str) -> Result<(), String > {
+        rename(self, to)
+    }
+
+    pub fn copy(self, to: &str) -> Result<(), String > {
+        copy(self, to)
+    }
+
+    pub fn read_dir(self) -> Result<Vec<String>, String > {
+        read_dir(self)
+    }
+
+    pub fn entries(self) -> Result<Vec<DirEntry>, String > {
+        read_dir_entries(self)
+    }
+
+    pub fn walk(self) -> Result<Vec<String>, String > {
+        walk_dir(self)
+    }
+
+    pub fn list_files(self) -> Result<Vec<String>, String > {
+        list_files(self)
+    }
+
+    pub fn join(self, child: &str) -> String {
+        join(self, child)
+    }
+
+    pub fn parent(self) -> Option<String > {
+        parent(self)
+    }
+
+    pub fn file_name(self) -> Option<String > {
+        file_name(self)
+    }
+
+    pub fn file_stem(self) -> Option<String > {
+        file_stem(self)
+    }
+
+    pub fn extension(self) -> Option<String > {
+        extension(self)
+    }
+
+    pub fn with_extension(self, ext: &str) -> String {
+        with_extension(self, ext)
+    }
+
+    pub fn normalize(self) -> String {
+        normalize(self)
+    }
+
+    pub fn canonicalize(self) -> Result<String, String > {
+        canonicalize(self)
+    }
+}
+
+extend String {
+    pub fn as_path(&self) -> Path {
+        Path::new(self.as_str())
+    }
+
+    pub fn exists(&self) -> bool {
+        exists(self.as_str())
+    }
+
+    pub fn is_file(&self) -> bool {
+        is_file(self.as_str())
+    }
+
+    pub fn is_dir(&self) -> bool {
+        is_dir(self.as_str())
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        is_symlink(self.as_str())
+    }
+
+    pub fn metadata(&self) -> Result<Metadata, String > {
+        metadata(self.as_str())
+    }
+
+    pub fn file_size(&self) -> Result<u64, String > {
+        file_size(self.as_str())
+    }
+
+    pub fn read_to_string(&self) -> Result<String, String > {
+        read_to_string(self.as_str())
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>, String > {
+        read_bytes(self.as_str())
+    }
+
+    pub fn read_lines(&self) -> Result<Vec<String>, String > {
+        read_lines(self.as_str())
+    }
+
+    pub fn write(&self, contents: &str) -> Result<(), String > {
+        write(self.as_str(), contents)
+    }
+
+    pub fn write_lines(&self, lines: &[String]) -> Result<(), String > {
+        write_lines(self.as_str(), lines)
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) -> Result<(), String > {
+        write_bytes(self.as_str(), data)
+    }
+
+    pub fn append(&self, contents: &str) -> Result<(), String > {
+        append(self.as_str(), contents)
+    }
+
+    pub fn append_bytes(&self, data: &[u8]) -> Result<(), String > {
+        append_bytes(self.as_str(), data)
+    }
+
+    pub fn open(&self) -> Result<Stream, String > {
+        open(self.as_str())
+    }
+
+    pub fn create(&self) -> Result<Stream, String > {
+        create(self.as_str())
+    }
+
+    pub fn open_append(&self) -> Result<Stream, String > {
+        open_append(self.as_str())
+    }
+
+    pub fn open_read_write(&self) -> Result<Stream, String > {
+        open_read_write(self.as_str())
+    }
+
+    pub fn open_with(&self, options: &OpenOptions) -> Result<Stream, String > {
+        open_with(self.as_str(), options)
+    }
+
+    pub fn create_dir(&self) -> Result<(), String > {
+        create_dir(self.as_str())
+    }
+
+    pub fn create_dir_all(&self) -> Result<(), String > {
+        create_dir_all(self.as_str())
+    }
+
+    pub fn remove_file(&self) -> Result<(), String > {
+        remove_file(self.as_str())
+    }
+
+    pub fn remove_dir(&self) -> Result<(), String > {
+        remove_dir(self.as_str())
+    }
+
+    pub fn remove_dir_all(&self) -> Result<(), String > {
+        remove_dir_all(self.as_str())
+    }
+
+    pub fn remove(&self) -> Result<(), String > {
+        remove(self.as_str())
+    }
+
+    pub fn rename(&self, to: &str) -> Result<(), String > {
+        rename(self.as_str(), to)
+    }
+
+    pub fn copy(&self, to: &str) -> Result<(), String > {
+        copy(self.as_str(), to)
+    }
+
+    pub fn read_dir(&self) -> Result<Vec<String>, String > {
+        read_dir(self.as_str())
+    }
+
+    pub fn entries(&self) -> Result<Vec<DirEntry>, String > {
+        read_dir_entries(self.as_str())
+    }
+
+    pub fn walk(&self) -> Result<Vec<String>, String > {
+        walk_dir(self.as_str())
+    }
+
+    pub fn list_files(&self) -> Result<Vec<String>, String > {
+        list_files(self.as_str())
+    }
+
+    pub fn join(&self, child: &str) -> String {
+        join(self.as_str(), child)
+    }
+
+    pub fn parent(&self) -> Option<String > {
+        parent(self.as_str())
+    }
+
+    pub fn file_name(&self) -> Option<String > {
+        file_name(self.as_str())
+    }
+
+    pub fn file_stem(&self) -> Option<String > {
+        file_stem(self.as_str())
+    }
+
+    pub fn extension(&self) -> Option<String > {
+        extension(self.as_str())
+    }
+
+    pub fn with_extension(&self, ext: &str) -> String {
+        with_extension(self.as_str(), ext)
+    }
+
+    pub fn normalize(&self) -> String {
+        normalize(self.as_str())
+    }
+
+    pub fn canonicalize(&self) -> Result<String, String > {
+        canonicalize(self.as_str())
     }
 }
