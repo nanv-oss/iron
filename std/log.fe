@@ -1,0 +1,482 @@
+//! Structured, leveled logging to standard error, standard output or files.
+//!
+//! `Logger` is an explicit, configurable logger. The free functions (`info`,
+//! `warn`, `error`, `debug`, `log`) use a process-wide default configuration
+//! controlled by [`set_level`], [`set_output`] and [`set_timestamps`].
+//!
+//! ```iron
+//! use std::log::{Level, Logger};
+//!
+//! let logger = Logger::new().with_level(Level::Warn).with_target("worker");
+//! logger.info("ignored");
+//! logger.warn("disk space low");
+//! ```
+//!
+//! Log lines have the form `TIMESTAMP LEVEL [target] message`, where the
+//! timestamp and target are omitted when disabled/empty.
+
+use std::env;
+use std::fs;
+use std::time;
+
+extern "C" {
+    fn iron_log_global_level() -> i32;
+    fn iron_log_set_global_level(level: i32);
+    fn iron_log_global_dest() -> i32;
+    fn iron_log_set_global_dest(dest: i32, path: &str);
+    fn iron_log_global_path(out: &mut String);
+    fn iron_log_global_timestamps() -> bool;
+    fn iron_log_set_global_timestamps(enabled: bool);
+}
+
+/// Severity of a log record. Ordered from most to least verbose.
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Off,
+}
+
+extend Level {
+    /// Lowercase name used by [`parse_level`] and environment variables.
+    pub fn as_str(&self) -> &str {
+        when self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+            Level::Off => "off",
+        }
+    }
+
+    /// Fixed-width uppercase label used in formatted log lines.
+    pub fn label(&self) -> &str {
+        when self {
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO ",
+            Level::Warn => "WARN ",
+            Level::Error => "ERROR",
+            Level::Off => "OFF  ",
+        }
+    }
+
+    /// Numeric rank: Debug=0, Info=1, Warn=2, Error=3, Off=4.
+    pub fn rank(&self) -> i32 {
+        when self {
+            Level::Debug => 0,
+            Level::Info => 1,
+            Level::Warn => 2,
+            Level::Error => 3,
+            Level::Off => 4,
+        }
+    }
+
+    /// Whether `message_level` passes this threshold.
+    pub fn allows(&self, message_level: Level) -> bool {
+        let threshold = self.rank();
+        let message_rank = message_level.rank();
+        threshold < 4 && message_rank < 4 && message_rank >= threshold
+    }
+
+    /// Alias for `allows` useful when a level is used as a threshold.
+    pub fn permits(&self, message_level: Level) -> bool {
+        self.allows(message_level)
+    }
+}
+
+/// Parse a level name (`debug`, `info`, `warn`/`warning`, `error`, `off`).
+pub fn parse_level(text: &str) -> Option<Level> {
+    let lower = text.trim().to_lowercase();
+    if lower.as_str() == "debug" {
+        return Option::Some(Level::Debug);
+    }
+    if lower.as_str() == "info" {
+        return Option::Some(Level::Info);
+    }
+    if lower.as_str() == "warn" || lower.as_str() == "warning" {
+        return Option::Some(Level::Warn);
+    }
+    if lower.as_str() == "error" {
+        return Option::Some(Level::Error);
+    }
+    if lower.as_str() == "off" || lower.as_str() == "silent" {
+        return Option::Some(Level::Off);
+    }
+    Option::None
+}
+
+fn level_from_rank(rank: i32) -> Level {
+    if rank <= 0 {
+        return Level::Debug;
+    }
+    if rank == 1 {
+        return Level::Info;
+    }
+    if rank == 2 {
+        return Level::Warn;
+    }
+    if rank == 3 {
+        return Level::Error;
+    }
+    Level::Off
+}
+
+/// Where log lines are written.
+pub enum Output {
+    Stderr,
+    Stdout,
+    File(String),
+}
+
+struct DateParts {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+fn civil_from_days(days_since_epoch: i64) -> DateParts {
+    let z = days_since_epoch + 719468;
+    let mut era = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era -= 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let mut month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year += 1;
+    }
+    DateParts {
+        year: year,
+        month: month,
+        day: day,
+    }
+}
+
+fn push_zero_padded(out: &mut String, value: i64, width: usize) {
+    let mut magnitude = value;
+    if magnitude < 0 {
+        out.push('-');
+        magnitude = -magnitude;
+    }
+    let digits = format!("{}", magnitude);
+    let len = digits.len();
+    let mut pad: usize = 0;
+    if len < width {
+        pad = width - len;
+    }
+    while pad > 0 {
+        out.push('0');
+        pad -= 1;
+    }
+    out.push_str(digits.as_str());
+}
+
+/// Format Unix epoch milliseconds as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC.
+pub fn format_timestamp(millis: i64) -> String {
+    let mut days = millis / 86400000;
+    let mut rem = millis % 86400000;
+    if rem < 0 {
+        rem += 86400000;
+        days -= 1;
+    }
+    let date = civil_from_days(days);
+    let hour = rem / 3600000;
+    let minute = (rem % 3600000) / 60000;
+    let second = (rem % 60000) / 1000;
+    let ms = rem % 1000;
+    let mut out = String::new();
+    push_zero_padded(&mut out, date.year, 4);
+    out.push('-');
+    push_zero_padded(&mut out, date.month, 2);
+    out.push('-');
+    push_zero_padded(&mut out, date.day, 2);
+    out.push('T');
+    push_zero_padded(&mut out, hour, 2);
+    out.push(':');
+    push_zero_padded(&mut out, minute, 2);
+    out.push(':');
+    push_zero_padded(&mut out, second, 2);
+    out.push('.');
+    push_zero_padded(&mut out, ms, 3);
+    out.push('Z');
+    out
+}
+
+fn emit_line(output: &Output, line: &str) -> bool {
+    when output {
+        Output::Stderr => {
+            eprintln!("{}", line);
+            true
+        }
+        Output::Stdout => {
+            println!("{}", line);
+            true
+        }
+        Output::File(path) => {
+            let mut content = String::new();
+            content.push_str(line);
+            content.push('\n');
+            fs::append(path.as_str(), content.as_str()).is_ok()
+        }
+    }
+}
+
+/// A configurable logger with a minimum level, destination and optional target.
+pub struct Logger {
+    level: Level,
+    output: Output,
+    timestamps: bool,
+    target: String,
+}
+
+extend Logger {
+    /// Create a logger emitting `Info` and above to standard error, with
+    /// timestamps enabled and no target.
+    pub fn new() -> Logger {
+        Logger {
+            level: Level::Info,
+            output: Output::Stderr,
+            timestamps: true,
+            target: String::new(),
+        }
+    }
+
+    /// A logger writing to standard error.
+    pub fn stderr() -> Logger {
+        Logger::new()
+    }
+
+    /// A logger writing to standard output.
+    pub fn stdout() -> Logger {
+        let mut logger = Logger::new();
+        logger.output = Output::Stdout;
+        logger
+    }
+
+    /// A logger appending to the file at `path`.
+    pub fn file(path: &str) -> Logger {
+        let mut logger = Logger::new();
+        logger.output = Output::File(path.to_string());
+        logger
+    }
+
+    /// Replace the output destination.
+    pub fn with_output(mut self, output: Output) -> Logger {
+        self.output = output;
+        self
+    }
+
+    /// Set the minimum level that will be emitted.
+    pub fn with_level(mut self, level: Level) -> Logger {
+        self.level = level;
+        self
+    }
+
+    /// Enable or disable timestamps.
+    pub fn with_timestamps(mut self, enabled: bool) -> Logger {
+        self.timestamps = enabled;
+        self
+    }
+
+    /// Set the target label included as `[target]` in each line.
+    pub fn with_target(mut self, target: &str) -> Logger {
+        self.target = target.to_string();
+        self
+    }
+
+    /// The configured minimum level.
+    pub fn level(&self) -> Level {
+        level_from_rank(self.level.rank())
+    }
+
+    /// Whether a record at `level` would be emitted.
+    pub fn enabled(&self, level: Level) -> bool {
+        self.level.allows(level)
+    }
+
+    /// Format one log line.
+    pub fn format_line(&self, level: Level, message: &str) -> String {
+        let mut line = String::new();
+        if self.timestamps {
+            let stamp = format_timestamp(time::now_millis());
+            line.push_str(stamp.as_str());
+            line.push(' ');
+        }
+        line.push_str(level.label());
+        line.push(' ');
+        if self.target.len() > 0 {
+            line.push('[');
+            line.push_str(self.target.as_str());
+            line.push_str("] ");
+        }
+        line.push_str(message);
+        line
+    }
+
+    /// Emit a record if it passes the configured level.
+    /// Returns `true` when a line was written.
+    pub fn log(&self, level: Level, message: &str) -> bool {
+        let rank = level.rank();
+        if !self.enabled(level_from_rank(rank)) {
+            return false;
+        }
+        let line = self.format_line(level_from_rank(rank), message);
+        emit_line(&self.output, line.as_str())
+    }
+
+    /// Emit a debug record.
+    pub fn debug(&self, message: &str) -> bool {
+        self.log(Level::Debug, message)
+    }
+
+    /// Emit an info record.
+    pub fn info(&self, message: &str) -> bool {
+        self.log(Level::Info, message)
+    }
+
+    /// Emit a warning record.
+    pub fn warn(&self, message: &str) -> bool {
+        self.log(Level::Warn, message)
+    }
+
+    /// Emit an error record.
+    pub fn error(&self, message: &str) -> bool {
+        self.log(Level::Error, message)
+    }
+}
+
+/// The process-wide default logging threshold.
+pub fn level() -> Level {
+    level_from_rank(iron_log_global_level())
+}
+
+/// Set the process-wide default logging threshold.
+pub fn set_level(new_level: Level) {
+    iron_log_set_global_level(new_level.rank());
+}
+
+/// The process-wide default output destination.
+pub fn output() -> Output {
+    let dest = iron_log_global_dest();
+    if dest == 1 {
+        return Output::Stdout;
+    }
+    if dest == 2 {
+        let mut path = String::new();
+        iron_log_global_path(&mut path);
+        return Output::File(path);
+    }
+    Output::Stderr
+}
+
+/// Set the process-wide default output destination.
+pub fn set_output(new_output: Output) {
+    when new_output {
+        Output::Stderr => iron_log_set_global_dest(0, ""),
+        Output::Stdout => iron_log_set_global_dest(1, ""),
+        Output::File(path) => iron_log_set_global_dest(2, path.as_str()),
+    }
+}
+
+/// Whether the default logger prefixes lines with timestamps.
+pub fn timestamps() -> bool {
+    iron_log_global_timestamps()
+}
+
+/// Enable or disable timestamps on the default logger.
+pub fn set_timestamps(enabled: bool) {
+    iron_log_set_global_timestamps(enabled);
+}
+
+/// Build a logger from the current process-wide default configuration.
+pub fn logger() -> Logger {
+    let mut logger = Logger::new();
+    logger.level = level();
+    logger.output = output();
+    logger.timestamps = timestamps();
+    logger
+}
+
+/// Whether a record at `record_level` would pass the default logger.
+pub fn enabled(record_level: Level) -> bool {
+    logger().enabled(record_level)
+}
+
+/// Emit a record through the default logger.
+pub fn log(record_level: Level, message: &str) -> bool {
+    logger().log(record_level, message)
+}
+
+/// Emit a debug record through the default logger.
+pub fn debug(message: &str) -> bool {
+    log(Level::Debug, message)
+}
+
+/// Emit an info record through the default logger.
+pub fn info(message: &str) -> bool {
+    log(Level::Info, message)
+}
+
+/// Emit a warning record through the default logger.
+pub fn warn(message: &str) -> bool {
+    log(Level::Warn, message)
+}
+
+/// Emit an error record through the default logger.
+pub fn error(message: &str) -> bool {
+    log(Level::Error, message)
+}
+
+/// Apply environment configuration to the default logger.
+///
+/// Recognised variables: `IRON_LOG_LEVEL` (`debug`, `info`, `warn`, `error`,
+/// `off`), `IRON_LOG_FILE` (non-empty path switches output to that file) and
+/// `IRON_LOG_TIMESTAMPS` (`0`/`false`/`off` disables timestamps; `1`/`true`/`on`
+/// enables them). Returns `true` if any setting was applied.
+pub fn init_from_env() -> bool {
+    let mut changed = false;
+    when env::var("IRON_LOG_LEVEL") {
+        Option::Some(value) => {
+            when parse_level(value.as_str()) {
+                Option::Some(parsed) => {
+                    set_level(parsed);
+                    changed = true;
+                }
+                Option::None => {}
+            }
+        }
+        Option::None => {}
+    }
+    when env::var("IRON_LOG_FILE") {
+        Option::Some(path) => {
+            if path.len() > 0 {
+                set_output(Output::File(path));
+                changed = true;
+            }
+        }
+        Option::None => {}
+    }
+    when env::var("IRON_LOG_TIMESTAMPS") {
+        Option::Some(value) => {
+            let lower = value.trim().to_lowercase();
+            if lower.as_str() == "0" || lower.as_str() == "false" || lower.as_str() == "off" {
+                set_timestamps(false);
+                changed = true;
+            } else if lower.as_str() == "1" || lower.as_str() == "true" || lower.as_str() == "on" {
+                set_timestamps(true);
+                changed = true;
+            }
+        }
+        Option::None => {}
+    }
+    changed
+}

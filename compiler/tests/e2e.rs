@@ -3970,3 +3970,89 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn logging_levels_formats_global_and_file_output() {
+    let files = &[(
+        "root.fe",
+        r#"use std::log;
+use std::log::{Level, Logger, Output};
+use std::fs;
+use std::time;
+
+fn main() {
+    println!("ts0={}", log::format_timestamp(0));
+    println!("ts1={}", log::format_timestamp(1709210096789));
+    println!("label={}|{}|{}|{}", Level::Debug.label(), Level::Info.label(), Level::Warn.label(), Level::Error.label());
+    println!("rank={} {} {} {}", Level::Debug.rank(), Level::Info.rank(), Level::Warn.rank(), Level::Off.rank());
+    let parsed_warn = log::parse_level("WARN").unwrap();
+    let parsed_warning = log::parse_level(" warning ").unwrap();
+    println!("parse={} {} {}", parsed_warn.as_str(), parsed_warning.as_str(), log::parse_level("bogus").is_none());
+
+    log::set_timestamps(false);
+    log::set_level(Level::Info);
+    log::set_output(Output::Stdout);
+    let global_level = log::level();
+    println!("level={}", global_level.as_str());
+    let d = log::debug("hidden-debug");
+    let i = log::info("hello-info");
+    let w = log::logger().with_level(Level::Warn).log(Level::Warn, "explicit-warn");
+    println!("results={} {} {}", d, i, w);
+
+    let custom = Logger::new().with_output(Output::Stdout).with_level(Level::Debug).with_timestamps(false).with_target("app");
+    custom.debug("debug-msg");
+    custom.info("info-msg");
+    custom.warn("warn-msg");
+    custom.error("error-msg");
+    let custom_level = custom.level();
+    println!("custom_level={} enabled={} {}", custom_level.as_str(), custom.enabled(Level::Debug), custom.enabled(Level::Off));
+    println!("fmt={}", custom.format_line(Level::Error, "boom"));
+
+    log::set_level(Level::Error);
+    println!("global_error={} {}", log::info("no"), log::error("yes-err"));
+    log::set_level(Level::Off);
+    println!("off={} {}", log::error("no-err"), log::enabled(Level::Error));
+
+    let tmp = fs::temp_dir().unwrap();
+    let path = format!("{}/iron_log_test_{}.log", tmp.as_str(), time::now_millis());
+    let file_logger = Logger::file(path.as_str()).with_level(Level::Warn).with_timestamps(false).with_target("file");
+    println!("file_written={} {}", file_logger.info("skip"), file_logger.warn("to-file"));
+    let content = fs::read_to_string(path.as_str()).unwrap();
+    println!("file_content={}", content.trim());
+    let _ = fs::remove_file(path.as_str());
+
+    log::set_output(Output::Stdout);
+    log::set_level(Level::Info);
+    println!("output_kind={}", log::timestamps());
+    log::set_timestamps(true);
+    println!("ts_on={}", log::timestamps());
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "logging_basic",
+        files,
+        &[
+            "ts0=1970-01-01T00:00:00.000Z",
+            "ts1=2024-02-29T12:34:56.789Z",
+            "label=DEBUG|INFO |WARN |ERROR",
+            "rank=0 1 2 4",
+            "parse=warn warn true",
+            "level=info",
+            "INFO  hello-info",
+            "WARN  explicit-warn",
+            "results=false true true",
+            "DEBUG [app] debug-msg",
+            "INFO  [app] info-msg",
+            "WARN  [app] warn-msg",
+            "ERROR [app] error-msg",
+            "custom_level=debug enabled=true false",
+            "fmt=ERROR [app] boom",
+            "ERROR yes-err",
+            "global_error=false true",
+            "off=false false",
+            "file_content=WARN  [file] to-file",
+            "ts_on=true",
+        ],
+    );
+}
