@@ -1,0 +1,288 @@
+//! Cryptographic hashing, HMAC/PBKDF2, encoding and random bytes.
+//!
+//! Hashing functions take byte slices and return raw digest bytes; the
+//! `*_hex` convenience functions return lowercase hexadecimal strings.
+//!
+//! ```iron
+//! use std::crypto;
+//!
+//! let digest = crypto::sha256("hello".as_bytes().as_slice());
+//! println!("{}", crypto::sha256_hex("hello".as_bytes().as_slice()));
+//! ```
+
+extern "C" {
+    fn iron_crypto_md5(data: &[u8], out: &mut String);
+    fn iron_crypto_sha1(data: &[u8], out: &mut String);
+    fn iron_crypto_sha256(data: &[u8], out: &mut String);
+    fn iron_crypto_sha512(data: &[u8], out: &mut String);
+    fn iron_crypto_hmac_sha1(key: &[u8], data: &[u8], out: &mut String);
+    fn iron_crypto_hmac_sha256(key: &[u8], data: &[u8], out: &mut String);
+    fn iron_crypto_hmac_sha512(key: &[u8], data: &[u8], out: &mut String);
+    fn iron_crypto_pbkdf2_sha256(
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        dk_len: usize,
+        out: &mut String,
+    );
+    fn iron_crypto_hex_encode(data: &[u8], out: &mut String);
+    fn iron_crypto_hex_decode(text: &str, out: &mut String) -> bool;
+    fn iron_crypto_base64_encode(data: &[u8], out: &mut String);
+    fn iron_crypto_base64url_encode(data: &[u8], out: &mut String);
+    fn iron_crypto_base64_decode(text: &str, out: &mut String) -> bool;
+    fn iron_crypto_base64url_decode(text: &str, out: &mut String) -> bool;
+    fn iron_crypto_constant_time_eq(a: &[u8], b: &[u8]) -> bool;
+    fn iron_crypto_random(out: &mut String, len: usize) -> bool;
+}
+
+fn string_to_bytes(raw: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        out.push(raw.byte_at(i));
+        i += 1;
+    }
+    out
+}
+
+/// Copy the UTF-8 bytes of `text` into a byte vector.
+pub fn bytes(text: &str) -> Vec<u8> {
+    string_to_bytes(text)
+}
+
+extend str {
+    /// Copy the UTF-8 bytes of this string into a byte vector.
+    pub fn as_bytes(self) -> Vec<u8> {
+        string_to_bytes(self)
+    }
+}
+
+extend String {
+    /// Copy the UTF-8 bytes of this string into a byte vector.
+    pub fn as_bytes(&self) -> Vec<u8> {
+        string_to_bytes(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------
+
+/// MD5 digest (16 bytes). Prefer SHA-256 for new security-sensitive code.
+pub fn md5(data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_md5(data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal MD5 digest.
+pub fn md5_hex(data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_md5(data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// SHA-1 digest (20 bytes). Prefer SHA-256 for new security-sensitive code.
+pub fn sha1(data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_sha1(data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal SHA-1 digest.
+pub fn sha1_hex(data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_sha1(data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// SHA-256 digest (32 bytes).
+pub fn sha256(data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_sha256(data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal SHA-256 digest.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_sha256(data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// SHA-512 digest (64 bytes).
+pub fn sha512(data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_sha512(data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal SHA-512 digest.
+pub fn sha512_hex(data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_sha512(data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// HMAC and key derivation
+// ---------------------------------------------------------------------------
+
+/// HMAC-SHA1 (20 bytes).
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha1(key, data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal HMAC-SHA1.
+pub fn hmac_sha1_hex(key: &[u8], data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha1(key, data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// HMAC-SHA256 (32 bytes).
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha256(key, data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal HMAC-SHA256.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha256(key, data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// HMAC-SHA512 (64 bytes).
+pub fn hmac_sha512(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha512(key, data, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal HMAC-SHA512.
+pub fn hmac_sha512_hex(key: &[u8], data: &[u8]) -> String {
+    let mut raw = String::new();
+    iron_crypto_hmac_sha512(key, data, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+/// Derive `length` bytes with PBKDF2-HMAC-SHA256.
+pub fn pbkdf2_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    length: usize,
+) -> Vec<u8> {
+    let mut raw = String::new();
+    iron_crypto_pbkdf2_sha256(password, salt, iterations, length, &mut raw);
+    string_to_bytes(raw.as_str())
+}
+
+/// Lowercase hexadecimal PBKDF2-HMAC-SHA256 derived key.
+pub fn pbkdf2_sha256_hex(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    length: usize,
+) -> String {
+    let mut raw = String::new();
+    iron_crypto_pbkdf2_sha256(password, salt, iterations, length, &mut raw);
+    hex_encode(string_to_bytes(raw.as_str()).as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+/// Encode bytes as lowercase hexadecimal.
+pub fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    iron_crypto_hex_encode(data, &mut out);
+    out
+}
+
+/// Decode a hexadecimal string (uppercase or lowercase).
+pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut raw = String::new();
+    if !iron_crypto_hex_decode(text, &mut raw) {
+        return Result::Err(String::from("invalid hexadecimal input"));
+    }
+    Result::Ok(string_to_bytes(raw.as_str()))
+}
+
+/// Encode bytes as standard padded base64.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    iron_crypto_base64_encode(data, &mut out);
+    out
+}
+
+/// Decode standard base64 (padding optional, whitespace ignored).
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut raw = String::new();
+    if !iron_crypto_base64_decode(text, &mut raw) {
+        return Result::Err(String::from("invalid base64 input"));
+    }
+    Result::Ok(string_to_bytes(raw.as_str()))
+}
+
+/// Encode bytes as URL-safe base64 without padding.
+pub fn base64url_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    iron_crypto_base64url_encode(data, &mut out);
+    out
+}
+
+/// Decode URL-safe base64 (padding optional, whitespace ignored).
+pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut raw = String::new();
+    if !iron_crypto_base64url_decode(text, &mut raw) {
+        return Result::Err(String::from("invalid base64url input"));
+    }
+    Result::Ok(string_to_bytes(raw.as_str()))
+}
+
+// ---------------------------------------------------------------------------
+// Randomness and comparison
+// ---------------------------------------------------------------------------
+
+/// Generate `length` cryptographically secure random bytes.
+pub fn random_bytes(length: usize) -> Result<Vec<u8>, String> {
+    let mut raw = String::new();
+    if !iron_crypto_random(&mut raw, length) {
+        return Result::Err(String::from("could not obtain random bytes"));
+    }
+    Result::Ok(string_to_bytes(raw.as_str()))
+}
+
+/// Generate a lowercase hexadecimal random token of `bytes` random bytes.
+pub fn random_hex(bytes: usize) -> Result<String, String> {
+    let raw = when random_bytes(bytes) {
+        Result::Ok(value) => value,
+        Result::Err(message) => return Result::Err(message),
+    };
+    Result::Ok(hex_encode(raw.as_slice()))
+}
+
+/// Compare two byte slices without data-dependent early exits.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    iron_crypto_constant_time_eq(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// HMAC helper accepting text inputs
+// ---------------------------------------------------------------------------
+
+/// HMAC-SHA256 of a text message with a text key.
+pub fn hmac_sha256_text(key: &str, message: &str) -> Vec<u8> {
+    hmac_sha256(bytes(key).as_slice(), bytes(message).as_slice())
+}
+
+/// Lowercase hexadecimal HMAC-SHA256 of a text message with a text key.
+pub fn hmac_sha256_text_hex(key: &str, message: &str) -> String {
+    hmac_sha256_hex(bytes(key).as_slice(), bytes(message).as_slice())
+}

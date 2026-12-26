@@ -3763,3 +3763,89 @@ fn main() {
     )];
     expect_error("await_outside_async", files, "only allowed inside `async`");
 }
+
+#[test]
+fn crypto_hashing_encoding_and_random() {
+    let files = &[(
+        "root.fe",
+        r#"use std::crypto;
+
+fn main() {
+    let empty: Vec<u8> = Vec::new();
+    let abc = "abc".as_bytes();
+    println!("{}", crypto::sha256_hex(empty.as_slice()));
+    println!("{}", crypto::sha256_hex(abc.as_slice()));
+    println!("{}", crypto::sha1_hex(abc.as_slice()));
+    println!("{}", crypto::md5_hex(abc.as_slice()));
+    println!("{}", crypto::sha512_hex(abc.as_slice()));
+    println!("{}", crypto::hmac_sha256_hex("key".as_bytes().as_slice(), "The quick brown fox jumps over the lazy dog".as_bytes().as_slice()));
+    println!("{}", crypto::hmac_sha256_text_hex("key", "The quick brown fox jumps over the lazy dog"));
+    println!("{}", crypto::pbkdf2_sha256_hex("password".as_bytes().as_slice(), "salt".as_bytes().as_slice(), 2, 32));
+
+    let data = "foobar".as_bytes();
+    let encoded = crypto::base64_encode(data.as_slice());
+    println!("b64={}", encoded.as_str());
+    when crypto::base64_decode(encoded.as_str()) {
+        Result::Ok(decoded) => println!("b64back={}", crypto::hex_encode(decoded.as_slice())),
+        Result::Err(_) => println!("b64back=err"),
+    }
+    when crypto::hex_decode("49726f6e") {
+        Result::Ok(decoded) => println!("hexback={}", crypto::hex_encode(decoded.as_slice())),
+        Result::Err(_) => println!("hexback=err"),
+    }
+    let mut url: Vec<u8> = Vec::new();
+    url.push(251);
+    url.push(255);
+    let u = crypto::base64url_encode(url.as_slice());
+    println!("url={}", u.as_str());
+    when crypto::base64url_decode(u.as_str()) {
+        Result::Ok(decoded) => println!("urlback={}", crypto::hex_encode(decoded.as_slice())),
+        Result::Err(_) => println!("urlback=err"),
+    }
+    when crypto::hex_decode("zz") {
+        Result::Ok(_) => println!("badhex=ok"),
+        Result::Err(_) => println!("badhex=err"),
+    }
+    when crypto::base64_decode("!!!") {
+        Result::Ok(_) => println!("badb64=ok"),
+        Result::Err(_) => println!("badb64=err"),
+    }
+    let eq = crypto::constant_time_eq(abc.as_slice(), abc.as_slice());
+    let ne = crypto::constant_time_eq(abc.as_slice(), empty.as_slice());
+    println!("ct={} {}", eq, ne);
+    when crypto::random_bytes(16) {
+        Result::Ok(b) => println!("randlen={}", b.len()),
+        Result::Err(_) => println!("randlen=err"),
+    }
+    when crypto::random_hex(8) {
+        Result::Ok(h) => println!("randhex={}", h.len()),
+        Result::Err(_) => println!("randhex=err"),
+    }
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "crypto_basic",
+        files,
+        &[
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "900150983cd24fb0d6963f7d28e17f72",
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            "b64=Zm9vYmFy",
+            "b64back=666f6f626172",
+            "hexback=49726f6e",
+            "url=-_8",
+            "urlback=fbff",
+            "badhex=err",
+            "badb64=err",
+            "ct=true false",
+            "randlen=16",
+            "randhex=16",
+        ],
+    );
+}
