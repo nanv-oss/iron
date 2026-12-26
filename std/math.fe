@@ -1,0 +1,376 @@
+//! Floating-point math helpers and constants.
+//!
+//! The functions wrap the platform C math library (linked automatically as
+//! `libm` on Unix-like systems and the C runtime on Windows) behind Iron's
+//! `f64` type.
+
+/// Pi.
+pub const PI: f64 = 3.141592653589793238462643383279502884197169399375105820974944592307816406286208998628034825342117067982148086513282306647093844609550582231725359408128481117450284102701938521105559644622948954930381964428810975665933446128475648233786783165271201909145648566923460348610454326648213393607260249141273724587006606315588174881520920962829254091715364367892590360011330530548820466521384146951941511609433057270365759591953092186117381932611793105118548074462379962749567351885752724891227938183011949128831426076900422421902267105562632111110937054421750694165896040807198403850962455444362981230987879927244284909188845801561660979191338754992005240636899125607176060588611646710940507754100225698315520005593572972571636269561882670428252483600823257530420752963450;
+/// Tau (two pi).
+pub const TAU: f64 = 6.283185307179586476925286766559005768394338798750211641949889184615632812572417997256069650684234135964296172026564613294187689219101164463450718816256962234900568205403877042211119289245897909860763928857621951331866892256950296467572566372566331542402818291297133846920697220908652966426786214520498282547449174173213212631176349762441841840;
+/// Euler's number (e).
+pub const E: f64 = 2.718281828459045235360287471352662497757247093699959574966967627724076630353547594571382178525166427427466391932003059921817413596629043572900334295260595630738132328627943490763233829880753195251019011573834187930702154089149934884167509244761460668082264800168477411853742345442437107539077744992069551702761838606261331384583000752044933826560297606737113200709328709127443747047230696977209310141692836819025515108657463772111252389784425056953696770785449969967946864454905987931636889230098793127736178215424999229576351482208269895193668033182528869398496465105820939239829488793320362509443117301238197068416140397019837679320683282376464804295311802328782509819455815301756717361332069811250996181881593041690351598888519345807273866738589422879228499892086805825749279610484198444363463244968487560233624827041978623209674792203078164062862089986280348253421170679821480861328230664709384460955058223172535940812848111745028410270193852110555964462294895493038196442881097566593344612847564823378678316527120190914564856692346034861045432664821339360726024914127372458700660631558817488152092096282925409171536436789259036001133053054882046652138414695194151160943305727036575959195309218611738193261179310511854807446237996274956735188575272489122793818301194912883142607690042242190226710556263211111093705442175069416589604080719840385096245544436298123098787992724428490918884580156166097919133875499200524063689912560717606058861164671094050775410022569831552000559357297257163626956188267042825248360082325753042075;
+/// Square root of 2.
+pub const SQRT_2: f64 = 1.4142135623730950488016887242096980785696718753769480731766797379907324784621070388503875343276415727;
+/// Pi divided by 2.
+pub const FRAC_PI_2: f64 = 1.5707963267948966192313216916397514420985846996875529104874722961539082031431044993140174126710585339;
+/// Pi divided by 3.
+pub const FRAC_PI_3: f64 = 1.0471975511965977461542144610931676280657231331250352736583148641026054687620696662093449417807056893;
+/// Pi divided by 4.
+pub const FRAC_PI_4: f64 = 0.7853981633974483096156608458198757210492923498437764552437361480769541015715522496570087063355292669;
+/// Pi divided by 6.
+pub const FRAC_PI_6: f64 = 0.5235987755982988730771072305465838140328615665625176368291574320513027343810348331046724708903528446;
+/// Natural logarithm of 2.
+pub const LN_2: f64 = 0.6931471805599453094172321214581765680755001343602552541206800094933936219696947156058633269964186875;
+/// Natural logarithm of 10.
+pub const LN_10: f64 = 2.3025850929940456840179914546843642076011014886287729760333279009675726096773524802359972050895982983;
+/// Base-2 logarithm of e.
+pub const LOG2_E: f64 = 1.4426950408889634073599246810018921374266459541529859341354494069311092191811850798854737685091646843;
+/// Base-10 logarithm of e.
+pub const LOG10_E: f64 = 0.4342944819032518276511289189166050822943970058036665661144537831658646492088707747292249493384317483;
+
+/// Large `f64` value used for magnitude comparisons.
+pub const BIG_F64: f64 = 1e100;
+/// Small `f64` value used for magnitude comparisons.
+pub const SMALL_F64: f64 = 1e-100;
+/// Default tolerance for `f64` approximate comparisons.
+pub const EPSILON_F64: f64 = 1e-10;
+/// Default tolerance for `f32` approximate comparisons.
+pub const EPSILON_F32: f32 = 1e-5;
+
+/// Large `f32` value used for magnitude comparisons.
+pub const BIG_F32: f32 = 1e30;
+/// Small `f32` value used for magnitude comparisons.
+pub const SMALL_F32: f32 = 1e-30;
+
+/// Largest finite `f64`.
+pub const MAX_F64: f64 = 1.7976931348623157e308;
+/// Most negative finite `f64`.
+pub const MIN_F64: f64 = -1.7976931348623157e308;
+/// Smallest positive normalized `f64`.
+pub const MIN_POSITIVE_F64: f64 = 2.2250738585072014e-308;
+
+/// Largest finite `f32`.
+pub const MAX_F32: f32 = 3.4028235e38;
+/// Most negative finite `f32`.
+pub const MIN_F32: f32 = -3.4028235e38;
+/// Smallest positive normalized `f32`.
+pub const MIN_POSITIVE_F32: f32 = 1.1754944e-38;
+
+mod libm {
+    pub extern "C" {
+        fn sin(x: f64) -> f64;
+        fn cos(x: f64) -> f64;
+        fn tan(x: f64) -> f64;
+        fn asin(x: f64) -> f64;
+        fn acos(x: f64) -> f64;
+        fn atan(x: f64) -> f64;
+        fn atan2(y: f64, x: f64) -> f64;
+        fn sinh(x: f64) -> f64;
+        fn cosh(x: f64) -> f64;
+        fn tanh(x: f64) -> f64;
+        fn asinh(x: f64) -> f64;
+        fn acosh(x: f64) -> f64;
+        fn atanh(x: f64) -> f64;
+        fn sqrt(x: f64) -> f64;
+        fn cbrt(x: f64) -> f64;
+        fn pow(x: f64, y: f64) -> f64;
+        fn exp(x: f64) -> f64;
+        fn exp2(x: f64) -> f64;
+        fn expm1(x: f64) -> f64;
+        fn log(x: f64) -> f64;
+        fn log10(x: f64) -> f64;
+        fn log2(x: f64) -> f64;
+        fn log1p(x: f64) -> f64;
+        fn hypot(x: f64, y: f64) -> f64;
+        fn fabs(x: f64) -> f64;
+        fn floor(x: f64) -> f64;
+        fn ceil(x: f64) -> f64;
+        fn round(x: f64) -> f64;
+        fn trunc(x: f64) -> f64;
+        fn fmod(x: f64, y: f64) -> f64;
+        fn remainder(x: f64, y: f64) -> f64;
+        fn copysign(x: f64, y: f64) -> f64;
+        fn fma(x: f64, y: f64, z: f64) -> f64;
+        fn fmin(x: f64, y: f64) -> f64;
+        fn fmax(x: f64, y: f64) -> f64;
+    }
+}
+
+/// Sine of `x` (radians).
+pub fn sin(x: f64) -> f64 {
+    libm::sin(x)
+}
+
+/// Cosine of `x` (radians).
+pub fn cos(x: f64) -> f64 {
+    libm::cos(x)
+}
+
+/// Tangent of `x` (radians).
+pub fn tan(x: f64) -> f64 {
+    libm::tan(x)
+}
+
+/// Arcsine of `x`, in radians.
+pub fn asin(x: f64) -> f64 {
+    libm::asin(x)
+}
+
+/// Arccosine of `x`, in radians.
+pub fn acos(x: f64) -> f64 {
+    libm::acos(x)
+}
+
+/// Arctangent of `x`, in radians.
+pub fn atan(x: f64) -> f64 {
+    libm::atan(x)
+}
+
+/// Four-quadrant arctangent of `y / x`, in radians.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    libm::atan2(y, x)
+}
+
+/// Hyperbolic sine.
+pub fn sinh(x: f64) -> f64 {
+    libm::sinh(x)
+}
+
+/// Hyperbolic cosine.
+pub fn cosh(x: f64) -> f64 {
+    libm::cosh(x)
+}
+
+/// Hyperbolic tangent.
+pub fn tanh(x: f64) -> f64 {
+    libm::tanh(x)
+}
+
+/// Inverse hyperbolic sine.
+pub fn asinh(x: f64) -> f64 {
+    libm::asinh(x)
+}
+
+/// Inverse hyperbolic cosine.
+pub fn acosh(x: f64) -> f64 {
+    libm::acosh(x)
+}
+
+/// Inverse hyperbolic tangent.
+pub fn atanh(x: f64) -> f64 {
+    libm::atanh(x)
+}
+
+/// Non-negative square root of `x`.
+pub fn sqrt(x: f64) -> f64 {
+    libm::sqrt(x)
+}
+
+/// Real cube root of `x`.
+pub fn cbrt(x: f64) -> f64 {
+    libm::cbrt(x)
+}
+
+/// Raise `x` to the power `y`.
+pub fn pow(x: f64, y: f64) -> f64 {
+    libm::pow(x, y)
+}
+
+/// `e` raised to the power `x`.
+pub fn exp(x: f64) -> f64 {
+    libm::exp(x)
+}
+
+/// `2` raised to the power `x`.
+pub fn exp2(x: f64) -> f64 {
+    libm::exp2(x)
+}
+
+/// `e^x - 1`, accurate for small `x`.
+pub fn expm1(x: f64) -> f64 {
+    libm::expm1(x)
+}
+
+/// Natural logarithm (base `e`) of `x`.
+pub fn ln(x: f64) -> f64 {
+    libm::log(x)
+}
+
+/// Natural logarithm (base `e`) of `x`; alias for [`ln`].
+pub fn log(x: f64) -> f64 {
+    libm::log(x)
+}
+
+/// Base-10 logarithm of `x`.
+pub fn log10(x: f64) -> f64 {
+    libm::log10(x)
+}
+
+/// Base-2 logarithm of `x`.
+pub fn log2(x: f64) -> f64 {
+    libm::log2(x)
+}
+
+/// `ln(1 + x)`, accurate for small `x`.
+pub fn log1p(x: f64) -> f64 {
+    libm::log1p(x)
+}
+
+/// Logarithm of `x` in the given base.
+pub fn log_base(x: f64, base: f64) -> f64 {
+    libm::log(x) / libm::log(base)
+}
+
+/// Length of the hypotenuse of a right triangle with legs `x` and `y`.
+pub fn hypot(x: f64, y: f64) -> f64 {
+    libm::hypot(x, y)
+}
+
+/// Absolute value of `x`.
+pub fn abs(x: f64) -> f64 {
+    libm::fabs(x)
+}
+
+/// Absolute value of `x`; alias for [`abs`].
+pub fn fabs(x: f64) -> f64 {
+    libm::fabs(x)
+}
+
+/// Largest integer less than or equal to `x`.
+pub fn floor(x: f64) -> f64 {
+    libm::floor(x)
+}
+
+/// Smallest integer greater than or equal to `x`.
+pub fn ceil(x: f64) -> f64 {
+    libm::ceil(x)
+}
+
+/// Nearest integer to `x`, rounding halfway cases away from zero.
+pub fn round(x: f64) -> f64 {
+    libm::round(x)
+}
+
+/// Integer part of `x`, truncating toward zero.
+pub fn trunc(x: f64) -> f64 {
+    libm::trunc(x)
+}
+
+/// Fractional part of `x` with the same sign as `x`.
+pub fn fract(x: f64) -> f64 {
+    x - libm::trunc(x)
+}
+
+/// Sign of `x`: `1.0`, `-1.0`, `0.0`, or `NaN` for `NaN` input.
+pub fn signum(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        x
+    }
+}
+
+/// Floating-point remainder of `x / y` with the same sign as `x`.
+pub fn fmod(x: f64, y: f64) -> f64 {
+    libm::fmod(x, y)
+}
+
+/// IEEE remainder of `x / y`.
+pub fn remainder(x: f64, y: f64) -> f64 {
+    libm::remainder(x, y)
+}
+
+/// Magnitude of `x` with the sign of `y`.
+pub fn copysign(x: f64, y: f64) -> f64 {
+    libm::copysign(x, y)
+}
+
+/// Fused multiply-add: `x * y + z` with a single rounding step.
+pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+    libm::fma(x, y, z)
+}
+
+/// Smaller of `x` and `y`, returning the non-`NaN` operand when one is `NaN`.
+pub fn min(x: f64, y: f64) -> f64 {
+    libm::fmin(x, y)
+}
+
+/// Larger of `x` and `y`, returning the non-`NaN` operand when one is `NaN`.
+pub fn max(x: f64, y: f64) -> f64 {
+    libm::fmax(x, y)
+}
+
+/// Clamp `x` into the inclusive range `[lo, hi]`.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Convert degrees to radians.
+pub fn deg_to_rad(degrees: f64) -> f64 {
+    degrees * (PI / 180.0)
+}
+
+/// Convert radians to degrees.
+pub fn rad_to_deg(radians: f64) -> f64 {
+    radians * (180.0 / PI)
+}
+
+/// Convert degrees to radians; alias for [`deg_to_rad`].
+pub fn to_radians(degrees: f64) -> f64 {
+    deg_to_rad(degrees)
+}
+
+/// Convert radians to degrees; alias for [`rad_to_deg`].
+pub fn to_degrees(radians: f64) -> f64 {
+    rad_to_deg(radians)
+}
+
+/// True when `x` is `NaN`.
+pub fn is_nan(x: f64) -> bool {
+    x != x
+}
+
+/// True when `x` is positive or negative infinity.
+pub fn is_infinite(x: f64) -> bool {
+    x > MAX_F64 || x < MIN_F64
+}
+
+/// True when `x` is neither infinite nor `NaN`.
+pub fn is_finite(x: f64) -> bool {
+    x <= MAX_F64 && x >= MIN_F64
+}
+
+/// Approximate equality for `f64` using [`EPSILON_F64`] with a scale factor.
+pub fn approx_eq(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_nan(a) || is_nan(b) {
+        return false;
+    }
+    let scale = max(1.0, max(abs(a), abs(b)));
+    abs(a - b) <= EPSILON_F64 * scale
+}
+
+/// Approximate equality for `f32` using [`EPSILON_F32`] with a scale factor.
+pub fn approx_eq_f32(a: f32, b: f32) -> bool {
+    if a == b {
+        return true;
+    }
+    let af = a as f64;
+    let bf = b as f64;
+    if is_nan(af) || is_nan(bf) {
+        return false;
+    }
+    let scale = max(1.0, max(abs(af), abs(bf)));
+    abs(af - bf) <= (EPSILON_F32 as f64) * scale
+}

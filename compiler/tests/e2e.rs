@@ -1488,6 +1488,80 @@ fn main() {
 }
 
 #[test]
+fn std_math_runs() {
+    expect_run_leak_check(
+        "std_math",
+        &[(
+            "root.fe",
+            r#"
+use std::math;
+
+fn close(a: f64, b: f64) -> bool {
+    math::approx_eq(a, b)
+}
+
+fn main() {
+    println!("consts={}", close(math::TAU, 2.0 * math::PI) && close(math::E, math::exp(1.0)));
+    println!("consts2={}", close(math::SQRT_2 * math::SQRT_2, 2.0) && close(math::FRAC_PI_2, math::PI / 2.0) && close(math::FRAC_PI_4, math::PI / 4.0));
+    println!("consts3={}", close(math::LN_2, math::ln(2.0)) && close(math::LN_10, math::ln(10.0)) && close(math::LOG2_E, 1.0 / math::LN_2) && close(math::LOG10_E, 1.0 / math::LN_10));
+    println!("bounds={}", math::MAX_F64 > math::BIG_F64 && math::MIN_F64 < -math::BIG_F64 && math::MIN_POSITIVE_F64 < math::SMALL_F64 && math::MAX_F32 > math::BIG_F32 && math::MIN_F32 < -math::BIG_F32 && math::MIN_POSITIVE_F32 < math::SMALL_F32);
+    println!("trig={}", close(math::sin(math::PI / 2.0), 1.0) && close(math::cos(0.0), 1.0) && close(math::tan(math::PI / 4.0), 1.0));
+    println!("trig2={}", close(math::sin(math::PI / 6.0), 0.5) && close(math::sin(math::PI / 6.0) * math::sin(math::PI / 6.0) + math::cos(math::PI / 6.0) * math::cos(math::PI / 6.0), 1.0));
+    println!("inverse={}", close(math::asin(1.0), math::FRAC_PI_2) && close(math::acos(0.0), math::FRAC_PI_2) && close(math::atan(1.0), math::FRAC_PI_4) && close(math::atan2(1.0, 1.0), math::FRAC_PI_4));
+    println!("hyper={}", close(math::sinh(0.0), 0.0) && close(math::cosh(0.0), 1.0) && close(math::tanh(0.0), 0.0) && close(math::asinh(0.0), 0.0) && close(math::acosh(1.0), 0.0) && close(math::atanh(0.0), 0.0) && close(math::tanh(1.0), math::sinh(1.0) / math::cosh(1.0)));
+    println!("exp={}", close(math::exp(0.0), 1.0) && close(math::exp2(10.0), 1024.0) && close(math::expm1(0.0), 0.0));
+    println!("log={}", close(math::ln(math::E), 1.0) && close(math::log(math::E), 1.0) && close(math::log10(100.0), 2.0) && close(math::log2(8.0), 3.0) && close(math::log1p(0.0), 0.0) && close(math::log_base(8.0, 2.0), 3.0));
+    println!("power={}", close(math::pow(2.0, 10.0), 1024.0) && close(math::sqrt(9.0), 3.0) && close(math::cbrt(27.0), 3.0) && close(math::hypot(3.0, 4.0), 5.0));
+    println!("round={} {}", math::floor(2.9), math::ceil(2.1));
+    println!("round2={} {}", math::round(2.5), math::round(-2.5));
+    println!("trunc={} {} {}", math::trunc(-2.9), math::fract(2.25), math::fract(-2.25));
+    println!("abs={} {}", math::abs(-3.5), math::fabs(3.5));
+    println!("sign={} {} {}", math::signum(5.0), math::signum(-5.0), math::signum(0.0));
+    println!("fmod={} {} {}", math::fmod(7.0, 3.0), math::remainder(7.0, 3.0), math::fmod(-7.0, 3.0));
+    println!("copysign={} {}", math::copysign(2.0, -1.0), math::copysign(-2.0, 1.0));
+    println!("fma={}", math::fma(2.0, 3.0, 4.0));
+    println!("minmax={} {} {}", math::min(3.0, 2.0), math::max(3.0, 2.0), math::max(math::pow(-1.0, 0.5), 4.0));
+    println!("clamp={} {} {}", math::clamp(5.0, 0.0, 3.0), math::clamp(-5.0, 0.0, 3.0), math::clamp(2.0, 0.0, 3.0));
+    println!("angle={}", close(math::deg_to_rad(180.0), math::PI) && close(math::rad_to_deg(math::PI), 180.0) && close(math::to_radians(90.0), math::FRAC_PI_2) && close(math::to_degrees(math::FRAC_PI_2), 90.0));
+    let inf = math::pow(10.0, 400.0);
+    let nan = math::pow(-1.0, 0.5);
+    println!("predicates={}", math::is_nan(nan) && !math::is_nan(1.0) && math::is_infinite(inf) && !math::is_infinite(1.0) && math::is_finite(1.0) && !math::is_finite(inf) && !math::is_finite(nan));
+    println!("approx={}", math::approx_eq(1.0, 1.0 + 1e-12) && !math::approx_eq(1.0, 1.1) && !math::approx_eq(nan, nan) && math::approx_eq_f32(1.0f32, 1.0f32 + 1e-7f32) && !math::approx_eq_f32(1.0f32, 1.1f32));
+    println!("epsilon={}", math::EPSILON_F64 > 0.0 && math::EPSILON_F32 > 0.0f32);
+}
+"#,
+        )],
+        &[
+            "consts=true",
+            "consts2=true",
+            "consts3=true",
+            "bounds=true",
+            "trig=true",
+            "trig2=true",
+            "inverse=true",
+            "hyper=true",
+            "exp=true",
+            "log=true",
+            "power=true",
+            "round=2 3",
+            "round2=3 -3",
+            "trunc=-2 0.25 -0.25",
+            "abs=3.5 3.5",
+            "sign=1 -1 0",
+            "fmod=1 1 -1",
+            "copysign=-2 2",
+            "fma=10",
+            "minmax=2 3 4",
+            "clamp=3 0 2",
+            "angle=true",
+            "predicates=true",
+            "approx=true",
+            "epsilon=true",
+        ],
+    );
+}
+
+#[test]
 fn drop_flags_partial_and_conditional_moves_run() {
     expect_run_leak_check(
         "drop_flags_partial",

@@ -124,7 +124,7 @@ fn main() {
 ```
 compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, IR cache/optimizer, codegen, linter, analyzer)
 runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
-std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal, mem)
+std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal, mem, math)
 editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
 examples/           runnable example programs
 benchmarks/         matched Iron and C benchmarks + run.ps1
@@ -1434,6 +1434,7 @@ is imported into every module.
 | `std::json` | `Json` (`Null`, `Bool(bool)`, `Number(f64)`, `String(String)`, `Array(Vec<Json>)`, `Object(Vec<(String, Json)>)`), `parse(input) -> Result<Json, String>`, `stringify(value) -> String`; accessors `is_null`, `as_bool`, `as_f64`, `as_i64`, `as_str`, `as_array`, `as_object` and methods `parse`, `stringify`, `to_string` |
 | `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |
 | `std::mem` | `alloc(size: usize) -> *mut c_void` for uninitialized heap memory and `free(ptr: *mut c_void)` to release it; low-level unchecked allocation with no use-after-free checking (blocks are tracked by `--leak-check`) |
+| `std::math` | `f64` math helpers over the platform C math library: constants (`PI`, `TAU`, `E`, `SQRT_2`, `FRAC_PI_2/3/4/6`, `LN_2`, `LN_10`, `LOG2_E`, `LOG10_E`, `BIG_*`, `SMALL_*`, `EPSILON_*`, `MAX_*`, `MIN_*`, `MIN_POSITIVE_*`); trig/hyperbolic (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`); powers/logs (`sqrt`, `cbrt`, `pow`, `hypot`, `exp`, `exp2`, `expm1`, `ln`, `log`, `log10`, `log2`, `log1p`, `log_base`); rounding/sign (`abs`, `fabs`, `floor`, `ceil`, `round`, `trunc`, `fract`, `signum`, `fmod`, `remainder`, `copysign`, `fma`, `min`, `max`, `clamp`); angles (`deg_to_rad`, `rad_to_deg`, `to_radians`, `to_degrees`); predicates/approximation (`is_nan`, `is_infinite`, `is_finite`, `approx_eq`, `approx_eq_f32`) |
 
 `drop(value)` and `std::mem::drop(value)` are compiler-provided explicit-drop operations: they
 consume an owning value and run its destructor immediately. `std::mem::alloc`/`free` are raw,
@@ -1463,6 +1464,10 @@ compact JSON and writes non-finite `Number` values as `null`; `std::marshal` own
 safely and validates UTF-16 surrogate pairs, with its allocation and conversion logic
 implemented in Iron over the runtime allocator and C-string interop primitives. `std::mem`
 wraps `iron_alloc`/`iron_free` for manual raw allocation without adding safety checks.
+`std::math` exposes `f64` wrappers around the C math library (linked automatically as `libm` on
+Unix-like systems) plus angle helpers, sign/rounding helpers, `is_nan`/`is_infinite`/`is_finite`
+predicates and scaled `approx_eq`/`approx_eq_f32` comparisons; its constants use the `F64`/`F32`
+suffixes to distinguish precision (`EPSILON_F64` defaults to `1e-10`, `EPSILON_F32` to `1e-5`).
 High-level `std::fs` operations (`read_to_string`, `write`, `append`, `copy`,
 `create_dir_all`, `remove_dir_all`), line input, environment lookup/arguments and process exit
 are also implemented in Iron using `extern "C"` interop over thin OS and stream primitives.

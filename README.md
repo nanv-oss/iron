@@ -39,8 +39,8 @@ Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_C
   `free` are available as explicitly unchecked low-level escape hatches.
 - **Standard library**: written in Iron over thin C interop — streaming/recursive file APIs
   (`std::fs`), JSON (`std::json`), C-string and UTF-16 marshaling (`std::marshal`), raw
-  unchecked allocation (`std::mem`), IO, environment, time, processes and threads, plus
-  extended `String`/`str` helpers.
+  unchecked allocation (`std::mem`), floating-point math (`std::math`), IO, environment, time,
+  processes and threads, plus extended `String`/`str` helpers.
 - **C interop**: `extern "C"` declarations and exports, C type aliases, `c"..."` strings,
   variadic calls, `--emit-obj`, `--library static|shared` and native library linking.
 - **Tooling**: `ironc` CLI with progress tree and per-file IR cache, dead-code and
