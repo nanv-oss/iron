@@ -1,0 +1,490 @@
+//! Regular expressions: matching, captures, replacement and splitting.
+//!
+//! Supported syntax: literals (UTF-8), `.`, `^`, `$`, character classes
+//! (`[a-z]`, `[^...]`), shorthand classes (`\d \D \w \W \s \S`), word
+//! boundaries (`\b \B`), groups (`(...)`, `(?:...)`), alternation (`|`),
+//! repetition (`* + ? {n} {n,} {n,m}` with optional lazy `?`),
+//! backreferences (`\1`..`\9`), and escapes (`\n \r \t \xHH \uHHHH \u{...}`).
+//!
+//! ```iron
+//! use std::regex::Regex;
+//!
+//! let re = Regex::new("(\\w+)=(\\d+)").unwrap();
+//! when re.captures("count=42") {
+//!     Option::Some(caps) => println!("{}", caps.group(2, "count=42").unwrap()),
+//!     Option::None => {}
+//! }
+//! ```
+
+extern "C" {
+    fn iron_regex_compile(pattern: &str, flags: u32, err: &mut String) -> *mut c_void;
+    fn iron_regex_free(handle: *mut c_void);
+    fn iron_regex_groups(handle: *mut c_void) -> usize;
+    fn iron_regex_find(handle: *mut c_void, text: &str, start: usize) -> *mut i64;
+    fn iron_regex_free_offsets(offsets: *mut i64);
+}
+
+/// Case-insensitive matching for ASCII letters.
+pub const CASE_INSENSITIVE: u32 = 1;
+/// `^` and `$` also match at line boundaries.
+pub const MULTILINE: u32 = 2;
+/// `.` matches newline characters too.
+pub const DOTALL: u32 = 4;
+
+/// A compiled regular expression.
+pub struct Regex {
+    handle: *mut c_void,
+    groups: usize,
+}
+
+/// A matched byte range within a searched string.
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Captured groups from one match, including group 0 (the whole match).
+pub struct Captures {
+    offsets: Vec<i64>,
+}
+
+fn next_boundary(text: &str, pos: usize) -> usize {
+    let len = text.len();
+    if pos >= len {
+        return pos + 1;
+    }
+    let b = text.byte_at(pos) as u32;
+    let mut width: usize = 1;
+    if (b & 0x80u32) == 0 {
+        width = 1;
+    } else if (b & 0xE0u32) == 0xC0u32 {
+        width = 2;
+    } else if (b & 0xF0u32) == 0xE0u32 {
+        width = 3;
+    } else if (b & 0xF8u32) == 0xF0u32 {
+        width = 4;
+    }
+    let next = pos + width;
+    if next > len {
+        pos + 1
+    } else {
+        next
+    }
+}
+
+fn raw_find(handle: *mut c_void, groups: usize, text: &str, start: usize) -> Option<Vec<i64>> {
+    let ptr = iron_regex_find(handle, text, start);
+    if ptr == 0 as *mut i64 {
+        return Option::None;
+    }
+    let mut slots: Vec<i64> = Vec::new();
+    let base = ptr as usize;
+    let mut i = 0;
+    while i < groups * 2 {
+        let value = unsafe { *((base + i * 8) as *const i64) };
+        slots.push(value);
+        i += 1;
+    }
+    iron_regex_free_offsets(ptr);
+    Option::Some(slots)
+}
+
+extend Regex {
+    /// Compile a pattern with default flags.
+    pub fn new(pattern: &str) -> Result<Regex, String> {
+        Regex::with_flags(pattern, 0)
+    }
+
+    /// Compile a pattern with a combination of [`CASE_INSENSITIVE`],
+    /// [`MULTILINE`] and [`DOTALL`].
+    pub fn with_flags(pattern: &str, flags: u32) -> Result<Regex, String> {
+        let mut err = String::new();
+        let handle = iron_regex_compile(pattern, flags, &mut err);
+        if handle == 0 as *mut c_void {
+            return Result::Err(err);
+        }
+        let groups = iron_regex_groups(handle);
+        Result::Ok(Regex { handle: handle, groups: groups })
+    }
+
+    /// Compile a case-insensitive pattern.
+    pub fn case_insensitive(pattern: &str) -> Result<Regex, String> {
+        Regex::with_flags(pattern, CASE_INSENSITIVE)
+    }
+
+    /// Compile a multiline pattern (`^`/`$` match at line boundaries).
+    pub fn multiline(pattern: &str) -> Result<Regex, String> {
+        Regex::with_flags(pattern, MULTILINE)
+    }
+
+    /// Compile a dotall pattern (`.` matches newlines).
+    pub fn dotall(pattern: &str) -> Result<Regex, String> {
+        Regex::with_flags(pattern, DOTALL)
+    }
+
+    /// Number of groups including group 0 (the whole match).
+    pub fn capture_len(&self) -> usize {
+        self.groups
+    }
+
+    /// Find the first match at or after `start`.
+    pub fn find_from(&self, text: &str, start: usize) -> Option<Match> {
+        let maybe = raw_find(self.handle, self.groups, text, start);
+        if maybe.is_none() {
+            return Option::None;
+        }
+        let slots = maybe.unwrap();
+        Option::Some(Match {
+            start: slots[0] as usize,
+            end: slots[1] as usize,
+        })
+    }
+
+    /// Find the first match.
+    pub fn find(&self, text: &str) -> Option<Match> {
+        self.find_from(text, 0)
+    }
+
+    /// Test whether the pattern matches anywhere in `text`.
+    pub fn is_match(&self, text: &str) -> bool {
+        let found = raw_find(self.handle, self.groups, text, 0);
+        found.is_some()
+    }
+
+    /// Find all non-overlapping matches.
+    pub fn find_all(&self, text: &str) -> Vec<Match> {
+        let mut out: Vec<Match> = Vec::new();
+        let len = text.len();
+        let mut search: usize = 0;
+        while search <= len {
+            let maybe = self.find_from(text, search);
+            if maybe.is_none() {
+                break;
+            }
+            let m = maybe.unwrap();
+            let s = m.start;
+            let e = m.end;
+            out.push(m);
+            if e == s {
+                if e >= len {
+                    break;
+                }
+                search = next_boundary(text, e);
+            } else {
+                search = e;
+            }
+        }
+        out
+    }
+
+    /// Find the first match and its captured groups.
+    pub fn captures(&self, text: &str) -> Option<Captures> {
+        self.captures_from(text, 0)
+    }
+
+    /// Find the first match at or after `start` and its captured groups.
+    pub fn captures_from(&self, text: &str, start: usize) -> Option<Captures> {
+        let maybe = raw_find(self.handle, self.groups, text, start);
+        if maybe.is_none() {
+            return Option::None;
+        }
+        let slots = maybe.unwrap();
+        Option::Some(Captures { offsets: slots })
+    }
+
+    /// Replace the first match with `replacement`.
+    ///
+    /// `$0`..`$9`, `${n}` and `$$` are expanded from the captured groups.
+    pub fn replace(&self, text: &str, replacement: &str) -> String {
+        let maybe = self.captures(text);
+        if maybe.is_none() {
+            return text.to_string();
+        }
+        let caps = maybe.unwrap();
+        let span = caps.span(0);
+        if span.is_none() {
+            return text.to_string();
+        }
+        let m = span.unwrap();
+        let mut out = String::new();
+        out.push_str(text.slice(0, m.start));
+        let expanded = expand_replacement(&caps, text, replacement);
+        out.push_str(expanded.as_str());
+        out.push_str(text.slice(m.end, text.len()));
+        out
+    }
+
+    /// Replace every non-overlapping match with `replacement`.
+    pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+        let mut out = String::new();
+        let len = text.len();
+        let mut search: usize = 0;
+        let mut last: usize = 0;
+        while search <= len {
+            let maybe = self.captures_from(text, search);
+            if maybe.is_none() {
+                break;
+            }
+            let caps = maybe.unwrap();
+            let span = caps.span(0);
+            if span.is_none() {
+                break;
+            }
+            let m = span.unwrap();
+            let s = m.start;
+            let e = m.end;
+            out.push_str(text.slice(last, s));
+            let expanded = expand_replacement(&caps, text, replacement);
+            out.push_str(expanded.as_str());
+            last = e;
+            if e == s {
+                if e >= len {
+                    break;
+                }
+                search = next_boundary(text, e);
+            } else {
+                search = e;
+            }
+        }
+        if last <= len {
+            out.push_str(text.slice(last, len));
+        }
+        out
+    }
+
+    /// Split `text` at each match, excluding the matches themselves.
+    pub fn split(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let len = text.len();
+        let mut search: usize = 0;
+        let mut last: usize = 0;
+        while search <= len {
+            let maybe = self.find_from(text, search);
+            if maybe.is_none() {
+                break;
+            }
+            let m = maybe.unwrap();
+            let s = m.start;
+            let e = m.end;
+            out.push(text.substring(last, s));
+            last = e;
+            if e == s {
+                if e >= len {
+                    break;
+                }
+                search = next_boundary(text, e);
+            } else {
+                search = e;
+            }
+        }
+        if last <= len {
+            out.push(text.substring(last, len));
+        }
+        out
+    }
+
+    /// Number of non-overlapping matches in `text`.
+    pub fn count(&self, text: &str) -> usize {
+        let mut total: usize = 0;
+        let len = text.len();
+        let mut search: usize = 0;
+        while search <= len {
+            let maybe = self.find_from(text, search);
+            if maybe.is_none() {
+                break;
+            }
+            let m = maybe.unwrap();
+            total += 1;
+            if m.end == m.start {
+                if m.end >= len {
+                    break;
+                }
+                search = next_boundary(text, m.end);
+            } else {
+                search = m.end;
+            }
+        }
+        total
+    }
+}
+
+extend Regex with Drop {
+    fn drop(&mut self) {
+        iron_regex_free(self.handle);
+    }
+}
+
+extend Match {
+    /// Length of the match in bytes.
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+
+    /// Copy the matched substring out of `text`.
+    pub fn text(&self, text: &str) -> String {
+        text.substring(self.start, self.end)
+    }
+
+    /// Borrow the matched substring from `text`.
+    pub fn as_str<'a>(&self, text: &'a str) -> &'a str {
+        text.slice(self.start, self.end)
+    }
+}
+
+extend Captures {
+    /// Number of groups including group 0 (the whole match).
+    pub fn len(&self) -> usize {
+        self.offsets.len() / 2
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offsets.len() == 0
+    }
+
+    /// Byte span of group `index`, or `None` if the group did not participate.
+    pub fn span(&self, index: usize) -> Option<Match> {
+        let base = index * 2;
+        if base + 1 >= self.offsets.len() {
+            return Option::None;
+        }
+        let s = self.offsets[base];
+        let e = self.offsets[base + 1];
+        if s < 0 || e < 0 || e < s {
+            return Option::None;
+        }
+        Option::Some(Match {
+            start: s as usize,
+            end: e as usize,
+        })
+    }
+
+    /// Copy group `index` out of `text`, or `None` if it did not participate.
+    pub fn group(&self, index: usize, text: &str) -> Option<String> {
+        let maybe = self.span(index);
+        if maybe.is_none() {
+            return Option::None;
+        }
+        let m = maybe.unwrap();
+        Option::Some(text.substring(m.start, m.end))
+    }
+}
+
+fn expand_replacement(caps: &Captures, text: &str, template: &str) -> String {
+    let mut out = String::new();
+    let len = template.len();
+    let mut i: usize = 0;
+    while i < len {
+        let b = template.byte_at(i);
+        if b == 36 {
+            if i + 1 < len {
+                let next = template.byte_at(i + 1);
+                if next == 36 {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                if next >= 48 && next <= 57 {
+                    let idx = (next - 48) as usize;
+                    let g = caps.group(idx, text);
+                    if g.is_some() {
+                        let value = g.unwrap();
+                        out.push_str(value.as_str());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if next == 123 {
+                    let mut j = i + 2;
+                    let mut num: usize = 0;
+                    let mut digits: usize = 0;
+                    while j < len {
+                        let d = template.byte_at(j);
+                        if d >= 48 && d <= 57 {
+                            num = num * 10 + (d - 48) as usize;
+                            digits += 1;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if digits > 0 && j < len && template.byte_at(j) == 125 {
+                        let g = caps.group(num, text);
+                        if g.is_some() {
+                            let value = g.unwrap();
+                            out.push_str(value.as_str());
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('$');
+            i += 1;
+        } else if b < 128 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let bu = b as u32;
+            let mut width: usize = 1;
+            if (bu & 0xE0u32) == 0xC0u32 {
+                width = 2;
+            } else if (bu & 0xF0u32) == 0xE0u32 {
+                width = 3;
+            } else if (bu & 0xF8u32) == 0xF0u32 {
+                width = 4;
+            }
+            let mut end = i + width;
+            if end > len {
+                end = len;
+            }
+            out.push_str(template.slice(i, end));
+            i = end;
+        }
+    }
+    out
+}
+
+fn is_regex_meta(b: u8) -> bool {
+    if b == 46 { return true; }
+    if b == 94 { return true; }
+    if b == 36 { return true; }
+    if b == 42 { return true; }
+    if b == 43 { return true; }
+    if b == 63 { return true; }
+    if b == 40 { return true; }
+    if b == 41 { return true; }
+    if b == 91 { return true; }
+    if b == 93 { return true; }
+    if b == 123 { return true; }
+    if b == 125 { return true; }
+    if b == 124 { return true; }
+    if b == 92 { return true; }
+    if b == 45 { return true; }
+    false
+}
+
+/// Escape regex metacharacters in `text` so it matches literally.
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    let count = text.char_len();
+    let mut i = 0;
+    while i < count {
+        let cp = text.char_at(i);
+        let c = cp as u32;
+        if c < 128 {
+            let b = c as u8;
+            if is_regex_meta(b) {
+                out.push('\\');
+            }
+            out.push(b as char);
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out
+}

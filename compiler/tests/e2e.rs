@@ -3849,3 +3849,124 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn regex_matching_captures_and_replacement() {
+    let files = &[(
+        "root.fe",
+        r#"use std::regex::{Regex, CASE_INSENSITIVE, DOTALL, MULTILINE};
+
+fn main() {
+    let re = Regex::new("\\d+").unwrap();
+    when re.find("abc123def45") {
+        Option::Some(m) => println!("find={} {} [{}]", m.start, m.end, m.text("abc123def45")),
+        Option::None => println!("find=none"),
+    }
+    let matches = re.find_all("abc123def45");
+    print!("all=");
+    for m in &matches {
+        print!("[{}]", m.text("abc123def45"));
+    }
+    println!(" count={}", re.count("abc123def45"));
+
+    let pair = Regex::new("(\\w+)=(\\w+)").unwrap();
+    let caps = pair.captures("key=value rest").unwrap();
+    println!("c0={} c1={} c2={} total={}", caps.group(0, "key=value rest").unwrap(), caps.group(1, "key=value rest").unwrap(), caps.group(2, "key=value rest").unwrap(), caps.len());
+    let span1 = caps.span(1).unwrap();
+    println!("span1={}..{}", span1.start, span1.end);
+
+    let lines = Regex::with_flags("^(foo|bar)$", MULTILINE).unwrap();
+    let lm = lines.find_all("x\nfoo\nbar");
+    print!("lines=");
+    for m in &lm {
+        print!("[{}]", m.text("x\nfoo\nbar"));
+    }
+    println!("");
+
+    let greedy = Regex::new("a+").unwrap();
+    let lazy = Regex::new("a+?").unwrap();
+    println!("greedy={} lazy={}", greedy.find("aaaa").unwrap().text("aaaa"), lazy.find("aaaa").unwrap().text("aaaa"));
+    let bounded = Regex::new("a{2,3}").unwrap();
+    let bounded_lazy = Regex::new("a{2,3}?").unwrap();
+    println!("bounded={} bounded_lazy={}", bounded.find("aaaaa").unwrap().text("aaaaa"), bounded_lazy.find("aaaaa").unwrap().text("aaaaa"));
+    let cls = Regex::new("[a-c]+").unwrap();
+    println!("cls={}", cls.find("xxabcabzz").unwrap().text("xxabcabzz"));
+    let neg = Regex::new("[^0-9]+").unwrap();
+    println!("neg={}", neg.find("12abc34").unwrap().text("12abc34"));
+
+    let ci = Regex::with_flags("hello", CASE_INSENSITIVE).unwrap();
+    println!("ci={}", ci.find("say HELLO!").unwrap().text("say HELLO!"));
+    let dotall = Regex::new("a.b").unwrap();
+    let dotall2 = Regex::with_flags("a.b", DOTALL).unwrap();
+    println!("dot={} dotall={}", dotall.is_match("a\nb"), dotall2.is_match("a\nb"));
+
+    let back = Regex::new("(\\w)\\1").unwrap();
+    let bm = back.find("abccde").unwrap();
+    println!("back={} g1={}", bm.text("abccde"), back.captures("abccde").unwrap().group(1, "abccde").unwrap());
+
+    let swap = Regex::new("(\\w+)-(\\w+)").unwrap();
+    println!("replace={}", swap.replace("foo-bar baz-qux", "$2:$1").as_str());
+    println!("replace_all={}", swap.replace_all("foo-bar baz-qux", "$2:$1").as_str());
+    let single = Regex::new("a").unwrap();
+    println!("dollar={}", single.replace_all("aa", "[$0$$]").as_str());
+
+    let sep = Regex::new("\\s*,\\s*").unwrap();
+    let parts = sep.split("a, b ,c");
+    print!("split=");
+    for part in &parts {
+        print!("<{}>", part.as_str());
+    }
+    println!("");
+
+    let escaped = std::regex::escape("a.b*c");
+    println!("escaped={}", escaped.as_str());
+    let lit = Regex::new(escaped.as_str()).unwrap();
+    println!("lit={} {}", lit.is_match("a.b*c"), lit.is_match("axb*c"));
+
+    when Regex::new("(") {
+        Result::Ok(_) => println!("bad=ok"),
+        Result::Err(_) => println!("bad=err"),
+    }
+    when Regex::new("\\1") {
+        Result::Ok(_) => println!("badref=ok"),
+        Result::Err(_) => println!("badref=err"),
+    }
+
+    let uni = Regex::new("é+").unwrap();
+    let um = uni.find("caféé").unwrap();
+    println!("uni={} {} len={}", um.text("caféé"), um.start, um.len());
+    let dots = Regex::new("..").unwrap();
+    let dm = dots.find("aéb").unwrap();
+    println!("dots={} len={}", dm.text("aéb"), dm.len());
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "regex_basic",
+        files,
+        &[
+            "find=3 6 [123]",
+            "all=[123][45] count=2",
+            "c0=key=value c1=key c2=value total=3",
+            "span1=0..3",
+            "lines=[foo][bar]",
+            "greedy=aaaa lazy=a",
+            "bounded=aaa bounded_lazy=aa",
+            "cls=abcab",
+            "neg=abc",
+            "ci=HELLO",
+            "dot=false dotall=true",
+            "back=cc g1=c",
+            "replace=bar:foo baz-qux",
+            "replace_all=bar:foo qux:baz",
+            "dollar=[a$][a$]",
+            "split=<a><b><c>",
+            "escaped=a\\.b\\*c",
+            "lit=true false",
+            "bad=err",
+            "badref=err",
+            "uni=éé 3 len=4",
+            "dots=aé len=3",
+        ],
+    );
+}

@@ -101,6 +101,7 @@ pub fn load_project_with_overrides(
         ("math", include_str!("../../std/math.fe")),
         ("async", include_str!("../../std/async.fe")),
         ("crypto", include_str!("../../std/crypto.fe")),
+        ("regex", include_str!("../../std/regex.fe")),
     ];
     let base_dir = root_file
         .parent()
