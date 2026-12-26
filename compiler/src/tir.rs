@@ -27,6 +27,9 @@ pub struct Program {
     pub custom_drops: HashMap<String, String>,
     /// Native libraries requested with `@link("...")`.
     pub links: Vec<String>,
+    /// External C source files attached with `@impl("...")`.
+    #[serde(default)]
+    pub c_impls: Vec<String>,
     /// Closure environments generated for capturing/anonymous functions.
     #[serde(default)]
     pub closures: Vec<TClosure>,

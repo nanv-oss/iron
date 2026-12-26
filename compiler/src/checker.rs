@@ -13,6 +13,7 @@ use crate::tir::{
 use crate::token::{Span, Token, TokenKind};
 use crate::types::{FloatTy, IntTy, Ty};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path as FsPath, PathBuf};
 
 pub fn check(tree: &ModuleTree) -> Result<tir::Program> {
     let (program, diag, _info) = check_detailed(tree);
@@ -734,6 +735,39 @@ impl Checker {
                         if !self.program.links.contains(lib) {
                             self.program.links.push(lib.clone());
                         }
+                    }
+                }
+                "impl" => {
+                    if !matches!(&item.kind, ItemKind::ExternBlock(_)) {
+                        return Err(Diagnostic::error(
+                            "`@impl` can only be applied to an `extern` block",
+                            attr.span,
+                        ));
+                    }
+                    if attr.args.len() != 1 {
+                        return Err(Diagnostic::error(
+                            "`@impl` expects exactly one string path argument, e.g. `@impl(\"file.c\")`",
+                            attr.span,
+                        ));
+                    }
+                    let raw = match &attr.args[0] {
+                        AttrArg::Str(value) => value.clone(),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "`@impl` expects a string path argument, e.g. `@impl(\"file.c\")`",
+                                attr.span,
+                            ))
+                        }
+                    };
+                    if raw.trim().is_empty() {
+                        return Err(Diagnostic::error(
+                            "`@impl` path cannot be empty",
+                            attr.span,
+                        ));
+                    }
+                    let resolved = self.resolve_c_impl_path(&raw, module, attr.span)?;
+                    if !self.program.c_impls.contains(&resolved) {
+                        self.program.c_impls.push(resolved);
                     }
                 }
                 _ => {}
@@ -4018,6 +4052,72 @@ impl Checker {
             }
             None => self.unit_for_module(&[]),
         }
+    }
+
+    fn resolve_c_impl_path(
+        &self,
+        raw: &str,
+        module: &[String],
+        span: Span,
+    ) -> Result<String> {
+        let raw_path = FsPath::new(raw);
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if raw_path.is_absolute() {
+            candidates.push(raw_path.to_path_buf());
+        } else {
+            if let Some(file) = self.module_files.get(&mod_key(module)) {
+                candidates.push(
+                    FsPath::new(file)
+                        .parent()
+                        .unwrap_or_else(|| FsPath::new("."))
+                        .join(raw_path),
+                );
+            }
+            if let Some(root_file) = self.module_files.get("") {
+                let root_candidate = FsPath::new(root_file)
+                    .parent()
+                    .unwrap_or_else(|| FsPath::new("."))
+                    .join(raw_path);
+                if !candidates.contains(&root_candidate) {
+                    candidates.push(root_candidate);
+                }
+            }
+            if candidates.is_empty() {
+                candidates.push(raw_path.to_path_buf());
+            }
+        }
+        let mut saw_non_file = false;
+        for candidate in candidates {
+            if !candidate.exists() {
+                continue;
+            }
+            if !candidate.is_file() {
+                saw_non_file = true;
+                continue;
+            }
+            let canonical = candidate.canonicalize().map_err(|_| {
+                Diagnostic::error(format!("`@impl` C file `{}` was not found", raw), span)
+            })?;
+            let text = canonical.to_string_lossy();
+            let cleaned: PathBuf = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{}", rest))
+            } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                PathBuf::from(text.as_ref())
+            };
+            return Ok(cleaned.to_string_lossy().to_string());
+        }
+        if saw_non_file {
+            return Err(Diagnostic::error(
+                format!("`@impl` path `{}` is not a file", raw),
+                span,
+            ));
+        }
+        Err(Diagnostic::error(
+            format!("`@impl` C file `{}` was not found", raw),
+            span,
+        ))
     }
 
     fn current_semantic_module(&self) -> Vec<String> {

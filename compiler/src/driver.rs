@@ -611,13 +611,6 @@ fn build(options: Options) -> Result<i32, String> {
                 &format!("Compile \"{}\" (cache hit)", unit.display),
             );
         }
-        if options.check_only && !options.emit_ir {
-            new_cache.save(&cache_path)?;
-            ui.finish(src_prefix, true);
-            println!();
-            println!("Check successful.");
-            return Ok(0);
-        }
         program = ir::merge(units.clone());
         ir::optimize_for_build(&mut program, options.test_mode);
     } else {
@@ -719,6 +712,20 @@ fn build(options: Options) -> Result<i32, String> {
         );
     }
 
+    let c_impl_sources: Vec<PathBuf> = program
+        .c_impls
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    for path in &c_impl_sources {
+        if !path.is_file() {
+            return Err(format!(
+                "error: `@impl` C file `{}` was not found",
+                path.display()
+            ));
+        }
+    }
+
     if options.check_only {
         new_cache.save(&cache_path)?;
         ui.finish(src_prefix, true);
@@ -726,6 +733,27 @@ fn build(options: Options) -> Result<i32, String> {
         println!("Check successful.");
         return Ok(0);
     }
+
+    let mut impl_changed = false;
+    let mut seen_impl_keys = std::collections::HashSet::new();
+    for path in &c_impl_sources {
+        let h = hash_file(path)?;
+        let key = manifest_key("impl", &path.display().to_string());
+        if old_cache.file_changed(&key, &h) {
+            impl_changed = true;
+        }
+        seen_impl_keys.insert(key.clone());
+        new_cache.set(key, h);
+    }
+    for key in old_cache.files.keys() {
+        if key.starts_with("impl:") && !seen_impl_keys.contains(key) {
+            impl_changed = true;
+            break;
+        }
+    }
+    new_cache.files.retain(|k, _| {
+        !k.starts_with("impl:") || seen_impl_keys.contains(k)
+    });
 
     let c_manifest_key = manifest_key("c", &c_path.display().to_string());
     let mut c_changed = config_changed || runtime_changed || !units_loaded_from_cache;
@@ -778,7 +806,7 @@ fn build(options: Options) -> Result<i32, String> {
             .output
             .clone()
             .unwrap_or_else(|| root_dir.join(library_output_name(&stem, kind)));
-        let needs_build = c_changed || runtime_changed || config_changed || !built_lib.exists();
+        let needs_build = c_changed || runtime_changed || config_changed || impl_changed || !built_lib.exists();
         if needs_build {
             ui.step(
                 src_prefix,
@@ -797,6 +825,7 @@ fn build(options: Options) -> Result<i32, String> {
                 &runtime,
                 &options,
                 &program.links,
+                &c_impl_sources,
                 kind,
             )?;
         } else {
@@ -917,7 +946,7 @@ fn build(options: Options) -> Result<i32, String> {
             root_dir.join(format!("{}.{}", stem, exe_suffix))
         }
     });
-    let needs_link = c_changed || runtime_changed || config_changed || !built_exe.exists();
+    let needs_link = c_changed || runtime_changed || config_changed || impl_changed || !built_exe.exists();
     if needs_link {
         ui.step(
             src_prefix,
@@ -925,7 +954,15 @@ fn build(options: Options) -> Result<i32, String> {
             StepState::Done,
             &format!("Compile \"{}\"", c_display),
         );
-        compile_c(&c_path, &built_exe, &build_dir, &runtime, &options, &program.links)?;
+        compile_c(
+            &c_path,
+            &built_exe,
+            &build_dir,
+            &runtime,
+            &options,
+            &program.links,
+            &c_impl_sources,
+        )?;
     } else {
         ui.step(
             src_prefix,
@@ -1164,6 +1201,118 @@ fn library_output_name(stem: &str, kind: LibraryKind) -> String {
     }
 }
 
+fn impl_object_path(build_dir: &Path, src: &Path) -> PathBuf {
+    let dir = build_dir.join("c_impl_objects");
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("impl");
+    let sanitized: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let hash = ir::hash_bytes(src.to_string_lossy().as_bytes());
+    let ext = if cfg!(windows) { "obj" } else { "o" };
+    dir.join(format!("{}_{}.{}", sanitized, &hash[..12], ext))
+}
+
+fn compile_impl_cc(
+    cc: &str,
+    src: &Path,
+    obj: &Path,
+    runtime: &Path,
+    options: &Options,
+    lto: bool,
+    debug_info: bool,
+    pic: bool,
+) -> Result<(), String> {
+    if let Some(parent) = obj.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("error: could not create `{}`: {}", parent.display(), e))?;
+        }
+    }
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=c17");
+    cmd.arg(if options.release { "-O3" } else { "-O0" });
+    cmd.arg("-Wall");
+    if lto && options.release {
+        cmd.arg("-flto");
+    }
+    if debug_info && !options.release {
+        cmd.arg("-g");
+    }
+    if pic {
+        cmd.arg("-fPIC");
+    }
+    cmd.arg("-I").arg(runtime.join("include"));
+    if options.leak_check {
+        cmd.arg("-DIRON_TRACK_ALLOC");
+    }
+    cmd.arg("-c").arg(src).arg("-o").arg(obj);
+    let status = cmd
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| format!("error: could not invoke `{}`: {}", cc, e))?;
+    if success(&status) {
+        Ok(())
+    } else {
+        Err("error: the C compiler failed".to_string())
+    }
+}
+
+fn compile_impl_msvc(
+    msvc: &Msvc,
+    src: &Path,
+    obj: &Path,
+    runtime: &Path,
+    options: &Options,
+    lto: bool,
+) -> Result<(), String> {
+    if let Some(parent) = obj.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("error: could not create `{}`: {}", parent.display(), e))?;
+        }
+    }
+    let mut cl: Vec<String> = vec![
+        quote(&msvc.cl.to_string_lossy()),
+        "/nologo".into(),
+        "/std:c17".into(),
+        "/utf-8".into(),
+        "/W3".into(),
+        if options.release { "/O2".into() } else { "/Od".into() },
+        format!("/I{}", quote(&runtime.join("include").to_string_lossy())),
+    ];
+    if lto && options.release {
+        cl.push("/GL".into());
+    }
+    if options.leak_check {
+        cl.push("/DIRON_TRACK_ALLOC".into());
+    }
+    cl.push("/c".into());
+    cl.push(quote(&src.to_string_lossy()));
+    cl.push(format!("/Fo:{}", quote(&obj.to_string_lossy())));
+    let bat = obj.with_extension("bat");
+    let script = format!(
+        "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b 1\r\n{}\r\nif errorlevel 1 exit /b 1\r\n",
+        msvc.vcvars.display(),
+        cl.join(" ")
+    );
+    fs::write(&bat, script)
+        .map_err(|e| format!("error: could not write compiler script: {}", e))?;
+    let status = Command::new("cmd")
+        .args(["/C", &bat.to_string_lossy()])
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| format!("error: could not invoke MSVC: {}", e))?;
+    if success(&status) {
+        Ok(())
+    } else {
+        Err("error: the C compiler failed".to_string())
+    }
+}
+
 fn compile_library(
     c_path: &Path,
     out_path: &Path,
@@ -1171,23 +1320,24 @@ fn compile_library(
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
     kind: LibraryKind,
 ) -> Result<(), String> {
     if let Ok(cc) = std::env::var("IRON_CC") {
         return compile_library_cc(
-            &cc, c_path, out_path, build_dir, runtime, options, links, kind,
+            &cc, c_path, out_path, build_dir, runtime, options, links, impl_sources, kind,
         );
     }
     if cfg!(windows) {
         let msvc = find_msvc()?;
         return compile_library_msvc(
-            &msvc, c_path, out_path, build_dir, runtime, options, links, kind,
+            &msvc, c_path, out_path, build_dir, runtime, options, links, impl_sources, kind,
         );
     }
     for cc in ["cc", "clang", "gcc"] {
         if which(cc) {
             return compile_library_cc(
-                cc, c_path, out_path, build_dir, runtime, options, links, kind,
+                cc, c_path, out_path, build_dir, runtime, options, links, impl_sources, kind,
             );
         }
     }
@@ -1202,6 +1352,7 @@ fn compile_library_cc(
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
     kind: LibraryKind,
 ) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
@@ -1241,6 +1392,11 @@ fn compile_library_cc(
         if !success(&status) {
             return Err("error: the C compiler failed".to_string());
         }
+        objects_out.push(obj);
+    }
+    for src in impl_sources {
+        let obj = impl_object_path(build_dir, src);
+        compile_impl_cc(cc, src, &obj, runtime, options, false, false, true)?;
         objects_out.push(obj);
     }
     match kind {
@@ -1303,6 +1459,7 @@ fn compile_library_msvc(
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
     kind: LibraryKind,
 ) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
@@ -1328,6 +1485,12 @@ fn compile_library_msvc(
     if options.leak_check {
         cl.push("/DIRON_TRACK_ALLOC".into());
     }
+    let mut impl_objects: Vec<PathBuf> = Vec::new();
+    for src in impl_sources {
+        let obj = impl_object_path(build_dir, src);
+        compile_impl_msvc(msvc, src, &obj, runtime, options, false)?;
+        impl_objects.push(obj);
+    }
     match kind {
         LibraryKind::Static => {
             cl.push("/c".into());
@@ -1351,6 +1514,7 @@ fn compile_library_msvc(
                         .unwrap_or_else(|| "source".to_string())
                 )));
             }
+            obj_paths.extend(impl_objects.iter().cloned());
             let mut lib_cmd = format!("lib /nologo /OUT:{}", quote(&out_path.to_string_lossy()));
             for obj in &obj_paths {
                 lib_cmd.push(' ');
@@ -1382,6 +1546,9 @@ fn compile_library_msvc(
             cl.push(quote(&c_path.to_string_lossy()));
             for src in &runtime_srcs {
                 cl.push(quote(&src.to_string_lossy()));
+            }
+            for obj in &impl_objects {
+                cl.push(quote(&obj.to_string_lossy()));
             }
             for lib in links.iter().chain(options.link_libs.iter()) {
                 if lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") {
@@ -1523,17 +1690,47 @@ fn compile_c(
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
 ) -> Result<(), String> {
     if let Ok(cc) = std::env::var("IRON_CC") {
-        return compile_with_cc(&cc, c_path, exe_path, runtime, options, links, !cfg!(windows));
+        return compile_with_cc(
+            &cc,
+            c_path,
+            exe_path,
+            build_dir,
+            runtime,
+            options,
+            links,
+            impl_sources,
+            !cfg!(windows),
+        );
     }
     if cfg!(windows) {
         let cl = find_msvc()?;
-        return compile_with_msvc(&cl, c_path, exe_path, build_dir, runtime, options, links);
+        return compile_with_msvc(
+            &cl,
+            c_path,
+            exe_path,
+            build_dir,
+            runtime,
+            options,
+            links,
+            impl_sources,
+        );
     }
     for cc in ["cc", "clang", "gcc"] {
         if which(cc) {
-            return compile_with_cc(cc, c_path, exe_path, runtime, options, links, true);
+            return compile_with_cc(
+                cc,
+                c_path,
+                exe_path,
+                build_dir,
+                runtime,
+                options,
+                links,
+                impl_sources,
+                true,
+            );
         }
     }
     Err("error: no C compiler found; install clang/gcc or set IRON_CC".to_string())
@@ -1543,11 +1740,28 @@ fn compile_with_cc(
     cc: &str,
     c_path: &Path,
     exe_path: &Path,
+    build_dir: &Path,
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
     add_math: bool,
 ) -> Result<(), String> {
+    let mut impl_objects: Vec<PathBuf> = Vec::new();
+    for src in impl_sources {
+        let obj = impl_object_path(build_dir, src);
+        compile_impl_cc(
+            cc,
+            src,
+            &obj,
+            runtime,
+            options,
+            options.release,
+            !options.release,
+            false,
+        )?;
+        impl_objects.push(obj);
+    }
     let mut cmd = Command::new(cc);
     cmd.arg("-std=c17");
     cmd.arg(if options.release { "-O3" } else { "-O0" });
@@ -1570,6 +1784,9 @@ fn compile_with_cc(
     runtime_sources.sort();
     for src in runtime_sources {
         cmd.arg(src);
+    }
+    for obj in &impl_objects {
+        cmd.arg(obj);
     }
     cmd.arg("-o").arg(exe_path);
     for lib in links {
@@ -1659,10 +1876,17 @@ fn compile_with_msvc(
     runtime: &Path,
     options: &Options,
     links: &[String],
+    impl_sources: &[PathBuf],
 ) -> Result<(), String> {
     let objects = build_dir.join("objects");
     std::fs::create_dir_all(&objects)
         .map_err(|e| format!("error: could not create object directory: {}", e))?;
+    let mut impl_objects: Vec<PathBuf> = Vec::new();
+    for src in impl_sources {
+        let obj = impl_object_path(build_dir, src);
+        compile_impl_msvc(msvc, src, &obj, runtime, options, options.release)?;
+        impl_objects.push(obj);
+    }
     let mut cl: Vec<String> = vec![
         quote(&msvc.cl.to_string_lossy()),
         "/nologo".into(),
@@ -1680,6 +1904,9 @@ fn compile_with_msvc(
     runtime_sources.sort();
     for src in runtime_sources {
         cl.push(quote(&src.to_string_lossy()));
+    }
+    for obj in &impl_objects {
+        cl.push(quote(&obj.to_string_lossy()));
     }
     for lib in links.iter().chain(options.link_libs.iter()) {
         if lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") {

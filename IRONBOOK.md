@@ -745,6 +745,7 @@ fn platform_entry() {}
 | --- | --- |
 | `@test` | Marks a test function for `ironc test` |
 | `@link("lib")` | Links a native library (same as `-l`) |
+| `@impl("file.c")` | Attaches an external C source file to an `extern "C"` block; compiled and linked automatically (searched relative to the declaring Iron file, then relative to the root file) |
 | `@no_mangle` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
 | `@derive(...)` | Generates built-in derive support (`Debug`, `Clone`, `Default`, `PartialEq`, `Eq`, `Hash`) |
 | `@repr(C)`, `@repr(packed)` | Parsed; structs already use C layout, packing is not implemented |
@@ -1309,6 +1310,47 @@ C type aliases: `c_char`/`c_schar` → `int8_t`, `c_uchar` → `uint8_t`, `c_sho
 Unix), `c_longlong`/`c_ulonglong` → 64-bit, `c_float`/`c_double`, `c_size_t` → `size_t`,
 `c_ssize_t` → `ptrdiff_t`, `c_void` only behind pointers. `*const T` → `const T*`, `*mut T` →
 `T*`, `&T`/`&mut T` → `T*`.
+
+### Attaching C source files with `@impl`
+
+An `extern "C"` block can carry one or more `@impl("path.c")` attributes to compile and link
+C source files stored alongside the Iron project:
+
+```rust
+@impl("native/square.c")
+extern "C" {
+    fn native_square(value: i32) -> i32;
+}
+
+fn main() {
+    println!("{}", native_square(7));
+}
+```
+
+`native/square.c`:
+
+```c
+#include "ironrt.h"
+
+int32_t native_square(int32_t value) {
+    return value * value;
+}
+```
+
+- Relative paths are searched first relative to the Iron source file containing the `extern`
+  block, then relative to the root file's directory; absolute paths are used as-is. Missing
+  paths or non-files are compile errors.
+- Multiple `@impl` attributes may be attached to the same block; duplicate paths are compiled
+  once.
+- Attached C files are compiled by the same C toolchain and with the same optimization/debug
+  and `--leak-check` settings as generated C, with `runtime/include` on the include path so
+  `#include "ironrt.h"` works. Their objects are linked into executables, static libraries and
+  shared libraries.
+- Combine `@impl` with `@link("lib")` (or `-l`) when the attached C code calls functions from
+  a native library, for example `@link("m")` on Unix-like systems for math library calls.
+- C file contents are fingerprinted in the build cache, so changing an attached C file triggers
+  a rebuild/relink. `--emit-obj` emits only the generated Iron object and does not include
+  attached C files.
 
 ## 4.2 C string literals
 
@@ -2328,7 +2370,9 @@ the checker, merges and optimizes the IR, optionally emits optimized TIR, genera
 the C toolchain (MSVC located via `vswhere` with a generated `compile.bat` calling
 `vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object/library
 to its final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps
-and per-file cache hits/misses. `@link`/`-l`/`-L` are forwarded. `--emit-obj` compiles
+and per-file cache hits/misses. `@link`/`-l`/`-L` are forwarded; `@impl` C files are
+fingerprinted, compiled to separate objects (including for libraries) and linked alongside
+generated/runtime C. `--emit-obj` compiles
 generated C only to an object (no `main`, no runtime). `--library static|shared` builds an
 archive or shared library with the runtime compiled in (`cl /LD`/`lib` on MSVC, `cc -shared`
 and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
@@ -2361,7 +2405,9 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 - Control flow: `defer` actions run in LIFO order at function/closure exit (including early
   returns), with deferred actions in functions and closures.
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
-  `...` functions, `extern "C" fn` exports (`@no_mangle` disables mangling only), `--emit-obj` verified
+  `...` functions, `extern "C" fn` exports (`@no_mangle` disables mangling only),
+  `@impl("file.c")` attached C source compilation/linking (current-file then root-file
+  relative search, cache fingerprints, executables and libraries), `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, `ironfmt` source
   formatter, `ironlsp`/`ironc --lsp` standard LSP adapter, benchmarks, analyzer server

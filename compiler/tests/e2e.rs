@@ -4438,3 +4438,328 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn c_impl_attaches_and_compiles_c_files() {
+    expect_run_leak_check(
+        "c_impl_basic",
+        &[
+            (
+                "root.fe",
+                r#"@impl("helper.c")
+@impl("extra.c")
+extern "C" {
+    fn iron_impl_add(a: i32, b: i32) -> i32;
+    fn iron_impl_message() -> String;
+    fn iron_impl_triple(x: i32) -> i32;
+}
+
+fn main() {
+    println!("sum={}", iron_impl_add(20, 22));
+    let msg = iron_impl_message();
+    println!("msg={}", msg.as_str());
+    println!("triple={}", iron_impl_triple(14));
+}
+"#,
+            ),
+            (
+                "helper.c",
+                r#"#include "ironrt.h"
+
+int32_t iron_impl_add(int32_t a, int32_t b) {
+    return a + b;
+}
+
+IronString iron_impl_message(void) {
+    return iron_string_from_cstr("hello from C");
+}
+"#,
+            ),
+            (
+                "extra.c",
+                r#"#include <stdint.h>
+
+int32_t iron_impl_triple(int32_t x) {
+    return x * 3;
+}
+"#,
+            ),
+        ],
+        &["sum=42", "msg=hello from C", "triple=42"],
+    );
+}
+
+#[test]
+fn c_impl_combines_with_link_attribute() {
+    let dep_c = if cfg!(windows) {
+        r#"#include <windows.h>
+
+int iron_impl_dep(void) {
+    return GetCurrentProcessId() != 0 ? 7 : 0;
+}
+"#
+    } else {
+        r#"#include <math.h>
+
+int iron_impl_dep(void) {
+    return (int)sqrt(9.0);
+}
+"#
+    };
+    let link_attr = if cfg!(windows) {
+        "@link(\"kernel32\")"
+    } else {
+        "@link(\"m\")"
+    };
+    let expected = if cfg!(windows) { "dep=7" } else { "dep=3" };
+    let root = format!(
+        r#"@impl("dep.c")
+{link_attr}
+extern "C" {{
+    fn iron_impl_dep() -> i32;
+}}
+
+fn main() {{
+    println!("dep={{}}", iron_impl_dep());
+}}
+"#
+    );
+    expect_run_leak_check(
+        "c_impl_link",
+        &[("root.fe", root.as_str()), ("dep.c", dep_c)],
+        &[expected],
+    );
+}
+
+#[test]
+fn c_impl_resolves_relative_to_module_file() {
+    expect_run_leak_check(
+        "c_impl_module",
+        &[
+            (
+                "root.fe",
+                r#"mod inner;
+
+fn main() {
+    println!("inner={}", inner::value());
+}
+"#,
+            ),
+            (
+                "inner/mod.fe",
+                r#"@impl("helper.c")
+extern "C" {
+    fn inner_value() -> i32;
+}
+
+pub fn value() -> i32 {
+    inner_value()
+}
+"#,
+            ),
+            (
+                "inner/helper.c",
+                r#"#include <stdint.h>
+
+int32_t inner_value(void) {
+    return 99;
+}
+"#,
+            ),
+            (
+                "helper.c",
+                r#"#include <stdint.h>
+
+int32_t inner_value(void) {
+    return 11;
+}
+"#,
+            ),
+        ],
+        &["inner=99"],
+    );
+}
+
+#[test]
+fn c_impl_falls_back_to_root_file_directory() {
+    expect_run_leak_check(
+        "c_impl_root_fallback",
+        &[
+            (
+                "root.fe",
+                r#"mod inner;
+
+fn main() {
+    println!("fallback={}", inner::value());
+}
+"#,
+            ),
+            (
+                "inner/mod.fe",
+                r#"@impl("root_helper.c")
+extern "C" {
+    fn root_helper_value() -> i32;
+}
+
+pub fn value() -> i32 {
+    root_helper_value()
+}
+"#,
+            ),
+            (
+                "root_helper.c",
+                r#"#include <stdint.h>
+
+int32_t root_helper_value(void) {
+    return 77;
+}
+"#,
+            ),
+        ],
+        &["fallback=77"],
+    );
+}
+
+#[test]
+fn c_impl_rebuilds_when_c_file_changes() {
+    if !c_compiler_available() {
+        eprintln!("skipping `c_impl_rebuilds_when_c_file_changes`: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "c_impl_rebuild",
+        &[
+            (
+                "root.fe",
+                r#"@impl("helper.c")
+extern "C" {
+    fn c_impl_value() -> i32;
+}
+
+fn main() {
+    println!("value={}", c_impl_value());
+}
+"#,
+            ),
+            (
+                "helper.c",
+                r#"#include <stdint.h>
+
+int32_t c_impl_value(void) {
+    return 1;
+}
+"#,
+            ),
+        ],
+    );
+    let first = ironc(&dir, &["root.fe", "--run"]);
+    assert!(
+        first.status.success() && stdout(&first).contains("value=1"),
+        "first build failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&first),
+        stderr(&first)
+    );
+    std::fs::write(
+        dir.join("helper.c"),
+        "#include <stdint.h>\n\nint32_t c_impl_value(void) {\n    return 2;\n}\n",
+    )
+    .unwrap();
+    let second = ironc(&dir, &["root.fe", "--run"]);
+    assert!(
+        second.status.success() && stdout(&second).contains("value=2"),
+        "rebuild after C change failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&second),
+        stderr(&second)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_impl_attribute_errors() {
+    expect_error(
+        "c_impl_on_fn",
+        &[(
+            "root.fe",
+            "@impl(\"helper.c\")\nfn helper() {}\nfn main() {}\n",
+        )],
+        "`@impl` can only be applied to an `extern` block",
+    );
+    expect_error(
+        "c_impl_missing",
+        &[(
+            "root.fe",
+            "@impl(\"missing.c\")\nextern \"C\" {\n    fn missing_fn();\n}\nfn main() {}\n",
+        )],
+        "`@impl` C file `missing.c` was not found",
+    );
+    expect_error(
+        "c_impl_args",
+        &[(
+            "root.fe",
+            "@impl(\"a.c\", \"b.c\")\nextern \"C\" {\n    fn some_fn();\n}\nfn main() {}\n",
+        )],
+        "`@impl` expects exactly one string path argument",
+    );
+}
+
+#[test]
+fn c_impl_builds_static_and_shared_libraries() {
+    if !c_compiler_available() {
+        eprintln!("skipping `c_impl_builds_static_and_shared_libraries`: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "c_impl_lib",
+        &[
+            (
+                "lib.fe",
+                r#"@impl("impl.c")
+extern "C" {
+    fn impl_helper(x: i32) -> i32;
+}
+
+extern "C" fn exposed(x: c_int) -> c_int {
+    impl_helper(x)
+}
+"#,
+            ),
+            (
+                "impl.c",
+                r#"int impl_helper(int x) {
+    return x + 5;
+}
+"#,
+            ),
+        ],
+    );
+    for kind in ["static", "shared"] {
+        let output = ironc(&dir, &["lib.fe", "--library", kind]);
+        assert!(
+            output.status.success(),
+            "c_impl library `{}` failed\nstdout:\n{}\nstderr:\n{}",
+            kind,
+            stdout(&output),
+            stderr(&output)
+        );
+        let path = match kind {
+            "static" => {
+                if cfg!(windows) {
+                    dir.join("lib.lib")
+                } else {
+                    dir.join("liblib.a")
+                }
+            }
+            _ => {
+                if cfg!(windows) {
+                    dir.join("lib.dll")
+                } else if cfg!(target_os = "macos") {
+                    dir.join("liblib.dylib")
+                } else {
+                    dir.join("liblib.so")
+                }
+            }
+        };
+        assert!(path.is_file(), "missing {}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

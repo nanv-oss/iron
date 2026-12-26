@@ -140,6 +140,10 @@ impl Parser {
                 let token = self.bump();
                 Ok(Ident::new("async", token.span))
             }
+            TokenKind::KwImpl => {
+                let token = self.bump();
+                Ok(Ident::new("impl", token.span))
+            }
             other => self.error(format!("expected path segment, found {}", other.describe())),
         }
     }

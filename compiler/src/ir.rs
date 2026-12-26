@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Synthetic unit that carries program-wide metadata (links, trait tables,
 /// drop tables and derived type lists).
 pub const GLOBAL_UNIT: &str = "<global>";
-const CACHE_MAGIC: &str = "iron-ir-v6";
+const CACHE_MAGIC: &str = "iron-ir-v7";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IrUnit {
@@ -62,6 +62,7 @@ pub fn split(program: Program) -> Vec<IrUnit> {
         dyn_traits,
         custom_drops,
         links,
+        c_impls,
         closures,
     } = program;
 
@@ -112,6 +113,7 @@ pub fn split(program: Program) -> Vec<IrUnit> {
     global.dyn_traits = dyn_traits;
     global.custom_drops = custom_drops;
     global.links = links;
+    global.c_impls = c_impls;
     global.closures = closures;
 
     units
@@ -148,6 +150,11 @@ pub fn merge(mut units: Vec<IrUnit>) -> Program {
         for link in p.links {
             if !out.links.contains(&link) {
                 out.links.push(link);
+            }
+        }
+        for file in p.c_impls {
+            if !out.c_impls.contains(&file) {
+                out.c_impls.push(file);
             }
         }
     }
