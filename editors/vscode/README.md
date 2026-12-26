@@ -7,10 +7,10 @@ process.
 ## Features
 
 - **Syntax highlighting** - keywords, primitive/C/built-in types, user types, functions, macro
-  definitions (`macro name`) and macro calls, attributes (`@link`, `@no_mangle`,
-  `@volatile`, `@keep`, ...), line/doc/block comments, strings with format placeholders,
-  `c"..."` C strings, characters and lifetimes, numeric literals with bases and suffixes,
-  operators.
+  definitions (`macro name`) and macro calls, attributes (`@test`, `@link`, `@impl`,
+  `@no_mangle`, `@volatile`, `@keep`, ...), line/doc/block comments, strings with format
+  placeholders, `c"..."` C strings, characters and lifetimes, numeric literals with bases and
+  suffixes, operators.
 - **Hover** - inferred types for variables, parameters and pattern bindings; field types;
   function, method, trait-method, built-in and macro signatures (including user-defined
   macros) with short documentation.

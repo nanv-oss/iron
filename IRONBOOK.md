@@ -55,13 +55,13 @@ required for ordinary values.
 ## Requirements
 
 - Rust (stable) and Cargo to build the compiler.
-- A native C compiler: MSVC on Windows (auto-detected via `vswhere`), or `cc` / `clang` / `gcc`
-  (or set `IRON_CC`).
+- A native C compiler: MSVC on Windows (auto-detected via `vswhere`), or `cc` / `clang` /
+  `gcc`. Set `IRON_CC` to override compiler discovery.
 
 ## Build
 
 ```bash
-cargo build --release -p ironc
+cargo build --release --locked -p ironc
 ```
 
 This produces four binaries in `target/release`:
@@ -1681,14 +1681,17 @@ fn main() -> Result<(), String> {
 
 ```rust
 use std::crypto;
-use std::regex::Regex;
 use std::log;
+use std::regex::Regex;
 
-let digest = crypto::sha256_hex("hello".as_bytes().as_slice());
-let re = Regex::new("(\\w+)=(\\d+)").unwrap();
-let caps = re.captures("count=42").unwrap();
-log::set_timestamps(false);
-log::info("started");
+fn main() {
+    let digest = crypto::sha256_hex("hello".as_bytes().as_slice());
+    let re = Regex::new("(\\w+)=(\\d+)").unwrap();
+    let caps = re.captures("count=42").unwrap();
+    log::set_timestamps(false);
+    log::info("started");
+    println!("{} {}", digest.as_str(), caps.group(1, "count=42").unwrap().as_str());
+}
 ```
 
 Limitations and behavior notes:
@@ -1742,7 +1745,7 @@ ironc --lsp
 | `--emit-c` | Print the path of the generated C file |
 | `--emit-ir` | Write the optimized typed IR (`build/<mode>/generated/<stem>.tir`) |
 | `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
-| `--library <KIND>` | Build a `static` or `shared` library (no `main`; runtime included; Windows shared also installs an import `.lib`) |
+| `--library <KIND>` / `--lib <KIND>` | Build a `static` or `shared` library (no `main`; runtime included; Windows shared also installs an import `.lib`) |
 | `--leak-check` | Build runtime with allocation tracking (including `std::mem` blocks); report leaks and invalid/double frees at exit |
 | `-M, --module-path <DIR>` | Add a `mod name;` search directory (repeatable) |
 | `-l, --link-lib <NAME>` | Link a native library (repeatable) |
@@ -1750,7 +1753,7 @@ ironc --lsp
 | `--target <TRIPLE>` | Accepted for compatibility; native host compilation only |
 | `--jobs <N>` | Accepted for compatibility; compilation is single-process |
 | `--clean` | Remove `build/<mode>/` before building |
-| `--verbose` | Print extra build metadata after the progress tree |
+| `-v, --verbose` | Print extra build metadata after the progress tree |
 | `--analyze-server` | Start the newline-delimited analyzer JSON protocol server |
 | `--lsp` | Start the standard LSP adapter on stdin/stdout (same as `ironlsp`) |
 | `--version`, `--help` | Version / usage |
@@ -1787,13 +1790,14 @@ Building test.fe
 <project>/
   build/<debug|release>/
     .iron-cache/
-      manifest.txt                (source/runtime/config fingerprints)
+      manifest.txt                (source/runtime/@impl/config fingerprints)
       ir/<hash>.ir                (per-file cached IR units)
     generated/<stem>__generated.c
     generated/<stem>__generated.exe / .obj   (copied to the output path)
     generated/lib<stem>__generated.a / .so / <stem>.dll   (library builds)
     generated/<stem>.tir          (with --emit-ir, after optimization)
     objects/                      (MSVC object files)
+    c_impl_objects/               (objects/scripts for @impl C files)
     library_objects/              (objects/import libs for --library builds)
     compile.bat / compile_library.bat  (MSVC build scripts)
   <stem>.exe / <stem>             (executable, or -o path)

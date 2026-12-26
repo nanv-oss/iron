@@ -31,13 +31,12 @@ behavior changes.
 | `runtime/include/ironrt.h` | Runtime C declarations shared by runtime sources and generated C. |
 | `runtime/src/` | Thin native runtime primitives: allocation and leak tracking (`memory.c`), strings/formatting (`strings.c`), IO (`io.c`), panics (`panic.c`), tagged `any` values (`any.c`), Win32/POSIX platform services (`platform.c`), async tasks (`async.c`), crypto primitives (`crypto.c`), regex engine (`regex.c`), logger globals (`log.c`) and sockets (`net.c`). |
 | `std/*.fe` | Standard library sources embedded into the compiler: prelude, fs, io, env, time, process, thread, json, marshal, mem, math, async, crypto, regex, log, cli, net and http. |
-| `examples/` | Runnable Iron example programs. |
+| `examples/` | Runnable Iron example programs, including one for each standard-library module. |
 | `benchmarks/` | Matched Iron and C benchmark programs plus `run.ps1`. |
 | `editors/vscode/` | Dependency-free VS Code extension: `extension.js`, TextMate grammar, snippets and language configuration. |
 | `.github/workflows/ci.yml` | CI build, test, lint, benchmark, VSIX packaging and release jobs. |
 | `IRONBOOK.md` | Authoritative language, runtime, standard library, tooling and architecture reference. |
 | `README.md` | Project overview, quick start, highlights, benchmarks and doc links. |
-| `philosphy.md` | Design philosophy and source-first build rationale (the file name is kept for existing links). |
 | `CONTRIBUTING.md` | This guide. |
 
 `compiler/src/module.rs` embeds every `std/*.fe` file at compile time through `STD_SOURCES`.
@@ -172,9 +171,8 @@ Windows job.
 - `IRONBOOK.md` is the authoritative reference: update it for language semantics, ownership/
   borrow/lifetime rules, standard library, CLI options, analyzer protocol, linter rules and
   compiler architecture changes.
-- Keep `README.md` and `editors/vscode/README.md` concise and consistent with the book.
-- Update `philosphy.md` when a design principle or honest limitation changes. Keep its existing
-  filename so links do not break.
+- `README.md` and `editors/vscode/README.md` should stay concise and consistent with the book;
+  keep detailed API lists and protocol tables in `IRONBOOK.md` rather than repeating them.
 - Document checked guarantees and unchecked boundaries precisely. Distinguish compiler-enforced
   lifetime/ownership safety from `std::mem` raw allocation, `unsafe` markers and leak-check-only
   diagnostics.
@@ -189,8 +187,8 @@ Windows job.
 3. If TIR shape changes, update `tir.rs`, `ir.rs` (including `CACHE_MAGIC`), optimizer passes
    and `codegen.rs`; check drop flags and cleanup on every scope exit path.
 4. Add parser/checker unit tests and e2e compile-fail or compile-run/leak-check tests.
-5. Update `IRONBOOK.md` (especially Chapter 3), `README.md` highlights and `philosphy.md` if the
-   safety model or limits changed.
+5. Update `IRONBOOK.md` (especially Chapter 3) and `README.md` highlights if the user-facing
+   behavior or limits changed.
 
 ### Adding or changing a standard-library module
 
@@ -230,8 +228,8 @@ Windows job.
 
 - Keep project/runtime inputs source-first; do not introduce precompiled project libraries.
 - Update `ironrt.h`, runtime C, Iron wrappers and e2e/c_interop coverage together.
-- Verify `--emit-obj`, `--library static|shared` and C interop tests when changing exports,
-  linking or runtime layout.
+- Verify `--emit-obj`, `--library static|shared`, `@impl` attached C files and C interop tests
+  when changing exports, linking or runtime layout.
 
 ## Pull request checklist
 
@@ -243,8 +241,8 @@ Windows job.
 - [ ] Changed TIR/IR serialization bumps `CACHE_MAGIC` and existing cache tests pass.
 - [ ] VS Code JSON validates; `node --check editors/vscode/extension.js` passes when Node is
   available.
-- [ ] Documentation (`IRONBOOK.md`, `README.md`, `editors/vscode/README.md`, `philosphy.md` as
-  applicable) is updated.
+- [ ] Documentation (`IRONBOOK.md`, `README.md`, `editors/vscode/README.md` as applicable) is
+  updated.
 - [ ] `git diff --check` is clean and no generated artifacts (`target/`, `build/`, `dist/`,
   `benchmarks/out/`, generated C/objects/libraries) are committed unless intentionally part of
   the change.

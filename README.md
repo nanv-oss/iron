@@ -3,9 +3,12 @@
 </div>
 
 **Iron** is a statically typed, Rust-inspired language that compiles through portable C to
-native machine code. This repository contains the `ironc` compiler (written in Rust), a small C
-runtime, a standard library written in Iron, a linter, a VS Code extension, examples, benchmarks
-and end-to-end tests.
+native machine code. It uses a source-first build model: the `ironc` compiler (written in
+Rust), small C runtime, standard library, examples and tools are all built and tested together
+from source.
+
+This repository contains the compiler, runtime, standard library, linter, formatter, LSP
+adapter, VS Code extension, examples, benchmarks and end-to-end tests.
 
 ## Quick start
 
@@ -18,11 +21,12 @@ fn main() {
 ```
 
 ```bash
-cargo build --release -p ironc   # builds ironc, ironlint, ironfmt and ironlsp
-ironc hello.fe --run             # compile C, run native binary
+cargo build --release --locked -p ironc   # builds ironc, ironlint, ironfmt and ironlsp
+ironc hello.fe --run                      # compile C, run native binary
 ```
 
-Requires Rust and a C compiler (MSVC on Windows, or `cc`/`clang`/`gcc` / `IRON_CC` elsewhere).
+Requires Rust and a C compiler (MSVC on Windows, or `cc` / `clang` / `gcc`; set `IRON_CC` to
+override compiler discovery).
 
 ## Highlights
 
@@ -73,8 +77,6 @@ Intel i5-9600KF, MSVC 19.52 x64:
 
 **[The Iron Book](IRONBOOK.md)** is the complete reference: language guide, ownership and drop
 rules, C interoperability, standard library, compiler architecture, CLI and analyzer protocol,
-limits and roadmap.
-
-See also: **[The Iron Philosophy](philosphy.md)** for the design principles behind the
-language and its source-first build model, and **[CONTRIBUTING.md](CONTRIBUTING.md)** for the
-project layout, build and test commands, code style and contribution workflow.
+limits and roadmap. **[CONTRIBUTING.md](CONTRIBUTING.md)** covers the project layout, build and
+test commands, code style and contribution workflow. The VS Code extension has its own
+**[README](editors/vscode/README.md)**.
