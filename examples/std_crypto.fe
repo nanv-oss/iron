@@ -1,0 +1,36 @@
+use std::crypto;
+
+fn main() {
+    let empty = crypto::bytes("");
+    let abc = crypto::bytes("abc");
+    println!("sha256_empty={}", crypto::sha256_hex(empty.as_slice()));
+    println!("sha256_abc={}", crypto::sha256_hex(abc.as_slice()));
+    println!("sha512_abc_len={}", crypto::sha512_hex(abc.as_slice()).len());
+    println!("md5_abc={}", crypto::md5_hex(abc.as_slice()));
+
+    let key = crypto::bytes("key");
+    let message = crypto::bytes("The quick brown fox jumps over the lazy dog");
+    println!("hmac_sha256={}", crypto::hmac_sha256_hex(key.as_slice(), message.as_slice()));
+    let salt = crypto::bytes("salt");
+    let derived = crypto::pbkdf2_sha256(key.as_slice(), salt.as_slice(), 2, 16);
+    println!("pbkdf2_len={} hex={}", derived.len(), crypto::hex_encode(derived.as_slice()).as_str());
+
+    let raw = vec![251u8, 255u8, 254u8];
+    let b64 = crypto::base64_encode(raw.as_slice());
+    let b64url = crypto::base64url_encode(raw.as_slice());
+    let decoded = crypto::base64_decode(b64.as_str()).unwrap();
+    println!("base64={} base64url={} decoded={}", b64.as_str(), b64url.as_str(), decoded.len());
+
+    let encoded_hex = crypto::hex_encode(raw.as_slice());
+    let decoded_hex = crypto::hex_decode(encoded_hex.as_str()).unwrap();
+    println!("hex={} roundtrip={}", encoded_hex.as_str(), decoded_hex.len() == raw.len());
+
+    let random = crypto::random_bytes(16).unwrap();
+    println!("random_len={} random_hex_len={}", random.len(), crypto::random_hex(8).unwrap().len());
+
+    let a = vec![1u8, 2u8, 3u8];
+    let b = vec![1u8, 2u8, 3u8];
+    let c = vec![1u8, 2u8, 4u8];
+    println!("constant_time={} {}", crypto::constant_time_eq(a.as_slice(), b.as_slice()), crypto::constant_time_eq(a.as_slice(), c.as_slice()));
+    println!("text_hmac={}", crypto::hmac_sha256_text_hex("key", "message").len());
+}

@@ -327,7 +327,7 @@ extend TcpStream {
         let mut more = true;
         while more {
             when self.read_line()? {
-                Option::Some(line) => out.push(line),
+                Option::Some(line) => out.push(line.as_str().to_string()),
                 Option::None => more = false,
             }
         }

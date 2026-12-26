@@ -1,0 +1,13 @@
+use std::math;
+
+fn main() {
+    println!("pi={}", math::approx_eq(math::PI, 3.141592653589793));
+    println!("sqrt2={}", math::approx_eq(math::sqrt(2.0), math::SQRT_2));
+    println!("pow={}", math::approx_eq(math::pow(2.0, 10.0), 1024.0));
+    println!("trig={} {}", math::approx_eq(math::sin(math::PI / 2.0), 1.0), math::approx_eq(math::cos(0.0), 1.0));
+    println!("rounding={} {} {}", math::round(2.6), math::floor(2.9), math::ceil(2.1));
+    println!("range={} {} {}", math::clamp(5.0, 0.0, 3.0), math::min(4.0, 7.0), math::max(4.0, 7.0));
+    println!("mod={} {}", math::fmod(7.0, 4.0), math::hypot(3.0, 4.0));
+    println!("angles={}", math::approx_eq(math::to_radians(180.0), math::PI));
+    println!("predicates={} {} {}", math::is_nan(math::sqrt(-1.0)), math::is_infinite(math::ln(0.0)), math::is_finite(1.0));
+}

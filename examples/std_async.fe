@@ -1,0 +1,26 @@
+use std::async:: {
+    block_on, sleep, yield_now
+} ;
+
+async fn multiply(a: i32, b: i32) -> i32 {
+    yield_now().await;
+    sleep(5).await;
+    a * b
+}
+
+async fn greeting(name: String) -> String {
+    sleep(5).await;
+    let mut out = String::from("hello ");
+    out.push_str(name.as_str());
+    out
+}
+
+fn main() {
+    let first = multiply(6, 7);
+    let second = greeting(String::from("async"));
+    println!("multiply={}", block_on(first));
+    println!("greeting={}", block_on(second).as_str());
+
+    drop(multiply(2, 3));
+    println!("unawaited_future_dropped=true");
+}

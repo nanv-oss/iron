@@ -1,0 +1,18 @@
+use std::env;
+
+fn main() {
+    let args = env::args();
+    println!("arguments={} has_program={}", args.len(), args.len() > 0);
+
+    when env::var("PATH") {
+        Option::Some(value) => println!("PATH present={} length={}", value.len() > 0, value.len()),
+        Option::None => println!("PATH missing"),
+    }
+
+    when env::var("IRON_EXAMPLE_VARIABLE") {
+        Option::Some(value) => println!("IRON_EXAMPLE_VARIABLE={}", value.as_str()),
+        Option::None => println!("IRON_EXAMPLE_VARIABLE not set"),
+    }
+
+    println!("cargo_home_set={}", env::var("CARGO_HOME").is_some());
+}

@@ -1,0 +1,15 @@
+use std::thread;
+use std::time;
+
+fn worker() {
+    time::sleep_millis(10);
+    println!("worker finished");
+}
+
+fn main() {
+    println!("main start");
+    let handle = thread::spawn(worker);
+    println!("main continues while worker runs");
+    handle.join();
+    println!("joined worker");
+}

@@ -1,0 +1,22 @@
+use std::mem;
+
+fn main() {
+    let count: usize = 4;
+    let ptr = mem::alloc(count) as * mut u8;
+    unsafe {
+        let mut i = 0;
+        while i < count {
+            *((ptr as usize + i) as * mut u8) = (i as u8) + 10;
+            i += 1;
+        }
+        let mut sum: i64 = 0;
+        let mut j = 0;
+        while j < count {
+            sum += * ((ptr as usize + j) as * const u8) as i64;
+            j += 1;
+        }
+        println!("raw_sum={}", sum);
+    }
+    mem::free(ptr as * mut c_void);
+    println!("freed=true");
+}

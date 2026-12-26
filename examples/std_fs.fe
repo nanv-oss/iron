@@ -1,0 +1,61 @@
+use std::fs;
+use std::time;
+
+fn main() -> Result<(), String > {
+    let tmp = fs::temp_dir()?;
+    let name = format!("iron_std_fs_{}", time::now_millis());
+    let dir = tmp.join(name.as_str());
+    dir.create_dir_all()?;
+
+    let notes = dir.join("notes.txt");
+    notes.write("alpha\nbeta\n")?;
+    notes.append("gamma\n")?;
+    println!("text={}", notes.read_to_string()?.replace("\n", ","));
+
+    let mut file = fs::open(notes.as_str())?;
+    if let Some(first) = file.read_line()? {
+        println!("first_line={}", first.as_str());
+    }
+    file.close()?;
+
+    let mut writer = fs::OpenOptions::new()
+    .write(true)
+    .append(true)
+    .open(notes.as_str())?;
+    writer.write_line("delta")?;
+    writer.close()?;
+
+    let lines = fs::read_lines(notes.as_str())?;
+    print!("lines=");
+    for line in&lines {
+        print!("[{}]", line.as_str());
+    }
+    println!("");
+
+    let metadata = notes.metadata()?;
+    println!("file={} nonempty={}", metadata.is_file(), metadata.len() >= 15);
+
+    let raw_path = dir.join("raw.bin");
+    let raw = vec![0u8, 1u8, 2u8, 255u8];
+    fs::write_bytes(raw_path.as_str(), raw.as_slice())?;
+    let raw_back = fs::read_bytes(raw_path.as_str())?;
+    println!("raw_len={} last={}", raw_back.len(), raw_back[3]);
+
+    let renamed = dir.join("renamed.txt");
+    fs::rename(notes.as_str(), renamed.as_str())?;
+    println!("renamed={}", fs::exists(renamed.as_str()));
+
+    let entries = dir.entries()?;
+    let mut names: Vec<String > = Vec::new();
+    for entry in&entries {
+        names.push(entry.file_name().to_string());
+    }
+    println!("entries={} absolute={}", names.len(), fs::is_absolute(renamed.as_str()));
+
+    let listing = dir.list_files()?;
+    println!("files={}", listing.len());
+
+    dir.remove_dir_all()?;
+    println!("exists_after_cleanup={}", fs::exists(dir.as_str()));
+    Result::Ok(())
+}

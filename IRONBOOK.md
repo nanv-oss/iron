@@ -1448,7 +1448,8 @@ ironc root.fe -l sqlite3 -L path/to/lib --run
 # 5. Standard library
 
 The standard library is written in Iron (`std/`) and embedded in the compiler. `std::prelude`
-is imported into every module.
+is imported into every module. Runnable examples for each module live in `examples/std_*.fe`
+(for example `std_fs.fe`, `std_crypto.fe`, `std_cli.fe`, `std_net.fe` and `std_http.fe`).
 
 | Module | Contents |
 | --- | --- |

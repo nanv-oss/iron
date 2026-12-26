@@ -1,0 +1,31 @@
+use std::async::block_on;
+use std::http:: {
+    Client, Response, Server
+} ;
+
+async fn serve_once(server: Server) -> Result<String, String > {
+    let mut connection = server.accept()?;
+    let request = connection.read_request()?;
+    let name = request.query_param("name").unwrap_or("world".to_string());
+    let mut body = String::from("hello ");
+    body.push_str(name.as_str());
+    let response = Response::text(body.as_str()).with_header("X-Example", "iron");
+    connection.write_response(&response)?;
+    connection.close();
+    Result::Ok(format!("{} {}", request.method.as_str(), request.path.as_str()))
+}
+
+fn main() -> Result<(), String > {
+    let server = Server::bind("127.0.0.1:0")?;
+    let addr = server.local_addr()?;
+    let task = serve_once(server);
+    let client = Client::new()
+    .with_timeout_ms(5000)
+    .with_header("User-Agent", "iron-http-example");
+    let url = format!("http://{}/greet?name=Iron", addr.as_str());
+    let response = client.get(url.as_str())?;
+    println!("status={} body={}", response.status, response.body.as_str());
+    println!("header={} success={}", response.headers.get("X-Example").unwrap().as_str(), response.is_success());
+    println!("served={}", block_on(task)?.as_str());
+    Result::Ok(())
+}

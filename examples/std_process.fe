@@ -1,0 +1,12 @@
+use std::env;
+use std::process;
+
+fn main() {
+    let arg_count = env::args().len();
+    println!("process example arguments={}", arg_count);
+    if arg_count > 1000 {
+        println!("too many arguments; exiting with code 1");
+        process::exit(1);
+    }
+    println!("exiting normally with code 0");
+}

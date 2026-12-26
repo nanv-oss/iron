@@ -1,0 +1,18 @@
+use std::marshal;
+
+fn main() {
+    let text = marshal::CString::new("Iron ⚙").unwrap();
+    println!("cstring_len={} roundtrip={}", text.len(), text.as_str() == "Iron ⚙");
+
+    let copied = marshal::string_from_cstr(text.as_ptr()).unwrap();
+    println!("copied={}", copied.as_str());
+    println!("view={}", marshal::str_from_cstr(text.as_ptr()));
+
+    let units = marshal::utf8_to_utf16("Hello 😀");
+    let back = marshal::utf16_to_utf8(units.as_slice()).unwrap();
+    println!("utf16_units={} back={}", units.len(), back.as_str());
+
+    let bad_cstring = marshal::CString::new("a\0b").is_err();
+    let bad_utf16 = marshal::utf16_to_utf8(&[0xD800u16]).is_err();
+    println!("validation={} {}", bad_cstring, bad_utf16);
+}

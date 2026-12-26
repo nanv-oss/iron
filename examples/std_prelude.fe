@@ -1,0 +1,50 @@
+fn find_index(values: &[i32], target: i32) -> Option<usize > {
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] == target {
+            return Option::Some(i);
+        }
+        i += 1;
+    }
+    Option::None
+}
+
+fn divide(a: i32, b: i32) -> Result<i32, String > {
+    if b == 0 {
+        return Result::Err(String::from("division by zero"));
+    }
+    Result::Ok(a / b)
+}
+
+fn calculate() -> Result<i32, String > {
+    let a = divide(20, 4)?;
+    let b = divide(9, 3)?;
+    Result::Ok(a + b)
+}
+
+fn main() {
+    let values = vec![3, 8, 15, 22, 27];
+    when find_index(&values, 15) {
+        Option::Some(index) => println!("found at {}", index),
+        Option::None => println!("not found"),
+    }
+    println!("missing={} fallback={}", find_index(&values, 99).is_none(), find_index(&values, 99).unwrap_or(0));
+
+    let mapped = Option::Some(10).map(fn(x: i32) -> i32 {
+            x * 3
+        } );
+    println!("mapped={}", mapped.unwrap());
+    let provided = Option::Some(4).or(Option::Some(9));
+    println!("or={}", provided.unwrap());
+
+    let good = divide(12, 3);
+    println!("ok={} value={}", good.is_ok(), good.unwrap());
+    let bad = divide(1, 0);
+    println!("err={} message={}", bad.is_err(), bad.unwrap_err().as_str());
+    println!("chained={}", calculate().unwrap());
+    println!("recovered={}", divide(5, 0).unwrap_or(-1));
+    println!("mapped_err={}", divide(10, 0).map_err(fn(err: String) -> String {
+            format!("failed: {}", err.as_str())
+        } ).unwrap_err().as_str());
+    println!("ok_conversion={}", divide(6, 2).ok().is_some());
+}

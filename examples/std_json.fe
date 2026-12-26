@@ -1,0 +1,25 @@
+use std::json;
+
+fn main() {
+    let object = json::parse("{\"name\":\"Iron\",\"version\":1}").unwrap();
+    println!("object_keys={}", object.as_object().unwrap().len());
+
+    let text = json::parse("\"Iron\"").unwrap();
+    let number = json::parse("42.5").unwrap();
+    println!("name={} version={}", text.as_str().unwrap(), number.as_f64().unwrap());
+    println!("bool={} null={}", json::parse("true").unwrap().as_bool().unwrap(), json::parse("null").unwrap().is_null());
+
+    let tags = json::parse("[\"fast\",\"safe\"]").unwrap();
+    if let Some(items) = tags.as_array() {
+        print!("tags={}", items.len());
+        for item in items {
+            print!("[{}]", item.as_str().unwrap());
+        }
+        println!("");
+    }
+
+    let compact = json::stringify(&object);
+    println!("compact_has_name={} roundtrip={}", compact.contains("\"name\""), json::parse(compact.as_str()).is_ok());
+    println!("missing_field={}", object.as_str().is_none());
+    println!("invalid_rejected={}", json::parse("{bad json}").is_err());
+}

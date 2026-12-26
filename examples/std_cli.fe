@@ -1,0 +1,74 @@
+use std::cli;
+use std::cli::Command;
+
+fn parse_ok(cmd: &Command, args: &[String]) -> cli::Matches {
+    when cmd.parse(args).unwrap() {
+        cli::ParseOutcome::Parsed(matched) => matched,
+        cli::ParseOutcome::Help(_) => panic!("unexpected help outcome"),
+        cli::ParseOutcome::Version(_) => panic!("unexpected version outcome"),
+    }
+}
+
+fn main() {
+    let build = Command::new("build")
+    .about("Build a target")
+    .flag("release", "r", "Enable optimizations")
+    .option("jobs", "j", "1", "Parallel jobs")
+    .positional("target", true, "Target name");
+
+    let app = Command::new("iron-demo")
+    .about("Standard library CLI example")
+    .version("0.1.0")
+    .flag("verbose", "v", "Verbose output")
+    .option("output", "o", "app.out", "Output path")
+    .option("count", "n", "3", "Repeat count")
+    .required_option("config", "c", "Configuration file")
+    .multi_option("include", "I", "Include path")
+    .positional("input", false, "Optional input file")
+    .variadic_positional("extra", "Extra files");
+
+    let router = Command::new("iron-tool")
+    .about("Subcommand example")
+    .flag("verbose", "v", "Verbose output")
+    .subcommand(build);
+
+    let args: Vec<String > = vec!["-v".to_string(),
+        "--config=iron.toml".to_string(),
+        "--count".to_string(),
+        "7".to_string(),
+        "-o".to_string(),
+        "out.txt".to_string(),
+        "-Iinc1".to_string(),
+        "--include".to_string(),
+        "inc2".to_string(),
+        "main.fe".to_string(),
+    ];
+    let matches = parse_ok(&app, args.as_slice());
+    println!("flags={} {} {}", matches.flag("verbose"), matches.has_flag("missing"), matches.flag_count("verbose"));
+    println!("options={} {} {}", matches.value("config").unwrap().as_str(), matches.value("output").unwrap().as_str(), matches.value_or("missing", "fallback").as_str());
+    println!("count={} includes={}", matches.value_i64("count").unwrap().unwrap(), matches.values("include").len());
+    println!("positional={} extra={}", matches.positional("input").unwrap().as_str(), matches.positional_all("extra").len());
+
+    println!("usage={}", app.usage().as_str());
+    println!("help_has_options={}", app.help().contains("--verbose"));
+    println!("version={}", app.version_text().as_str());
+
+    let sub_args: Vec<String > = vec!["-v".to_string(),
+        "build".to_string(),
+        "-r".to_string(),
+        "app".to_string(),
+    ];
+    let sub = parse_ok(&router, sub_args.as_slice());
+    println!("subcommand={} verbose={} release={} target={}", sub.subcommand(), sub.flag("verbose"), sub.sub_flag("release"), sub.sub_positional("target").unwrap().as_str());
+
+    let missing_args: Vec<String > = vec!["main.fe".to_string()];
+    println!("missing_required_rejected={}", app.parse(missing_args.as_slice()).is_err());
+
+    let help_args: Vec<String > = vec!["--help".to_string()];
+    let requested_help = when app.parse(help_args.as_slice()) {
+        Result::Ok(cli::ParseOutcome::Help(_)) => true,
+        _ => false,
+    } ;
+    println!("help_outcome={}", requested_help);
+    println!("typed={} {} {}", cli::parse_i64("-42").unwrap(), cli::parse_bool("yes").unwrap(), cli::parse_f64("3.5").unwrap());
+}

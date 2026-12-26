@@ -1,0 +1,39 @@
+use std::regex;
+use std::regex::Regex;
+
+fn main() {
+    let re = Regex::new("(\\w+)=(\\d+)").unwrap();
+    let text = "count=42 width=128";
+    let caps = re.captures(text).unwrap();
+    println!("first={}", caps.group(0, text).unwrap().as_str());
+    println!("groups={} {}", caps.group(1, text).unwrap().as_str(), caps.group(2, text).unwrap().as_str());
+
+    let matches = re.find_all(text);
+    print!("matches={}", matches.len());
+    for item in&matches {
+        print!("[{}]", item.text(text).as_str());
+    }
+    println!("");
+
+    let swapped = re.replace_all("a=1 b=2", "$2:$1");
+    println!("replaced={}", swapped.as_str());
+
+    let separator = Regex::new("\\s*,\\s*").unwrap();
+    let parts = separator.split("one, two,three");
+    print!("parts={}", parts.len());
+    for part in&parts {
+        print!("<{}>", part.as_str());
+    }
+    println!("");
+
+    let insensitive = Regex::with_flags("iron", regex::CASE_INSENSITIVE).unwrap();
+    println!("case_insensitive={}", insensitive.is_match("IRON"));
+
+    let lines = Regex::with_flags("^#.*$", regex::MULTILINE).unwrap();
+    println!("multiline_count={}", lines.count("# one\n# two\ntext"));
+
+    let escaped = regex::escape("a.b*c");
+    let literal = Regex::new(escaped.as_str()).unwrap();
+    println!("escaped={} literal={} wildcard={}", escaped.as_str(), literal.is_match("a.b*c"), literal.is_match("axb*c"));
+    println!("invalid_rejected={}", Regex::new("(").is_err());
+}

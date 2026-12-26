@@ -1,0 +1,9 @@
+use std::time;
+
+fn main() {
+    let start = time::now_millis();
+    println!("epoch_millis_positive={}", start > 0);
+    time::sleep_millis(20);
+    let elapsed = time::now_millis() - start;
+    println!("elapsed_at_least_10ms={}", elapsed >= 10);
+}

@@ -1,0 +1,15 @@
+use std::io;
+
+fn main() {
+    println!("Enter lines (an empty line or end-of-input finishes):");
+    let mut count = 0;
+    loop {
+        let line = io::read_line();
+        if line.len() == 0 {
+            break;
+        }
+        count += 1;
+        println!("{}) {}", count, line.as_str());
+    }
+    println!("read {} line(s)", count);
+}

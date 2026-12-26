@@ -1,0 +1,31 @@
+use std::net;
+use std::net:: {
+    TcpListener, TcpStream, UdpSocket
+} ;
+
+fn main() -> Result<(), String > {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mut client = TcpStream::connect(addr.as_str())?;
+    let mut server = listener.accept()?;
+
+    client.write_line("hello tcp")?;
+    let server_line = server.read_line()?.unwrap();
+    println!("server_read={}", server_line.as_str());
+    server.write_line("hello client")?;
+    let client_line = client.read_line()?.unwrap();
+    println!("client_read={}", client_line.as_str());
+    server.close();
+
+    let udp_a = UdpSocket::bind("127.0.0.1:0")?;
+    let mut udp_b = UdpSocket::bind("127.0.0.1:0")?;
+    let addr_b = udp_b.local_addr()?;
+    let payload = net::bytes("ping");
+    let sent = udp_a.send_to(payload.as_slice(), addr_b.as_str())?;
+    let datagram = udp_b.recv_from(64)?;
+    println!("udp={} {} {}", sent, datagram.len(), datagram.data[0]);
+
+    let addresses = net::resolve("localhost", 80)?;
+    println!("resolved={} has_port={}", addresses.len() > 0, addresses[0].ends_with(":80"));
+    Result::Ok(())
+}
