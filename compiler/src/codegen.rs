@@ -2483,7 +2483,7 @@ impl<'a> Codegen<'a> {
             TExprKind::ArrayAsSlice { array, elem, len } => {
                 let a = self.emit_expr(array)?;
                 let func = self.slice_from_array_helper(elem, *len)?;
-                format!("{}({})", func, a)
+                format!("{}(&({}))", func, a)
             }
             TExprKind::SliceLen { slice } => {
                 let s = self.emit_expr(slice)?;
@@ -3493,17 +3493,17 @@ impl<'a> Codegen<'a> {
         let key = format!("slice:{}:from_array:{}", slice_name, len);
         if self.emitted_helpers.insert(key) {
             self.helper_protos.push(format!(
-                "static {} {}({} a);",
+                "static {} {}({}* a);",
                 slice_name, func, array_name
             ));
             if len == 0 {
                 self.helpers.push(format!(
-                    "static {} {}({} a) {{\n    (void)a;\n    {} s = {{ NULL, 0 }};\n    return s;\n}}\n",
+                    "static {} {}({}* a) {{\n    (void)a;\n    {} s = {{ NULL, 0 }};\n    return s;\n}}\n",
                     slice_name, func, array_name, slice_name
                 ));
             } else {
                 self.helpers.push(format!(
-                    "static {} {}({} a) {{\n    {} s = {{ a.data, {} }};\n    return s;\n}}\n",
+                    "static {} {}({}* a) {{\n    {} s = {{ a->data, {} }};\n    return s;\n}}\n",
                     slice_name, func, array_name, slice_name, len
                 ));
             }

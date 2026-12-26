@@ -1623,6 +1623,7 @@ impl Checker {
             TExprKind::Field { base, .. }
             | TExprKind::TupleField { base, .. }
             | TExprKind::Index { base, .. } => self.is_stable_place(base),
+            TExprKind::VecIndex { vec, .. } => self.is_stable_place(vec),
             TExprKind::Deref(_) => true,
             _ => false,
         }
