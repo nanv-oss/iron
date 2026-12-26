@@ -149,8 +149,8 @@ fn empty_matches() -> Matches {
     }
 }
 
-fn last_value(entries: &Vec<KeyValue>, name: &str) -> Option<String> {
-    let mut found: Option<String> = Option::None;
+fn last_value(entries: &Vec<KeyValue>, name: &str) -> Option<String > {
+    let mut found: Option<String > = Option::None;
     for entry in entries {
         if entry.key.as_str() == name {
             found = Option::Some(entry.value.as_str().to_string());
@@ -159,8 +159,8 @@ fn last_value(entries: &Vec<KeyValue>, name: &str) -> Option<String> {
     found
 }
 
-fn all_values(entries: &Vec<KeyValue>, name: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn all_values(entries: &Vec<KeyValue>, name: &str) -> Vec<String > {
+    let mut out: Vec<String > = Vec::new();
     for entry in entries {
         if entry.key.as_str() == name {
             out.push(entry.value.as_str().to_string());
@@ -217,41 +217,41 @@ extend Command {
     /// Add a boolean flag (`--name`, optionally `-short`).
     pub fn flag(mut self, name: &str, short: &str, help: &str) -> Command {
         self.flags.push(Flag {
-            name: name.to_string(),
-            short: normalize_short(short),
-            long: normalize_long(name),
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                short: normalize_short(short),
+                long: normalize_long(name),
+                help: help.to_string(),
+            } );
         self
     }
 
     /// Add an option with a default value (`--name`, optionally `-short`).
     pub fn option(mut self, name: &str, short: &str, default: &str, help: &str) -> Command {
         self.options.push(OptionDef {
-            name: name.to_string(),
-            short: normalize_short(short),
-            long: normalize_long(name),
-            default: default.to_string(),
-            has_default: true,
-            required: false,
-            multiple: false,
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                short: normalize_short(short),
+                long: normalize_long(name),
+                default: default.to_string(),
+                has_default: true,
+                required: false,
+                multiple: false,
+                help: help.to_string(),
+            } );
         self
     }
 
     /// Add an option that must be supplied by the user.
     pub fn required_option(mut self, name: &str, short: &str, help: &str) -> Command {
         self.options.push(OptionDef {
-            name: name.to_string(),
-            short: normalize_short(short),
-            long: normalize_long(name),
-            default: String::new(),
-            has_default: false,
-            required: true,
-            multiple: false,
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                short: normalize_short(short),
+                long: normalize_long(name),
+                default: String::new(),
+                has_default: false,
+                required: true,
+                multiple: false,
+                help: help.to_string(),
+            } );
         self
     }
 
@@ -259,37 +259,37 @@ extend Command {
     /// occurrences in order.
     pub fn multi_option(mut self, name: &str, short: &str, help: &str) -> Command {
         self.options.push(OptionDef {
-            name: name.to_string(),
-            short: normalize_short(short),
-            long: normalize_long(name),
-            default: String::new(),
-            has_default: false,
-            required: false,
-            multiple: true,
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                short: normalize_short(short),
+                long: normalize_long(name),
+                default: String::new(),
+                has_default: false,
+                required: false,
+                multiple: true,
+                help: help.to_string(),
+            } );
         self
     }
 
     /// Add a positional argument.
     pub fn positional(mut self, name: &str, required: bool, help: &str) -> Command {
         self.positionals.push(PositionalDef {
-            name: name.to_string(),
-            required: required,
-            multiple: false,
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                required: required,
+                multiple: false,
+                help: help.to_string(),
+            } );
         self
     }
 
     /// Add a variadic positional argument consuming all remaining tokens.
     pub fn variadic_positional(mut self, name: &str, help: &str) -> Command {
         self.positionals.push(PositionalDef {
-            name: name.to_string(),
-            required: false,
-            multiple: true,
-            help: help.to_string(),
-        });
+                name: name.to_string(),
+                required: false,
+                multiple: true,
+                help: help.to_string(),
+            } );
         self
     }
 
@@ -306,12 +306,12 @@ extend Command {
     }
 
     fn has_long(&self, name: &str) -> bool {
-        for f in &self.flags {
+        for f in&self.flags {
             if f.long.as_str() == name {
                 return true;
             }
         }
-        for o in &self.options {
+        for o in&self.options {
             if o.long.as_str() == name {
                 return true;
             }
@@ -319,65 +319,65 @@ extend Command {
         false
     }
 
-    fn find_flag_long(&self, name: &str) -> Option<Flag> {
-        for f in &self.flags {
+    fn find_flag_long(&self, name: &str) -> Option<Flag > {
+        for f in&self.flags {
             if f.long.as_str() == name {
                 return Option::Some(Flag {
-                    name: f.name.as_str().to_string(),
-                    short: f.short.as_str().to_string(),
-                    long: f.long.as_str().to_string(),
-                    help: f.help.as_str().to_string(),
-                });
+                        name: f.name.as_str().to_string(),
+                        short: f.short.as_str().to_string(),
+                        long: f.long.as_str().to_string(),
+                        help: f.help.as_str().to_string(),
+                    } );
             }
         }
         Option::None
     }
 
-    fn find_flag_short(&self, short: &str) -> Option<Flag> {
-        for f in &self.flags {
+    fn find_flag_short(&self, short: &str) -> Option<Flag > {
+        for f in&self.flags {
             if f.short.as_str() == short && short.len() > 0 {
                 return Option::Some(Flag {
-                    name: f.name.as_str().to_string(),
-                    short: f.short.as_str().to_string(),
-                    long: f.long.as_str().to_string(),
-                    help: f.help.as_str().to_string(),
-                });
+                        name: f.name.as_str().to_string(),
+                        short: f.short.as_str().to_string(),
+                        long: f.long.as_str().to_string(),
+                        help: f.help.as_str().to_string(),
+                    } );
             }
         }
         Option::None
     }
 
-    fn find_option_long(&self, name: &str) -> Option<OptionDef> {
-        for o in &self.options {
+    fn find_option_long(&self, name: &str) -> Option<OptionDef > {
+        for o in&self.options {
             if o.long.as_str() == name {
                 return Option::Some(OptionDef {
-                    name: o.name.as_str().to_string(),
-                    short: o.short.as_str().to_string(),
-                    long: o.long.as_str().to_string(),
-                    default: o.default.as_str().to_string(),
-                    has_default: o.has_default,
-                    required: o.required,
-                    multiple: o.multiple,
-                    help: o.help.as_str().to_string(),
-                });
+                        name: o.name.as_str().to_string(),
+                        short: o.short.as_str().to_string(),
+                        long: o.long.as_str().to_string(),
+                        default: o.default.as_str().to_string(),
+                        has_default: o.has_default,
+                        required: o.required,
+                        multiple: o.multiple,
+                        help: o.help.as_str().to_string(),
+                    } );
             }
         }
         Option::None
     }
 
-    fn find_option_short(&self, short: &str) -> Option<OptionDef> {
-        for o in &self.options {
+    fn find_option_short(&self, short: &str) -> Option<OptionDef > {
+        for o in&self.options {
             if o.short.as_str() == short && short.len() > 0 {
                 return Option::Some(OptionDef {
-                    name: o.name.as_str().to_string(),
-                    short: o.short.as_str().to_string(),
-                    long: o.long.as_str().to_string(),
-                    default: o.default.as_str().to_string(),
-                    has_default: o.has_default,
-                    required: o.required,
-                    multiple: o.multiple,
-                    help: o.help.as_str().to_string(),
-                });
+                        name: o.name.as_str().to_string(),
+                        short: o.short.as_str().to_string(),
+                        long: o.long.as_str().to_string(),
+                        default: o.default.as_str().to_string(),
+                        has_default: o.has_default,
+                        required: o.required,
+                        multiple: o.multiple,
+                        help: o.help.as_str().to_string(),
+                    } );
             }
         }
         Option::None
@@ -391,7 +391,7 @@ extend Command {
         if self.flags.len() > 0 || self.options.len() > 0 {
             out.push_str(" [OPTIONS]");
         }
-        for p in &self.positionals {
+        for p in&self.positionals {
             out.push(' ');
             if p.multiple {
                 if p.required {
@@ -458,9 +458,9 @@ extend Command {
         let has_args = self.positionals.len() > 0;
         if has_args {
             out.push_str("\nArguments:\n");
-            for p in &self.positionals {
+            for p in&self.positionals {
                 let mut left = String::new();
-                if p.required && !p.multiple {
+                if p.required && ! p.multiple {
                     left.push('<');
                     left.push_str(p.name.as_str());
                     left.push('>');
@@ -484,17 +484,17 @@ extend Command {
         }
 
         out.push_str("\nOptions:\n");
-        for f in &self.flags {
+        for f in&self.flags {
             let left = if f.short.len() > 0 && f.long.len() > 0 {
                 format!("-{}, --{}", f.short.as_str(), f.long.as_str())
             } else if f.short.len() > 0 {
                 format!("-{}", f.short.as_str())
             } else {
                 format!("    --{}", f.long.as_str())
-            };
+            } ;
             Command::push_help_row(&mut out, left.as_str(), f.help.as_str());
         }
-        for o in &self.options {
+        for o in&self.options {
             let mut left = String::new();
             if o.short.len() > 0 && o.long.len() > 0 {
                 left.push_str("-");
@@ -527,17 +527,17 @@ extend Command {
 
         if self.subcommands.len() > 0 {
             out.push_str("\nCommands:\n");
-            for sub in &self.subcommands {
+            for sub in&self.subcommands {
                 Command::push_help_row(&mut out, sub.name.as_str(), sub.about.as_str());
             }
         }
         out
     }
 
-    fn parse_impl(&self, args: &[String]) -> Result<ParseOutcome, String> {
-        let mut flag_names: Vec<String> = Vec::new();
-        let mut option_entries: Vec<KeyValue> = Vec::new();
-        let mut positional_tokens: Vec<String> = Vec::new();
+    fn parse_impl(&self, args: &[String]) -> Result<ParseOutcome, String > {
+        let mut flag_names: Vec<String > = Vec::new();
+        let mut option_entries: Vec<KeyValue > = Vec::new();
+        let mut positional_tokens: Vec<String > = Vec::new();
         let mut end_of_options = false;
         let mut sub_index: i64 = -1;
         let mut sub_start: usize = 0;
@@ -545,15 +545,15 @@ extend Command {
         let mut i: usize = 0;
         while i < args.len() {
             let token = args[i].as_str();
-            if !end_of_options && token == "--" {
+            if! end_of_options && token == "--" {
                 end_of_options = true;
                 i += 1;
                 continue;
             }
-            if !end_of_options && token.starts_with("--") && token.len() > 2 {
+            if! end_of_options && token.starts_with("--") && token.len() > 2 {
                 let body = token.substring(2, token.len());
                 let mut name = body.as_str().to_string();
-                let mut eq_value: Option<String> = Option::None;
+                let mut eq_value: Option<String > = Option::None;
                 let eq_pos = body.find("=");
                 if eq_pos >= 0 {
                     let pos = eq_pos as usize;
@@ -564,10 +564,9 @@ extend Command {
                 if flag_match.is_some() {
                     let def = flag_match.unwrap();
                     if eq_value.is_some() {
-                        return Result::Err(format!(
-                            "option `{}` does not take a value",
+                        return Result::Err(format!("option `{}` does not take a value",
                             flag_label(&def)
-                        ));
+                            ));
                     }
                     flag_names.push(def.name);
                     i += 1;
@@ -580,30 +579,29 @@ extend Command {
                         eq_value.unwrap()
                     } else {
                         if i + 1 >= args.len() {
-                            return Result::Err(format!(
-                                "option `{}` requires a value",
+                            return Result::Err(format!("option `{}` requires a value",
                                 option_label(&def)
-                            ));
+                                ));
                         }
                         i += 1;
                         args[i].as_str().to_string()
-                    };
+                    } ;
                     option_entries.push(KeyValue {
-                        key: def.name,
-                        value: value,
-                    });
+                            key: def.name,
+                            value: value,
+                        } );
                     i += 1;
                     continue;
                 }
-                if name.as_str() == "help" && !self.has_long("help") {
+                if name.as_str() == "help" && ! self.has_long("help") {
                     return Result::Ok(ParseOutcome::Help(self.help()));
                 }
-                if name.as_str() == "version" && !self.has_long("version") {
+                if name.as_str() == "version" && ! self.has_long("version") {
                     return Result::Ok(ParseOutcome::Version(self.version_text()));
                 }
                 return Result::Err(format!("unknown option `--{}`", name.as_str()));
             }
-            if !end_of_options && token.starts_with("-") && token.len() > 1 && token != "-" {
+            if! end_of_options && token.starts_with("-") && token.len() > 1 && token != "-" {
                 let len = token.len();
                 let mut k: usize = 1;
                 while k < len {
@@ -621,18 +619,17 @@ extend Command {
                             }
                         } else {
                             if i + 1 >= args.len() {
-                                return Result::Err(format!(
-                                    "option `{}` requires a value",
+                                return Result::Err(format!("option `{}` requires a value",
                                     option_label(&def)
-                                ));
+                                    ));
                             }
                             i += 1;
                             value = args[i].as_str().to_string();
                         }
                         option_entries.push(KeyValue {
-                            key: def.name,
-                            value: value,
-                        });
+                                key: def.name,
+                                value: value,
+                            } );
                         k = len;
                         continue;
                     }
@@ -654,10 +651,10 @@ extend Command {
                 i += 1;
                 continue;
             }
-            if !end_of_options && self.subcommands.len() > 0 {
+            if! end_of_options && self.subcommands.len() > 0 {
                 let mut found: i64 = -1;
                 let mut idx: i64 = 0;
-                for sub in &self.subcommands {
+                for sub in&self.subcommands {
                     if sub.name.as_str() == token {
                         found = idx;
                     }
@@ -678,70 +675,66 @@ extend Command {
         matches.command = self.name.as_str().to_string();
         matches.flag_entries = flag_names;
 
-        for def in &self.options {
-            if !has_entry(&option_entries, def.name.as_str()) {
+        for def in&self.options {
+            if! has_entry(&option_entries, def.name.as_str()) {
                 if def.required {
-                    return Result::Err(format!(
-                        "missing required option `{}`",
+                    return Result::Err(format!("missing required option `{}`",
                         option_label(def)
-                    ));
+                        ));
                 }
                 if def.has_default {
                     option_entries.push(KeyValue {
-                        key: def.name.as_str().to_string(),
-                        value: def.default.as_str().to_string(),
-                    });
+                            key: def.name.as_str().to_string(),
+                            value: def.default.as_str().to_string(),
+                        } );
                 }
-            } else if !def.multiple {
+            } else if! def.multiple {
                 /* Last occurrence wins; entries are searched from the end. */
             }
         }
         matches.value_entries = option_entries;
 
         let mut pos_idx: usize = 0;
-        for p in &self.positionals {
+        for p in&self.positionals {
             if p.multiple {
                 if p.required && pos_idx >= positional_tokens.len() {
-                    return Result::Err(format!(
-                        "missing required argument `<{}>`",
+                    return Result::Err(format!("missing required argument `<{}>`",
                         p.name.as_str()
-                    ));
+                        ));
                 }
                 while pos_idx < positional_tokens.len() {
                     matches.positional_entries.push(KeyValue {
-                        key: p.name.as_str().to_string(),
-                        value: positional_tokens[pos_idx].as_str().to_string(),
-                    });
+                            key: p.name.as_str().to_string(),
+                            value: positional_tokens[pos_idx].as_str().to_string(),
+                        } );
                     pos_idx += 1;
                 }
             } else if pos_idx < positional_tokens.len() {
                 matches.positional_entries.push(KeyValue {
-                    key: p.name.as_str().to_string(),
-                    value: positional_tokens[pos_idx].as_str().to_string(),
-                });
+                        key: p.name.as_str().to_string(),
+                        value: positional_tokens[pos_idx].as_str().to_string(),
+                    } );
                 pos_idx += 1;
             } else if p.required {
-                return Result::Err(format!(
-                    "missing required argument `<{}>`",
+                return Result::Err(format!("missing required argument `<{}>`",
                     p.name.as_str()
-                ));
+                    ));
             }
         }
         if pos_idx < positional_tokens.len() {
-            return Result::Err(format!(
-                "unexpected argument `{}`",
+            return Result::Err(format!("unexpected argument `{}`",
                 positional_tokens[pos_idx].as_str()
-            ));
+                ));
         }
 
         if sub_index >= 0 {
             let mut current: i64 = 0;
             let mut chosen_name = String::new();
             let mut found_command = false;
-            for sub in &self.subcommands {
+            for sub in&self.subcommands {
                 if current == sub_index {
                     chosen_name = sub.name.as_str().to_string();
-                    let mut rest: Vec<String> = Vec::new();
+                    let mut rest: Vec<String > = Vec::new();
                     let mut r = sub_start;
                     while r < args.len() {
                         rest.push(args[r].as_str().to_string());
@@ -750,7 +743,7 @@ extend Command {
                     when sub.parse_impl(rest.as_slice()) {
                         Result::Ok(ParseOutcome::Parsed(submatch)) => {
                             matches.subcmd = chosen_name.as_str().to_string();
-                            for f in &submatch.flag_entries {
+                            for f in&submatch.flag_entries {
                                 matches.sub_flag_entries.push(f.as_str().to_string());
                             }
                             copy_key_values(&mut matches.sub_value_entries, &submatch.value_entries);
@@ -771,7 +764,7 @@ extend Command {
                 }
                 current += 1;
             }
-            if !found_command {
+            if! found_command {
                 return Result::Err(format!("unknown command `{}`", chosen_name.as_str()));
             }
         }
@@ -782,16 +775,16 @@ extend Command {
     ///
     /// Returns [`ParseOutcome::Help`] / [`ParseOutcome::Version`] when the
     /// built-in `--help`/`-h` or `--version`/`-V` flags are given.
-    pub fn parse(&self, args: &[String]) -> Result<ParseOutcome, String> {
+    pub fn parse(&self, args: &[String]) -> Result<ParseOutcome, String > {
         self.parse_impl(args)
     }
 
     /// Parse `std::env::args()` while skipping the program name.
-    pub fn parse_env(&self) -> Result<ParseOutcome, String> {
+    pub fn parse_env(&self) -> Result<ParseOutcome, String > {
         let raw = env::args();
-        let mut args: Vec<String> = Vec::new();
+        let mut args: Vec<String > = Vec::new();
         let mut i: usize = 0;
-        for arg in &raw {
+        for arg in&raw {
             if i > 0 {
                 args.push(arg.as_str().to_string());
             }
@@ -831,9 +824,9 @@ extend Command {
     /// [`Command::parse_or_exit`].
     pub fn parse_env_or_exit(&self) -> Matches {
         let raw = env::args();
-        let mut args: Vec<String> = Vec::new();
+        let mut args: Vec<String > = Vec::new();
         let mut i: usize = 0;
-        for arg in &raw {
+        for arg in&raw {
             if i > 0 {
                 args.push(arg.as_str().to_string());
             }
@@ -865,7 +858,7 @@ extend Matches {
     }
 
     /// Value of an option (the last occurrence wins), or `None` if absent.
-    pub fn value(&self, name: &str) -> Option<String> {
+    pub fn value(&self, name: &str) -> Option<String > {
         last_value(&self.value_entries, name)
     }
 
@@ -878,7 +871,7 @@ extend Matches {
     }
 
     /// Value of an option, or an error when it was not supplied.
-    pub fn require_value(&self, name: &str) -> Result<String, String> {
+    pub fn require_value(&self, name: &str) -> Result<String, String > {
         when last_value(&self.value_entries, name) {
             Option::Some(value) => Result::Ok(value),
             Option::None => Result::Err(format!("missing value for `{}`", name)),
@@ -886,12 +879,12 @@ extend Matches {
     }
 
     /// All values supplied for an option, in order.
-    pub fn values(&self, name: &str) -> Vec<String> {
+    pub fn values(&self, name: &str) -> Vec<String > {
         all_values(&self.value_entries, name)
     }
 
     /// Parse an option value as `i64`; `Ok(None)` when the option is absent.
-    pub fn value_i64(&self, name: &str) -> Result<Option<i64>, String> {
+    pub fn value_i64(&self, name: &str) -> Result<Option<i64>, String > {
         when self.value(name) {
             Option::Some(text) => {
                 when parse_i64(text.as_str()) {
@@ -904,7 +897,7 @@ extend Matches {
     }
 
     /// Parse an option value as `u64`; `Ok(None)` when the option is absent.
-    pub fn value_u64(&self, name: &str) -> Result<Option<u64>, String> {
+    pub fn value_u64(&self, name: &str) -> Result<Option<u64>, String > {
         when self.value(name) {
             Option::Some(text) => {
                 when parse_u64(text.as_str()) {
@@ -917,7 +910,7 @@ extend Matches {
     }
 
     /// Parse an option value as `f64`; `Ok(None)` when the option is absent.
-    pub fn value_f64(&self, name: &str) -> Result<Option<f64>, String> {
+    pub fn value_f64(&self, name: &str) -> Result<Option<f64>, String > {
         when self.value(name) {
             Option::Some(text) => {
                 when parse_f64(text.as_str()) {
@@ -930,7 +923,7 @@ extend Matches {
     }
 
     /// Parse an option value as `bool`; `Ok(None)` when the option is absent.
-    pub fn value_bool(&self, name: &str) -> Result<Option<bool>, String> {
+    pub fn value_bool(&self, name: &str) -> Result<Option<bool>, String > {
         when self.value(name) {
             Option::Some(text) => {
                 when parse_bool(text.as_str()) {
@@ -943,7 +936,7 @@ extend Matches {
     }
 
     /// First value assigned to a positional argument.
-    pub fn positional(&self, name: &str) -> Option<String> {
+    pub fn positional(&self, name: &str) -> Option<String > {
         last_value_first(&self.positional_entries, name)
     }
 
@@ -956,12 +949,12 @@ extend Matches {
     }
 
     /// All values assigned to a positional argument (for variadic arguments).
-    pub fn positional_all(&self, name: &str) -> Vec<String> {
+    pub fn positional_all(&self, name: &str) -> Vec<String > {
         all_values(&self.positional_entries, name)
     }
 
     /// Parse a positional value as `i64`; `Ok(None)` when absent.
-    pub fn positional_i64(&self, name: &str) -> Result<Option<i64>, String> {
+    pub fn positional_i64(&self, name: &str) -> Result<Option<i64>, String > {
         when self.positional(name) {
             Option::Some(text) => {
                 when parse_i64(text.as_str()) {
@@ -994,7 +987,7 @@ extend Matches {
     }
 
     /// Value of a subcommand option (last occurrence wins).
-    pub fn sub_value(&self, name: &str) -> Option<String> {
+    pub fn sub_value(&self, name: &str) -> Option<String > {
         last_value(&self.sub_value_entries, name)
     }
 
@@ -1007,12 +1000,12 @@ extend Matches {
     }
 
     /// All values of a subcommand option.
-    pub fn sub_values(&self, name: &str) -> Vec<String> {
+    pub fn sub_values(&self, name: &str) -> Vec<String > {
         all_values(&self.sub_value_entries, name)
     }
 
     /// First value assigned to a subcommand positional argument.
-    pub fn sub_positional(&self, name: &str) -> Option<String> {
+    pub fn sub_positional(&self, name: &str) -> Option<String > {
         last_value_first(&self.sub_positional_entries, name)
     }
 
@@ -1025,7 +1018,7 @@ extend Matches {
     }
 
     /// All values assigned to a subcommand positional argument.
-    pub fn sub_positional_all(&self, name: &str) -> Vec<String> {
+    pub fn sub_positional_all(&self, name: &str) -> Vec<String > {
         all_values(&self.sub_positional_entries, name)
     }
 }
@@ -1033,12 +1026,12 @@ extend Matches {
 fn copy_key_values(dst: &mut Vec<KeyValue>, src: &Vec<KeyValue>) {
     for entry in src {
         dst.push(KeyValue {
-            key: entry.key.as_str().to_string(),
-            value: entry.value.as_str().to_string(),
-        });
+                key: entry.key.as_str().to_string(),
+                value: entry.value.as_str().to_string(),
+            } );
     }
 }
-fn last_value_first(entries: &Vec<KeyValue>, name: &str) -> Option<String> {
+fn last_value_first(entries: &Vec<KeyValue>, name: &str) -> Option<String > {
     for entry in entries {
         if entry.key.as_str() == name {
             return Option::Some(entry.value.as_str().to_string());
@@ -1048,7 +1041,7 @@ fn last_value_first(entries: &Vec<KeyValue>, name: &str) -> Option<String> {
 }
 
 /// Parse a signed decimal integer (surrounding whitespace is ignored).
-pub fn parse_i64(text: &str) -> Result<i64, String> {
+pub fn parse_i64(text: &str) -> Result<i64, String > {
     let trimmed = text.trim();
     if trimmed.len() == 0 {
         return Result::Err("expected an integer, got an empty string".to_string());
@@ -1065,7 +1058,11 @@ pub fn parse_i64(text: &str) -> Result<i64, String> {
     if start >= trimmed.len() {
         return Result::Err(format!("invalid integer `{}`", text));
     }
-    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    let limit: u64 = if negative {
+        9223372036854775808u64
+    } else {
+        9223372036854775807u64
+    } ;
     let mut magnitude: u64 = 0;
     let mut i = start;
     while i < trimmed.len() {
@@ -1087,7 +1084,7 @@ pub fn parse_i64(text: &str) -> Result<i64, String> {
 }
 
 /// Parse an unsigned decimal integer (surrounding whitespace is ignored).
-pub fn parse_u64(text: &str) -> Result<u64, String> {
+pub fn parse_u64(text: &str) -> Result<u64, String > {
     let trimmed = text.trim();
     if trimmed.len() == 0 {
         return Result::Err("expected an unsigned integer, got an empty string".to_string());
@@ -1111,7 +1108,7 @@ pub fn parse_u64(text: &str) -> Result<u64, String> {
 
 /// Parse a decimal floating-point number, including optional sign, fraction
 /// and decimal exponent (`1`, `-2.5`, `3e8`, `1.25E-3`).
-pub fn parse_f64(text: &str) -> Result<f64, String> {
+pub fn parse_f64(text: &str) -> Result<f64, String > {
     let trimmed = text.trim();
     let len = trimmed.len();
     if len == 0 {
@@ -1141,7 +1138,7 @@ pub fn parse_f64(text: &str) -> Result<f64, String> {
             i += 1;
             continue;
         }
-        if b == 46 && !seen_dot {
+        if b == 46 && ! seen_dot {
             seen_dot = true;
             i += 1;
             continue;
@@ -1211,14 +1208,12 @@ pub fn parse_f64(text: &str) -> Result<f64, String> {
 
 /// Parse a boolean value: `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`
 /// (case-insensitive).
-pub fn parse_bool(text: &str) -> Result<bool, String> {
+pub fn parse_bool(text: &str) -> Result<bool, String > {
     let lower = text.trim().to_lowercase();
-    if lower.as_str() == "true" || lower.as_str() == "1" || lower.as_str() == "yes" ||
-        lower.as_str() == "on" || lower.as_str() == "y" {
+    if lower.as_str() == "true" || lower.as_str() == "1" || lower.as_str() == "yes" || lower.as_str() == "on" || lower.as_str() == "y" {
         return Result::Ok(true);
     }
-    if lower.as_str() == "false" || lower.as_str() == "0" || lower.as_str() == "no" ||
-        lower.as_str() == "off" || lower.as_str() == "n" {
+    if lower.as_str() == "false" || lower.as_str() == "0" || lower.as_str() == "no" || lower.as_str() == "off" || lower.as_str() == "n" {
         return Result::Ok(false);
     }
     Result::Err(format!("invalid boolean `{}`", text))

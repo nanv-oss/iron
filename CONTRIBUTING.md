@@ -29,8 +29,8 @@ behavior changes.
 | `compiler/tests/e2e.rs` | End-to-end tests that compile Iron through C to native binaries, plus analyzer/linter/CLI coverage. |
 | `tests/` | Focused fixture projects (`pass/`, `compile_fail/`, `module_path/`, `c_interop/`) for borrow checks, modules and C interop. |
 | `runtime/include/ironrt.h` | Runtime C declarations shared by runtime sources and generated C. |
-| `runtime/src/` | Thin native runtime primitives: allocation and leak tracking (`memory.c`), strings/formatting (`strings.c`), IO (`io.c`), panics (`panic.c`), tagged `any` values (`any.c`) and Win32/POSIX platform services (`platform.c`). |
-| `std/*.fe` | Standard library sources embedded into the compiler: prelude, fs, io, env, time, process, thread, json, marshal and mem. |
+| `runtime/src/` | Thin native runtime primitives: allocation and leak tracking (`memory.c`), strings/formatting (`strings.c`), IO (`io.c`), panics (`panic.c`), tagged `any` values (`any.c`), Win32/POSIX platform services (`platform.c`), async tasks (`async.c`), crypto primitives (`crypto.c`), regex engine (`regex.c`), logger globals (`log.c`) and sockets (`net.c`). |
+| `std/*.fe` | Standard library sources embedded into the compiler: prelude, fs, io, env, time, process, thread, json, marshal, mem, math, async, crypto, regex, log, cli, net and http. |
 | `examples/` | Runnable Iron example programs. |
 | `benchmarks/` | Matched Iron and C benchmark programs plus `run.ps1`. |
 | `editors/vscode/` | Dependency-free VS Code extension: `extension.js`, TextMate grammar, snippets and language configuration. |

@@ -124,7 +124,7 @@ fn main() {
 ```
 compiler/src/       ironc library + binaries (lexer, parser, checker, TIR, IR cache/optimizer, codegen, linter, analyzer)
 runtime/            ironrt: memory, strings, I/O, dynamic values, platform, threads
-std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal, mem, math)
+std/                standard library written in Iron (prelude, fs, io, env, time, process, thread, json, marshal, mem, math, async, crypto, regex, log, cli, net, http)
 editors/vscode/     VS Code extension (syntax, IntelliSense, diagnostics, commands, snippets)
 examples/           runnable example programs
 benchmarks/         matched Iron and C benchmarks + run.ps1
@@ -369,6 +369,34 @@ println!("{} {}", bump(2), bump(3)); // mutates the closure's captured copy
   environment and releases it on drop. `fn` values are owning, non-`Copy` values.
 - `std::thread::spawn` accepts capturing closures as well as named functions; closure
   environments are released after the thread body finishes.
+
+### Async functions and `await`
+
+```rust
+use std::async::{block_on, sleep};
+
+async fn compute(id: i32) -> i32 {
+    sleep(5).await;
+    id * 2
+}
+
+fn main() {
+    let task = compute(21);        // starts immediately on a worker task
+    let value = block_on(task);    // joins the task and returns its result
+    println!("{}", value);         // 42
+}
+```
+
+- `async fn f(args) -> T` compiles to an eager task wrapper that starts the body on an OS
+  thread and returns `Future<T>`. The caller can keep doing work until it awaits or drops the
+  future.
+- `.await` joins the task and moves out its result. It is allowed inside `async fn` bodies and
+  in `std::async::block_on`; using it in a regular function is a compile error.
+- `Future<T>` owns the task handle and implements `Drop`: an unawaited future is joined and
+  its result is released when the future goes out of scope. `std::async::sleep(ms)` pauses the
+  current task; `yield_now()` yields a timeslice.
+- The runtime uses one OS thread per task (not a single-threaded reactor), so blocking work
+  inside a task does not stall other tasks unless it touches shared data.
 
 ## 2.7 Structs, methods and classes
 
@@ -1435,6 +1463,13 @@ is imported into every module.
 | `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |
 | `std::mem` | `alloc(size: usize) -> *mut c_void` for uninitialized heap memory and `free(ptr: *mut c_void)` to release it; low-level unchecked allocation with no use-after-free checking (blocks are tracked by `--leak-check`) |
 | `std::math` | `f64` math helpers over the platform C math library: constants (`PI`, `TAU`, `E`, `SQRT_2`, `FRAC_PI_2/3/4/6`, `LN_2`, `LN_10`, `LOG2_E`, `LOG10_E`, `BIG_*`, `SMALL_*`, `EPSILON_*`, `MAX_*`, `MIN_*`, `MIN_POSITIVE_*`); trig/hyperbolic (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`); powers/logs (`sqrt`, `cbrt`, `pow`, `hypot`, `exp`, `exp2`, `expm1`, `ln`, `log`, `log10`, `log2`, `log1p`, `log_base`); rounding/sign (`abs`, `fabs`, `floor`, `ceil`, `round`, `trunc`, `fract`, `signum`, `fmod`, `remainder`, `copysign`, `fma`, `min`, `max`, `clamp`); angles (`deg_to_rad`, `rad_to_deg`, `to_radians`, `to_degrees`); predicates/approximation (`is_nan`, `is_infinite`, `is_finite`, `approx_eq`, `approx_eq_f32`) |
+| `std::async` | `Future<T>` (automatic `Drop` joins and cleans up unawaited tasks), `sleep(ms)`, `yield_now()`, `block_on(future)`; `async fn` syntax |
+| `std::crypto` | Portable C17 primitives: `bytes`, `str::as_bytes`/`String::as_bytes`, `md5`/`sha1`/`sha256`/`sha512` (+`_hex`), `hmac_sha1`/`hmac_sha256`/`hmac_sha512` (+`_hex`), `hmac_sha256_text`/`_hex`, `pbkdf2_sha256`/`_hex`, `hex_encode`/`hex_decode`, `base64_encode`/`base64_decode`, `base64url_encode` (unpadded)/`base64url_decode`, `random_bytes`/`random_hex` (OS entropy), `constant_time_eq` |
+| `std::regex` | Backtracking engine: `Regex` (`new`, `with_flags`, `case_insensitive`, `multiline`, `dotall`, `find`, `find_from`, `find_all`, `is_match`, `captures`, `captures_from`, `replace`, `replace_all`, `split`, `count`, `capture_len`), `Match` (`start`, `end`, `len`, `is_empty`, `text`, `as_str`), `Captures` (`len`, `span`, `group`), flags `CASE_INSENSITIVE`, `MULTILINE`, `DOTALL`, `escape`. Supports UTF-8 literals, `.`, `^`/`$`, classes/ranges/shorthands (`\d \D \w \W \s \S`), word boundaries, capturing and `(?:...)` groups, alternation, greedy/lazy `* + ? {n,m}`, backreferences and `\x`/`\u` escapes; replacements expand `$0`..`$9`, `${n}`, `$$` |
+| `std::log` | `Level` (`Debug`, `Info`, `Warn`, `Error`, `Off`; `as_str`, `label`, `rank`, `allows`), `parse_level`, `Output` (`Stderr`, `Stdout`, `File`), `Logger` (`new`, `stderr`, `stdout`, `file`, `with_output`/`with_level`/`with_timestamps`/`with_target`, `enabled`, `format_line`, `log`, `debug`/`info`/`warn`/`error`); process-wide defaults via `level`/`set_level`, `output`/`set_output`, `timestamps`/`set_timestamps`, `logger`, `log`/`debug`/`info`/`warn`/`error`, `enabled`, `format_timestamp`, `init_from_env` (`IRON_LOG_LEVEL`, `IRON_LOG_FILE`, `IRON_LOG_TIMESTAMPS`) |
+| `std::cli` | `Command` builder (`new`, `about`, `version`, `flag`, `option`, `required_option`, `multi_option`, `positional`, `variadic_positional`, `subcommand`, `usage`, `help`, `version_text`, `parse`, `parse_env`, `parse_or_exit`, `parse_env_or_exit`), `ParseOutcome` (`Parsed`, `Help`, `Version`), `Matches` getters (`flag`/`has_flag`, `flag_count`, `value`, `value_or`, `require_value`, `values`, `value_i64`/`u64`/`f64`/`bool`, positional and subcommand accessors); typed helpers `parse_i64`, `parse_u64`, `parse_f64`, `parse_bool`. Supports `--flag`, `-f`, `--opt=value`, `--opt value`, bundled short flags, `-oVALUE`, `--`, defaults, required checks, variadic positionals and subcommands |
+| `std::net` | `resolve(host, port)`, `bytes`/`bytes_to_string`; `TcpListener` (`bind`, `accept`, `accept_timeout`, `local_addr`, `set_nonblocking`, `is_open`, `close`, `Drop`); `TcpStream` (`connect`, `connect_timeout`, `read`/`read_some`, `read_to_end`, `read_to_string`, `read_line`, `read_lines`, `write`, `write_bytes`, `write_line`, `shutdown_read`/`shutdown_write`/`shutdown`, `set_timeout_ms`, `set_nodelay`, `set_nonblocking`, `local_addr`, `peer_addr`, `is_open`, `close`, `Drop`); `UdpSocket` (`bind`, `connect`, `send`, `send_to`, `recv`, `recv_from`, `set_timeout_ms`, `set_nonblocking`, `local_addr`, `peer_addr`, `is_open`, `close`, `Drop`), `Datagram` (`data`, `from`, `len`, `is_empty`). Addresses use `host:port` with `[::1]:port` for IPv6 |
+| `std::http` | Plain HTTP/1.1 over `std::net`: `Method`, `parse_method`, `status_text`, `Header`, `Headers` (`add`, `set`, `get`, `get_all`, `contains`, `remove`, `push_header`, `clear`, `len`, `is_empty`, `clone_headers`), `Url` (`parse`, `request_target`, `host_header`, `socket_addr`, `query_param`), `QueryPair`/`parse_query`, `percent_encode`/`percent_decode`; `Request` and `Response` builders plus `serialize`, `body_bytes`, status predicates; `Client` (`new`, `with_timeout_ms`, `with_header`, `request`, `get`, `get_with_headers`, `post`, `put`, `delete`, `head`) and `get`/`post` helpers; `Server`, `Connection`, `read_request`, `read_response`, `write_response`. Client handles `Content-Length` and chunked responses; server handles one request per connection and writes `Connection: close` by default |
 
 `drop(value)` and `std::mem::drop(value)` are compiler-provided explicit-drop operations: they
 consume an owning value and run its destructor immediately. `std::mem::alloc`/`free` are raw,
@@ -1571,8 +1606,75 @@ fn main() -> Result<(), String> {
   provide byte/text conveniences without manual stream loops; binary values may include NUL
   and arbitrary bytes.
 
-Networking, HTTP, crypto, async, regex, logging, CLI and database modules are not
-implemented yet.
+### Networking, HTTP, crypto, regex, logging, CLI and async
+
+Most of these modules are thin Iron layers over small C runtime primitives: `std::net` uses
+Winsock 2 on Windows (linked automatically as `ws2_32`) or BSD sockets on POSIX,
+`std::crypto` contains portable C17 hash/HMAC/PBKDF2/encoding primitives, `std::regex` uses a
+portable bytecode backtracking engine with a step budget, and `std::async` uses OS threads with
+explicit joins. `std::log`, `std::cli` and `std::http` are implemented in Iron.
+
+```rust
+use std::async::block_on;
+use std::http::{Client, Request, Response, Server};
+
+fn handler(_request: &Request) -> Response {
+    Response::json("{\"ok\":true}")
+}
+
+async fn serve_once(server: Server) -> Result<(), String> {
+    server.serve_one(handler)
+}
+
+fn main() -> Result<(), String> {
+    let server = Server::bind("127.0.0.1:8080")?;
+    let addr = server.local_addr()?;
+    let task = serve_once(server);
+    let response = Client::new().get(format!("http://{}/health", addr.as_str()).as_str())?;
+    println!("{} {}", response.status, response.body.as_str());
+    block_on(task)
+}
+```
+
+```rust
+use std::crypto;
+use std::regex::Regex;
+use std::log;
+
+let digest = crypto::sha256_hex("hello".as_bytes().as_slice());
+let re = Regex::new("(\\w+)=(\\d+)").unwrap();
+let caps = re.captures("count=42").unwrap();
+log::set_timestamps(false);
+log::info("started");
+```
+
+Limitations and behavior notes:
+
+- `std::http` is plain HTTP/1.1 only (`http://`); HTTPS/TLS is not implemented. The server
+  handles one request per connection and writes `Connection: close`; the client sends
+  `Connection: close` by default, supports `Content-Length` and chunked response bodies, and
+  uses blocking sockets with configurable timeouts.
+- `std::net` sockets are blocking by default with optional timeouts, non-blocking mode and
+  shutdown helpers; there is no event loop or DNS-SRV/Unix-domain socket support. Resolved
+  numeric addresses are returned as `host:port` strings.
+- `std::async` tasks run eagerly on OS threads; `.await`/`block_on` join them. There is no
+  work-stealing scheduler or cancellation protocol, and panics abort the process.
+- `std::regex` is a backtracking engine (no look-around or inline flag groups); use
+  `(?:...)` for non-capturing groups and `\x`/`\u` escapes. Long-running matches are bounded by
+  an internal step budget and fail to match rather than hanging.
+- `std::log` uses a process-wide default configuration plus explicit `Logger` values; output
+  files are appended per line. `init_from_env` reads `IRON_LOG_LEVEL`, `IRON_LOG_FILE` and
+  `IRON_LOG_TIMESTAMPS`.
+- `std::cli` parses `--flag`, `-f`, bundled short flags, `--opt=value`, `--opt value`,
+  `-oVALUE`, `--` terminators, repeated flags/options, required options, defaults, variadic
+  positionals and one level of subcommands; parse errors do not print automatically unless
+  `parse_or_exit`/`parse_env_or_exit` is used.
+- `std::crypto` provides hashing, HMAC, PBKDF2-HMAC-SHA256, hex/base64/base64url encodings,
+  OS-backed random bytes and constant-time equality. It is not a TLS or password-storage
+  framework.
+- **Database clients are intentionally not part of the standard library**; projects can use
+  `extern "C"`/native library linking or source modules. See the
+  [limits and roadmap](#8-project-status-limits-and-roadmap) for the full list of boundaries.
 
 ---
 
@@ -2195,8 +2297,12 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   (IronStr/IronString, formatting, search/trim/case, debug escaping, C-string view), `io.c`,
   `panic.c`, `any.c` (tagged values + drop), `platform.c` (low-level OS/file-stream, env, time
   and thread primitives: Win32 and POSIX paths; threads accept `IronClosure` and release
-  captured environments). `IronClosure` is defined in `ironrt.h`. Standard library logic
-  lives in `std/*.fe`; JSON, marshaling, UTF-8/UTF-16 conversion, line input, env
+  captured environments), `async.c` (thread-backed tasks with join/drop callbacks),
+  `crypto.c` (portable hashing/HMAC/PBKDF2/encodings/OS randomness), `regex.c` (backtracking
+  regex compiler/VM), `log.c` (process-wide logger defaults) and `net.c` (Winsock 2/POSIX
+  TCP/UDP sockets, timeouts, address formatting and resolution). `IronClosure` is defined in
+  `ironrt.h`. Standard library logic lives in `std/*.fe`; JSON, HTTP, CLI, logging, regex
+  wrappers, networking types, marshaling, UTF-8/UTF-16 conversion, line input, env
   arguments/variables, process exit and high-level filesystem operations use `extern "C"`
   interop over these thin primitives. Without `--leak-check`, the allocator does no header or
   liveness validation; `std::mem` pointers are entirely caller-managed.
@@ -2274,6 +2380,13 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   name resolution, hover/completion/go-to-definition support and linter checks.
 - Optimizer: constant folding for integer/boolean/char expressions in addition to branch,
   unreachable-statement and unused-local elimination.
+- Async/await: `async fn` lowering with worker/wrapper functions, `Future<T>` handles,
+  `.await` joins with move-out results, `block_on`, `sleep`/`yield_now`, automatic drop of
+  unawaited tasks and result-drop callbacks in the thread-backed runtime.
+- Standard library: `std::fs` (paths, metadata, directory walking, options, streams), JSON,
+  marshaling, raw allocation, math, `std::net` TCP/UDP/resolve, plain HTTP/1.1 `std::http`
+  client/server, `std::crypto`, `std::regex`, `std::log`, `std::cli`, `std::async`, IO, env,
+  time, process, thread and string extensions, all covered by leak-checked e2e tests.
 - Incremental compilation and optimization: per-file TIR cache with source/config
   fingerprints, IR merge before codegen, dead-code elimination for unreferenced
   functions/types/globals/traits with `@volatile` / `@keep` roots, redundant-code
@@ -2284,7 +2397,7 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 ## Known limitations
 
 1. Panics abort without unwinding, so destructors do not run for values live at the panic
-   point; `async`/`await` is unsupported; struct update syntax is not allowed on `Drop` types.
+   point; struct update syntax is not allowed on `Drop` types.
    Capturing closures capture by value (not by reference) and do not support capturing
    borrowed references with lifetime checking beyond their source scope.
 2. `i128`/`u128` not supported by the MSVC backend; Iron-level optimization is limited to
@@ -2301,7 +2414,12 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
    requires `Copy` items.
 6. Module paths apply to `mod name;` resolution; `use` paths resolve against declared modules.
-7. `std` is compact: prelude, fs, io, env, time, process, thread, json, marshal, mem; no networking/HTTP/async, crypto, regex, logging, CLI or database modules.
+7. `std` covers prelude, fs, io, env, time, process, thread, json, marshal, mem, math, async,
+   crypto, regex, log, cli, net and http. It intentionally has no database module; use
+   `extern "C"`/native library linking or source modules. `std::http` is plain HTTP/1.1 only
+   (no TLS/HTTPS), networking sockets are blocking-style with optional timeouts/non-blocking
+   mode and no event loop, async tasks run on OS threads rather than a cooperative reactor,
+   and regex matching is backtracking with a step budget.
 8. Named-parameter macros are expression-level and call-by-name; token-tree `macro_rules!`
    supports literal/group/metavariable matching and multiple rules but not repetition
    (`$(...)*`) or item-position expansions, and token-tree expansion resolves template names
@@ -2318,12 +2436,13 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 ## Roadmap
 
 1. Unwinding destructors on panic (currently abort-on-panic by design).
-2. `async` runtime and richer closure capture modes (by-reference captures).
+2. Richer closure capture modes (by-reference captures) and cooperative async scheduling.
 3. Generated C headers for exported APIs and richer C interop helpers.
 4. Macro repetition/pattern syntax, user-defined derive/procedural macros, formatter/AST
    reflow refinements and additional LSP features (incremental sync, code actions, call
    hierarchy).
-5. Larger standard library: networking, HTTP, crypto, regex, logging, CLI and database modules.
+5. TLS/HTTPS support for `std::http`, non-blocking/event-driven networking conveniences and
+   additional standard-library protocols.
 
 ---
 

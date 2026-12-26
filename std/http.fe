@@ -13,7 +13,9 @@
 //! ```
 
 use std::net;
-use std::net::{TcpListener, TcpStream};
+use std::net:: {
+    TcpListener, TcpStream
+} ;
 
 /// HTTP request method.
 pub enum Method {
@@ -46,7 +48,7 @@ extend Method {
 }
 
 /// Parse an HTTP method name.
-pub fn parse_method(text: &str) -> Option<Method> {
+pub fn parse_method(text: &str) -> Option<Method > {
     let upper = text.trim().to_uppercase();
     if upper.as_str() == "GET" {
         return Option::Some(Method::Get);
@@ -212,15 +214,17 @@ pub struct Headers {
 extend Headers {
     /// Create an empty header collection.
     pub fn new() -> Headers {
-        Headers { entries: Vec::new() }
+        Headers {
+            entries: Vec::new()
+        }
     }
 
     /// Append a header without removing existing values with the same name.
     pub fn add(&mut self, name: &str, value: &str) {
         self.entries.push(Header {
-            name: name.to_string(),
-            value: value.to_string(),
-        });
+                name: name.to_string(),
+                value: value.to_string(),
+            } );
     }
 
     /// Replace all existing values for `name` with a single value.
@@ -234,14 +238,14 @@ extend Headers {
             }
         }
         self.entries.push(Header {
-            name: name.to_string(),
-            value: value.to_string(),
-        });
+                name: name.to_string(),
+                value: value.to_string(),
+            } );
     }
 
     /// First value for `name`, or `None`.
-    pub fn get(&self, name: &str) -> Option<String> {
-        for item in &self.entries {
+    pub fn get(&self, name: &str) -> Option<String > {
+        for item in&self.entries {
             if eq_ignore_case(item.name.as_str(), name) {
                 return Option::Some(item.value.as_str().to_string());
             }
@@ -250,9 +254,9 @@ extend Headers {
     }
 
     /// All values for `name`, in order.
-    pub fn get_all(&self, name: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for item in &self.entries {
+    pub fn get_all(&self, name: &str) -> Vec<String > {
+        let mut out: Vec<String > = Vec::new();
+        for item in&self.entries {
             if eq_ignore_case(item.name.as_str(), name) {
                 out.push(item.value.as_str().to_string());
             }
@@ -262,7 +266,7 @@ extend Headers {
 
     /// Whether a header named `name` is present.
     pub fn contains(&self, name: &str) -> bool {
-        for item in &self.entries {
+        for item in&self.entries {
             if eq_ignore_case(item.name.as_str(), name) {
                 return true;
             }
@@ -300,9 +304,9 @@ extend Headers {
     /// Append a header line directly from an existing [`Header`].
     pub fn push_header(&mut self, header: &Header) {
         self.entries.push(Header {
-            name: header.name.as_str().to_string(),
-            value: header.value.as_str().to_string(),
-        });
+                name: header.name.as_str().to_string(),
+                value: header.value.as_str().to_string(),
+            } );
     }
 }
 
@@ -326,16 +330,18 @@ pub struct QueryPair {
 }
 
 fn hex_value(b: u8) -> i64 {
-    if b >= 48 && b <= 57 {
-        return (b as i64) - 48;
+    let v = b as i64;
+    if v >= 48 && v <= 57 {
+        return v - 48;
     }
-    if b >= 65 && b <= 70 {
-        return (b as i64) - 55;
+    if v >= 65 && v <= 70 {
+        return v - 55;
     }
-    if b >= 97 && b <= 102 {
-        return (b as i64) - 87;
+    if v >= 97 && v <= 102 {
+        return v - 87;
     }
-    return -1;
+    let sentinel: i64 = -1;
+    return sentinel;
 }
 
 /// Percent-encode a string for use in a URL component.
@@ -345,13 +351,12 @@ pub fn percent_encode(text: &str) -> String {
     let mut i = 0;
     while i < text.len() {
         let b = text.byte_at(i);
-        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
-            (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126;
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126;
         if unreserved {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(hex.byte_at((b >> 4) as usize) as char);
+            out.push(hex.byte_at((b>>4) as usize) as char);
             out.push(hex.byte_at((b & 15) as usize) as char);
         }
         i += 1;
@@ -359,8 +364,8 @@ pub fn percent_encode(text: &str) -> String {
     out
 }
 
-fn percent_decode_bytes(text: &str, plus_as_space: bool) -> Result<String, String> {
-    let mut bytes: Vec<u8> = Vec::new();
+fn percent_decode_bytes(text: &str, plus_as_space: bool) -> Result<String, String > {
+    let mut bytes: Vec<u8 > = Vec::new();
     let mut i = 0;
     while i < text.len() {
         let b = text.byte_at(i);
@@ -387,13 +392,13 @@ fn percent_decode_bytes(text: &str, plus_as_space: bool) -> Result<String, Strin
 }
 
 /// Decode percent-escapes in a URL component.
-pub fn percent_decode(text: &str) -> Result<String, String> {
+pub fn percent_decode(text: &str) -> Result<String, String > {
     percent_decode_bytes(text, false)
 }
 
 /// Parse a URL query string into decoded key/value pairs.
-pub fn parse_query(query: &str) -> Vec<QueryPair> {
-    let mut out: Vec<QueryPair> = Vec::new();
+pub fn parse_query(query: &str) -> Vec<QueryPair > {
+    let mut out: Vec<QueryPair > = Vec::new();
     let mut start: usize = 0;
     let mut i: usize = 0;
     let len = query.len();
@@ -412,12 +417,14 @@ pub fn parse_query(query: &str) -> Vec<QueryPair> {
                 let key = when percent_decode_bytes(raw_key.as_str(), true) {
                     Result::Ok(v) => v,
                     Result::Err(_) => raw_key.as_str().to_string(),
-                };
+                } ;
                 let value = when percent_decode_bytes(raw_val.as_str(), true) {
                     Result::Ok(v) => v,
                     Result::Err(_) => raw_val.as_str().to_string(),
-                };
-                out.push(QueryPair { key: key, value: value });
+                } ;
+                out.push(QueryPair {
+                        key: key, value: value
+                    } );
             }
             start = i + 1;
         }
@@ -426,19 +433,7 @@ pub fn parse_query(query: &str) -> Vec<QueryPair> {
     out
 }
 
-fn find_first(text: &str, a: u8, b: u8) -> i64 {
-    let mut i = 0;
-    while i < text.len() {
-        let c = text.byte_at(i);
-        if c == a || c == b {
-            return i as i64;
-        }
-        i += 1;
-    }
-    return -1;
-}
-
-fn parse_decimal_u16(text: &str) -> Result<u16, String> {
+fn parse_decimal_u16(text: &str) -> Result<u16, String > {
     if text.len() == 0 {
         return Result::Err(String::from("empty number"));
     }
@@ -458,7 +453,7 @@ fn parse_decimal_u16(text: &str) -> Result<u16, String> {
     Result::Ok(value as u16)
 }
 
-fn parse_decimal_usize(text: &str) -> Result<usize, String> {
+fn parse_decimal_usize(text: &str) -> Result<usize, String > {
     if text.len() == 0 {
         return Result::Err(String::from("empty number"));
     }
@@ -479,7 +474,7 @@ fn parse_decimal_usize(text: &str) -> Result<usize, String> {
     Result::Ok(value as usize)
 }
 
-fn parse_hex_usize(text: &str) -> Result<usize, String> {
+fn parse_hex_usize(text: &str) -> Result<usize, String > {
     if text.len() == 0 {
         return Result::Err(String::from("empty hexadecimal number"));
     }
@@ -501,21 +496,21 @@ fn parse_hex_usize(text: &str) -> Result<usize, String> {
 
 extend Url {
     /// Parse an absolute `http://host[:port][/path][?query]` URL.
-    pub fn parse(input: &str) -> Result<Url, String> {
+    pub fn parse(input: &str) -> Result<Url, String > {
         let trimmed = input.trim();
         let hash = trimmed.find("#");
         let without_fragment = if hash >= 0 {
             trimmed.substring(0, hash as usize)
         } else {
             trimmed.to_string()
-        };
+        } ;
         let scheme_end = without_fragment.find("://");
         if scheme_end < 0 {
             return Result::Err(String::from("URL must include a scheme"));
         }
         let scheme_pos = scheme_end as usize;
         let scheme = without_fragment.substring(0, scheme_pos);
-        if !eq_ignore_case(scheme.as_str(), "http") {
+        if! eq_ignore_case(scheme.as_str(), "http") {
             if eq_ignore_case(scheme.as_str(), "https") {
                 return Result::Err(String::from("HTTPS is not supported by std::http"));
             }
@@ -590,12 +585,12 @@ extend Url {
             path = String::from("/");
         }
         Result::Ok(Url {
-            scheme: scheme,
-            host: host,
-            port: port_value,
-            path: path,
-            query: query,
-        })
+                scheme: scheme,
+                host: host,
+                port: port_value,
+                path: path,
+                query: query,
+            } )
     }
 
     /// Request target (`/path` plus `?query` when present).
@@ -634,9 +629,9 @@ extend Url {
     }
 
     /// First query parameter with the given decoded name.
-    pub fn query_param(&self, name: &str) -> Option<String> {
+    pub fn query_param(&self, name: &str) -> Option<String > {
         let pairs = parse_query(self.query.as_str());
-        for pair in &pairs {
+        for pair in&pairs {
             if pair.key.as_str() == name {
                 return Option::Some(pair.value.as_str().to_string());
             }
@@ -679,7 +674,7 @@ fn split_target(target: &str) -> TargetParts {
         return TargetParts {
             path: target.to_string(),
             query: String::new(),
-        };
+        } ;
     }
     let pos = q as usize;
     let path = target.substring(0, pos);
@@ -743,9 +738,9 @@ extend Request {
     }
 
     /// First query parameter with the given decoded name.
-    pub fn query_param(&self, name: &str) -> Option<String> {
+    pub fn query_param(&self, name: &str) -> Option<String > {
         let pairs = parse_query(self.query.as_str());
-        for pair in &pairs {
+        for pair in&pairs {
             if pair.key.as_str() == name {
                 return Option::Some(pair.value.as_str().to_string());
             }
@@ -754,7 +749,7 @@ extend Request {
     }
 
     /// Body as raw bytes.
-    pub fn body_bytes(&self) -> Vec<u8> {
+    pub fn body_bytes(&self) -> Vec<u8 > {
         net::bytes(self.body.as_str())
     }
 
@@ -768,10 +763,10 @@ extend Request {
         out.push_str(self.version.as_str());
         out.push_str("\r\n");
         let mut headers = self.headers.clone_headers();
-        if !headers.contains("Content-Length") {
+        if! headers.contains("Content-Length") {
             headers.set("Content-Length", format!("{}", self.body.len()).as_str());
         }
-        for header in &headers.entries {
+        for header in&headers.entries {
             out.push_str(header.name.as_str());
             out.push_str(": ");
             out.push_str(header.value.as_str());
@@ -860,7 +855,7 @@ extend Response {
     }
 
     /// Body as raw bytes.
-    pub fn body_bytes(&self) -> Vec<u8> {
+    pub fn body_bytes(&self) -> Vec<u8 > {
         net::bytes(self.body.as_str())
     }
 
@@ -894,13 +889,13 @@ extend Response {
         out.push_str(self.reason.as_str());
         out.push_str("\r\n");
         let mut headers = self.headers.clone_headers();
-        if !headers.contains("Connection") {
+        if! headers.contains("Connection") {
             headers.set("Connection", "close");
         }
-        if self.status != 204 && self.status != 304 && !headers.contains("Content-Length") {
+        if self.status != 204 && self.status != 304 && ! headers.contains("Content-Length") {
             headers.set("Content-Length", format!("{}", self.body.len()).as_str());
         }
-        for header in &headers.entries {
+        for header in&headers.entries {
             out.push_str(header.name.as_str());
             out.push_str(": ");
             out.push_str(header.value.as_str());
@@ -916,15 +911,15 @@ extend Headers {
     /// Copy all headers into a new collection.
     pub fn clone_headers(&self) -> Headers {
         let mut out = Headers::new();
-        for item in &self.entries {
+        for item in&self.entries {
             out.push_header(item);
         }
         out
     }
 }
 
-fn split_ws(line: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn split_ws(line: &str) -> Vec<String > {
+    let mut out: Vec<String > = Vec::new();
     let mut i: usize = 0;
     let len = line.len();
     while i < len {
@@ -942,7 +937,7 @@ fn split_ws(line: &str) -> Vec<String> {
     out
 }
 
-fn read_headers(stream: &mut TcpStream) -> Result<Headers, String> {
+fn read_headers(stream: &mut TcpStream) -> Result<Headers, String > {
     let mut headers = Headers::new();
     loop {
         let maybe = stream.read_line()?;
@@ -965,7 +960,7 @@ fn read_headers(stream: &mut TcpStream) -> Result<Headers, String> {
     Result::Ok(headers)
 }
 
-fn read_exact(stream: &mut TcpStream, len: usize) -> Result<String, String> {
+fn read_exact(stream: &mut TcpStream, len: usize) -> Result<String, String > {
     let mut out = String::new();
     let mut remaining = len;
     while remaining > 0 {
@@ -987,7 +982,7 @@ fn header_has_chunked(headers: &Headers) -> bool {
     }
 }
 
-fn read_chunked(stream: &mut TcpStream) -> Result<String, String> {
+fn read_chunked(stream: &mut TcpStream) -> Result<String, String > {
     let mut body = String::new();
     loop {
         let maybe = stream.read_line()?;
@@ -1001,7 +996,7 @@ fn read_chunked(stream: &mut TcpStream) -> Result<String, String> {
             trimmed.substring(0, semi as usize)
         } else {
             trimmed.as_str().to_string()
-        };
+        } ;
         let size = parse_hex_usize(size_text.trim())?;
         if size == 0 {
             loop {
@@ -1026,7 +1021,7 @@ fn read_chunked(stream: &mut TcpStream) -> Result<String, String> {
     Result::Ok(body)
 }
 
-fn read_message_body(stream: &mut TcpStream, headers: &Headers, no_body: bool) -> Result<String, String> {
+fn read_message_body(stream: &mut TcpStream, headers: &Headers, no_body: bool) -> Result<String, String > {
     if no_body {
         return Result::Ok(String::new());
     }
@@ -1043,7 +1038,7 @@ fn read_message_body(stream: &mut TcpStream, headers: &Headers, no_body: bool) -
 }
 
 /// Read and parse one HTTP request from a connected stream.
-pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+pub fn read_request(stream: &mut TcpStream) -> Result<Request, String > {
     let maybe = stream.read_line()?;
     if maybe.is_none() {
         return Result::Err(String::from("connection closed before request"));
@@ -1059,10 +1054,10 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let method = when parse_method(tokens[0].as_str()) {
         Option::Some(m) => m,
         Option::None => return Result::Err(format!("unsupported HTTP method `{}`", tokens[0].as_str())),
-    };
+    } ;
     let target = tokens[1].as_str();
     let version = tokens[2].as_str().to_string();
-    if !version.starts_with("HTTP/") {
+    if! version.starts_with("HTTP/") {
         return Result::Err(String::from("unsupported HTTP version"));
     }
     let headers = read_headers(stream)?;
@@ -1071,18 +1066,18 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let path = split.path;
     let query = split.query;
     Result::Ok(Request {
-        method: method,
-        path: path,
-        query: query,
-        version: version,
-        headers: headers,
-        body: body,
-    })
+            method: method,
+            path: path,
+            query: query,
+            version: version,
+            headers: headers,
+            body: body,
+        } )
 }
 
 /// Read and parse one HTTP response, skipping the body for HEAD requests and
 /// statuses that cannot have a body.
-pub fn read_response(stream: &mut TcpStream, request_method: Method) -> Result<Response, String> {
+pub fn read_response(stream: &mut TcpStream, request_method: Method) -> Result<Response, String > {
     let maybe = stream.read_line()?;
     if maybe.is_none() {
         return Result::Err(String::from("connection closed before response"));
@@ -1112,8 +1107,7 @@ pub fn read_response(stream: &mut TcpStream, request_method: Method) -> Result<R
         final_reason = status_text(code_u16);
     }
     let headers = read_headers(stream)?;
-    let no_body = request_method.as_str() == "HEAD" || code_u16 == 204 ||
-        code_u16 == 304 || (code_u16 >= 100 && code_u16 < 200);
+    let no_body = request_method.as_str() == "HEAD" || code_u16 == 204 || code_u16 == 304 || (code_u16 >= 100 && code_u16 < 200);
     let body: String = if no_body {
         String::new()
     } else if header_has_chunked(&headers) {
@@ -1124,18 +1118,18 @@ pub fn read_response(stream: &mut TcpStream, request_method: Method) -> Result<R
         read_exact(stream, length)?
     } else {
         stream.read_to_string()?
-    };
+    } ;
     Result::Ok(Response {
-        status: code_u16,
-        reason: final_reason,
-        version: version,
-        headers: headers,
-        body: body,
-    })
+            status: code_u16,
+            reason: final_reason,
+            version: version,
+            headers: headers,
+            body: body,
+        } )
 }
 
 /// Write a response to a stream.
-pub fn write_response(stream: &TcpStream, response: &Response) -> Result<(), String> {
+pub fn write_response(stream: &TcpStream, response: &Response) -> Result<(), String > {
     let data = response.serialize();
     stream.write(data.as_str())
 }
@@ -1168,24 +1162,24 @@ extend Client {
     }
 
     /// Send a request and return the parsed response.
-    pub fn request(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String> {
+    pub fn request(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String > {
         let parsed = Url::parse(url)?;
         let mut stream = TcpStream::connect_timeout(parsed.socket_addr().as_str(), self.timeout_ms)?;
         stream.set_timeout_ms(self.timeout_ms)?;
         let mut req = Request::new(method, parsed.request_target().as_str());
         let mut merged = Headers::new();
-        for header in &headers.entries {
+        for header in&headers.entries {
             merged.add(header.name.as_str(), header.value.as_str());
         }
-        for header in &self.default_headers.entries {
-            if !merged.contains(header.name.as_str()) {
+        for header in&self.default_headers.entries {
+            if! merged.contains(header.name.as_str()) {
                 merged.add(header.name.as_str(), header.value.as_str());
             }
         }
-        if !merged.contains("Host") {
+        if! merged.contains("Host") {
             merged.set("Host", parsed.host_header().as_str());
         }
-        if !merged.contains("Connection") {
+        if! merged.contains("Connection") {
             merged.set("Connection", "close");
         }
         req.headers = merged;
@@ -1196,49 +1190,49 @@ extend Client {
     }
 
     /// Send a `GET` request.
-    pub fn get(&self, url: &str) -> Result<Response, String> {
+    pub fn get(&self, url: &str) -> Result<Response, String > {
         let headers = Headers::new();
         self.request(Method::Get, url, &headers, "")
     }
 
     /// Send a `GET` request with extra headers.
-    pub fn get_with_headers(&self, url: &str, headers: &Headers) -> Result<Response, String> {
+    pub fn get_with_headers(&self, url: &str, headers: &Headers) -> Result<Response, String > {
         self.request(Method::Get, url, headers, "")
     }
 
     /// Send a `POST` request with the given body and no extra headers.
-    pub fn post(&self, url: &str, body: &str) -> Result<Response, String> {
+    pub fn post(&self, url: &str, body: &str) -> Result<Response, String > {
         let mut headers = Headers::new();
         headers.set("Content-Type", "text/plain; charset=utf-8");
         self.request(Method::Post, url, &headers, body)
     }
 
     /// Send a `PUT` request with the given body.
-    pub fn put(&self, url: &str, body: &str) -> Result<Response, String> {
+    pub fn put(&self, url: &str, body: &str) -> Result<Response, String > {
         let headers = Headers::new();
         self.request(Method::Put, url, &headers, body)
     }
 
     /// Send a `DELETE` request.
-    pub fn delete(&self, url: &str) -> Result<Response, String> {
+    pub fn delete(&self, url: &str) -> Result<Response, String > {
         let headers = Headers::new();
         self.request(Method::Delete, url, &headers, "")
     }
 
     /// Send a `HEAD` request.
-    pub fn head(&self, url: &str) -> Result<Response, String> {
+    pub fn head(&self, url: &str) -> Result<Response, String > {
         let headers = Headers::new();
         self.request(Method::Head, url, &headers, "")
     }
 }
 
 /// Send a `GET` request using the default client.
-pub fn get(url: &str) -> Result<Response, String> {
+pub fn get(url: &str) -> Result<Response, String > {
     Client::new().get(url)
 }
 
 /// Send a `POST` request using the default client.
-pub fn post(url: &str, body: &str) -> Result<Response, String> {
+pub fn post(url: &str, body: &str) -> Result<Response, String > {
     Client::new().post(url, body)
 }
 
@@ -1253,17 +1247,17 @@ pub struct Connection {
 
 extend Connection {
     /// Read one request from the connection.
-    pub fn read_request(&mut self) -> Result<Request, String> {
+    pub fn read_request(&mut self) -> Result<Request, String > {
         read_request(&mut self.stream)
     }
 
     /// Write one response to the connection.
-    pub fn write_response(&self, response: &Response) -> Result<(), String> {
+    pub fn write_response(&self, response: &Response) -> Result<(), String > {
         write_response(&self.stream, response)
     }
 
     /// Read a request, call `handler`, and write the returned response.
-    pub fn handle(&mut self, handler: fn(&Request) -> Response) -> Result<(), String> {
+    pub fn handle(&mut self, handler: fn(&Request) -> Response) -> Result<(), String > {
         let request = self.read_request()?;
         let response = handler(&request);
         self.write_response(&response)
@@ -1287,36 +1281,42 @@ pub struct Server {
 
 extend Server {
     /// Bind an HTTP server listener to `addr` (for example `127.0.0.1:8080`).
-    pub fn bind(addr: &str) -> Result<Server, String> {
+    pub fn bind(addr: &str) -> Result<Server, String > {
         when TcpListener::bind(addr) {
-            Result::Ok(listener) => Result::Ok(Server { listener: listener }),
+            Result::Ok(listener) => Result::Ok(Server {
+                    listener: listener
+                } ),
             Result::Err(err) => Result::Err(err),
         }
     }
 
     /// The address the server is listening on.
-    pub fn local_addr(&self) -> Result<String, String> {
+    pub fn local_addr(&self) -> Result<String, String > {
         self.listener.local_addr()
     }
 
     /// Accept the next connection.
-    pub fn accept(&self) -> Result<Connection, String> {
+    pub fn accept(&self) -> Result<Connection, String > {
         when self.listener.accept() {
-            Result::Ok(stream) => Result::Ok(Connection { stream: stream }),
+            Result::Ok(stream) => Result::Ok(Connection {
+                    stream: stream
+                } ),
             Result::Err(err) => Result::Err(err),
         }
     }
 
     /// Accept the next connection, waiting at most `timeout_ms` milliseconds.
-    pub fn accept_timeout(&self, timeout_ms: u64) -> Result<Connection, String> {
+    pub fn accept_timeout(&self, timeout_ms: u64) -> Result<Connection, String > {
         when self.listener.accept_timeout(timeout_ms) {
-            Result::Ok(stream) => Result::Ok(Connection { stream: stream }),
+            Result::Ok(stream) => Result::Ok(Connection {
+                    stream: stream
+                } ),
             Result::Err(err) => Result::Err(err),
         }
     }
 
     /// Accept a single connection, handle one request and close it.
-    pub fn serve_one(&self, handler: fn(&Request) -> Response) -> Result<(), String> {
+    pub fn serve_one(&self, handler: fn(&Request) -> Response) -> Result<(), String > {
         let mut connection = self.accept()?;
         let result = connection.handle(handler);
         connection.close();
@@ -1324,7 +1324,7 @@ extend Server {
     }
 
     /// Accept and handle connections forever.
-    pub fn serve_forever(&self, handler: fn(&Request) -> Response) -> Result<(), String> {
+    pub fn serve_forever(&self, handler: fn(&Request) -> Response) -> Result<(), String > {
         loop {
             let mut connection = self.accept()?;
             when connection.handle(handler) {

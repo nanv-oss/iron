@@ -260,10 +260,14 @@ The standard library is part of the source graph, not a precompiled monolith.
 Iron's standard library is deliberately modest and written in Iron wherever it can be. It
 covers the core things a program usually needs—`Option` and `Result`, file-system access
 including streaming file handles, IO, environment, time, processes, threads, JSON, string and
-C-string/UTF-16 helpers—without pretending to be an entire operating system abstraction.
-High-level filesystem, JSON, marshaling, IO and environment logic lives in Iron over thin
-`extern "C"` primitives; `std::mem` exposes the runtime allocator's raw `alloc`/`free` pair
-for explicit low-level work, while ordinary owning types remain the default.
+C-string/UTF-16 helpers, networking sockets, a plain HTTP/1.1 client/server, hashing/HMAC/
+PBKDF2/encodings/randomness, regular expressions, logging, CLI parsing and thread-backed
+async/await—without pretending to be an entire operating system abstraction. High-level
+filesystem, JSON, HTTP, CLI, logging, crypto, regex, networking and environment logic lives in
+Iron over thin `extern "C"` primitives; `std::mem` exposes the runtime allocator's raw
+`alloc`/`free` pair for explicit low-level work, while ordinary owning types remain the default.
+Database drivers are intentionally outside the standard library; use C interop or source
+modules for those. See [The Iron Book](IRONBOOK.md#5-standard-library) for the module reference.
 
 Everything in it follows the source-first rule. The standard library and runtime are compiled
 into the program with the same settings, target, and optimization pipeline. If your program
@@ -358,8 +362,8 @@ These costs are worth paying because the alternative is a stack of hidden assump
 addresses the cost with per-file IR caching, whole-program optimization, dead-code removal, a
 small runtime, and a compiler designed to be invoked directly on a project root.
 
-Iron is also still growing. It does not yet have a package manager, async/await, generated C
-headers, user-defined procedural/derive macros, or full generic lifetime subtyping. Its borrow
+Iron is also still growing. It does not yet have a package manager, generated C headers,
+user-defined procedural/derive macros, or full generic lifetime subtyping. Its borrow
 checker is NLL-style and field-precise, loans are released after their last use, and
 reference/slice origins are checked at function boundaries and through calls and temporaries;
 early release is conservative across loop back-edges. Closures capture outer variables by

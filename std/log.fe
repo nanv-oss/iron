@@ -86,7 +86,7 @@ extend Level {
 }
 
 /// Parse a level name (`debug`, `info`, `warn`/`warning`, `error`, `off`).
-pub fn parse_level(text: &str) -> Option<Level> {
+pub fn parse_level(text: &str) -> Option<Level > {
     let lower = text.trim().to_lowercase();
     if lower.as_str() == "debug" {
         return Option::Some(Level::Debug);
@@ -326,7 +326,7 @@ extend Logger {
     /// Returns `true` when a line was written.
     pub fn log(&self, level: Level, message: &str) -> bool {
         let rank = level.rank();
-        if !self.enabled(level_from_rank(rank)) {
+        if! self.enabled(level_from_rank(rank)) {
             return false;
         }
         let line = self.format_line(level_from_rank(rank), message);
@@ -380,7 +380,7 @@ pub fn output() -> Output {
 
 /// Set the process-wide default output destination.
 pub fn set_output(new_output: Output) {
-    when &new_output {
+    when & new_output {
         Output::Stderr => iron_log_set_global_dest(0, ""),
         Output::Stdout => iron_log_set_global_dest(1, ""),
         Output::File(path) => iron_log_set_global_dest(2, path.as_str()),
