@@ -380,7 +380,7 @@ pub fn output() -> Output {
 
 /// Set the process-wide default output destination.
 pub fn set_output(new_output: Output) {
-    when new_output {
+    when &new_output {
         Output::Stderr => iron_log_set_global_dest(0, ""),
         Output::Stdout => iron_log_set_global_dest(1, ""),
         Output::File(path) => iron_log_set_global_dest(2, path.as_str()),

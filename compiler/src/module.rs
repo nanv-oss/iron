@@ -103,6 +103,7 @@ pub fn load_project_with_overrides(
         ("crypto", include_str!("../../std/crypto.fe")),
         ("regex", include_str!("../../std/regex.fe")),
         ("log", include_str!("../../std/log.fe")),
+        ("cli", include_str!("../../std/cli.fe")),
     ];
     let base_dir = root_file
         .parent()

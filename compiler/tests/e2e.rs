@@ -4056,3 +4056,200 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn cli_parsing_help_subcommands_and_typed_values() {
+    let files = &[(
+        "root.fe",
+        r#"use std::cli;
+use std::cli::{Command, ParseOutcome};
+
+fn parse_ok(cmd: &Command, args: &[String]) -> cli::Matches {
+    when cmd.parse(args).unwrap() {
+        ParseOutcome::Parsed(m) => m,
+        ParseOutcome::Help(_) => panic!("unexpected help"),
+        ParseOutcome::Version(_) => panic!("unexpected version"),
+    }
+}
+
+fn parse_err(cmd: &Command, args: &[String]) -> String {
+    when cmd.parse(args) {
+        Result::Ok(_) => panic!("expected parse error"),
+        Result::Err(msg) => msg,
+    }
+}
+
+fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn main() {
+    let cmd = Command::new("tool").about("Demo tool").version("1.2.3")
+        .flag("verbose", "v", "Verbose output")
+        .flag("quiet", "q", "Quiet output")
+        .option("output", "o", "out.txt", "Output path")
+        .required_option("config", "c", "Config path")
+        .multi_option("include", "I", "Include directory")
+        .positional("input", true, "Input file")
+        .variadic_positional("extra", "Extra files");
+
+    let a1: Vec<String> = vec![
+        "-vq".to_string(),
+        "--config=cfg.toml".to_string(),
+        "-o".to_string(),
+        "result.txt".to_string(),
+        "-Iinc1".to_string(),
+        "--include".to_string(),
+        "inc2".to_string(),
+        "--".to_string(),
+        "-dash".to_string(),
+        "x".to_string(),
+    ];
+    let m1 = parse_ok(&cmd, a1.as_slice());
+    println!("flags={} {} {} count={}", m1.flag("verbose"), m1.flag("quiet"), m1.has_flag("missing"), m1.flag_count("verbose"));
+    println!("opts={} {} {}", m1.value("config").unwrap(), m1.value("output").unwrap(), m1.value_or("missing", "fallback"));
+    let incs = m1.values("include");
+    print!("includes=");
+    for v in &incs {
+        print!("<{}>", v);
+    }
+    println!("");
+    println!("pos={} extra={}", m1.positional("input").unwrap(), m1.positional_all("extra").len());
+    let extras = m1.positional_all("extra");
+    println!("extra0={}", extras[0]);
+    println!("require_err={}", m1.require_value("missing").is_err());
+    println!("cmd={}", m1.command());
+
+    let a2: Vec<String> = vec!["--config".to_string(), "c".to_string(), "in.txt".to_string()];
+    let m2 = parse_ok(&cmd, a2.as_slice());
+    println!("default_output={} count={}", m2.value("output").unwrap(), m2.flag_count("verbose"));
+    let a3: Vec<String> = vec!["-o=foo".to_string(), "--config".to_string(), "c".to_string(), "i".to_string()];
+    let m3 = parse_ok(&cmd, a3.as_slice());
+    println!("short_eq={}", m3.value("output").unwrap());
+    let a4: Vec<String> = vec!["--output".to_string(), "a".to_string(), "--output=b".to_string(), "--config".to_string(), "c".to_string(), "i".to_string()];
+    let m4 = parse_ok(&cmd, a4.as_slice());
+    println!("last_wins={}", m4.value("output").unwrap());
+
+    let e1: Vec<String> = vec!["--nope".to_string()];
+    let e2: Vec<String> = vec!["-z".to_string()];
+    let e3: Vec<String> = vec!["--verbose=1".to_string()];
+    let e4: Vec<String> = vec!["--config".to_string()];
+    let e5: Vec<String> = vec!["in.txt".to_string()];
+    let e6: Vec<String> = vec!["--config".to_string(), "c".to_string()];
+    println!("err1={}", parse_err(&cmd, e1.as_slice()));
+    println!("err2={}", parse_err(&cmd, e2.as_slice()));
+    println!("err3={}", parse_err(&cmd, e3.as_slice()));
+    println!("err4={}", parse_err(&cmd, e4.as_slice()));
+    println!("err5={}", parse_err(&cmd, e5.as_slice()));
+    println!("err6={}", parse_err(&cmd, e6.as_slice()));
+
+    let simple = Command::new("simple").positional("a", false, "A");
+    let e7: Vec<String> = vec!["x".to_string(), "y".to_string()];
+    println!("err7={}", parse_err(&simple, e7.as_slice()));
+
+    let hargs: Vec<String> = vec!["--help".to_string()];
+    let help = when cmd.parse(hargs.as_slice()) {
+        Result::Ok(ParseOutcome::Help(text)) => text,
+        _ => panic!("expected help"),
+    };
+    println!("help_usage={}", help.contains("Usage: tool [OPTIONS] <input> [extra]..."));
+    println!("help_flags={} {} {}", help.contains("-v, --verbose"), help.contains("-c, --config <CONFIG>"), help.contains("[default: out.txt]"));
+    println!("help_auto={} {}", help.contains("-h, --help"), help.contains("-V, --version"));
+    let hargs2: Vec<String> = vec!["-h".to_string()];
+    println!("help_short={}", when cmd.parse(hargs2.as_slice()) { Result::Ok(ParseOutcome::Help(_)) => true, _ => false });
+    let vargs: Vec<String> = vec!["--version".to_string()];
+    let vtext = when cmd.parse(vargs.as_slice()) {
+        Result::Ok(ParseOutcome::Version(text)) => text,
+        _ => panic!("expected version"),
+    };
+    println!("version={}", vtext);
+    let vargs2: Vec<String> = vec!["-V".to_string()];
+    println!("version_short={}", when cmd.parse(vargs2.as_slice()) { Result::Ok(ParseOutcome::Version(t)) => t.as_str() == "tool 1.2.3", _ => false });
+
+    let build = Command::new("build").about("Build project")
+        .flag("release", "r", "Release build")
+        .option("jobs", "j", "1", "Jobs")
+        .positional("target", false, "Target");
+    let clean = Command::new("clean").about("Clean outputs");
+    let root = Command::new("tool").flag("verbose", "v", "Verbose")
+        .subcommand(build).subcommand(clean);
+    let s1: Vec<String> = vec!["-v".to_string(), "build".to_string(), "-r".to_string(), "-j".to_string(), "4".to_string(), "app".to_string()];
+    let sm = parse_ok(&root, s1.as_slice());
+    println!("sub={} has={} global={}", sm.subcommand(), sm.has_subcommand(), sm.flag("verbose"));
+    println!("sub_opts={} {} {}", sm.sub_flag("release"), sm.sub_value("jobs").unwrap(), sm.sub_positional("target").unwrap());
+    println!("sub_default={} sub_other={}", sm.sub_value_or("x", "d"), sm.sub_positional_or("missing", "none"));
+    let s2: Vec<String> = vec!["clean".to_string()];
+    let sm2 = parse_ok(&root, s2.as_slice());
+    println!("clean={} rel={}", sm2.subcommand(), sm2.sub_flag("release"));
+    let s3: Vec<String> = vec!["nope".to_string()];
+    println!("sub_err={}", parse_err(&root, s3.as_slice()));
+    let s4: Vec<String> = vec!["build".to_string(), "--help".to_string()];
+    let subhelp = when root.parse(s4.as_slice()) { Result::Ok(ParseOutcome::Help(t)) => t, _ => panic!("expected sub help") };
+    println!("sub_help={}", subhelp.contains("Usage: build [OPTIONS] [target]"));
+    let s5: Vec<String> = vec!["build".to_string(), "--bad".to_string()];
+    println!("sub_bad={}", parse_err(&root, s5.as_slice()));
+
+    println!("i64={} {} {} {}", cli::parse_i64("42").unwrap(), cli::parse_i64("-17").unwrap(), cli::parse_i64("+8").unwrap(), cli::parse_i64(" -9223372036854775808 ").unwrap());
+    println!("i64max={}", cli::parse_i64("9223372036854775807").unwrap());
+    println!("i64err={} {} {} {} {}", cli::parse_i64("9223372036854775808").is_err(), cli::parse_i64("").is_err(), cli::parse_i64("abc").is_err(), cli::parse_i64("1.5").is_err(), cli::parse_i64("+").is_err());
+    println!("u64={} {}", cli::parse_u64("18446744073709551615").unwrap(), cli::parse_u64("0").unwrap());
+    println!("u64err={} {} {}", cli::parse_u64("-1").is_err(), cli::parse_u64("18446744073709551616").is_err(), cli::parse_u64("").is_err());
+    println!("f64={} {} {} {}", cli::parse_f64("3.5").unwrap() == 3.5, cli::parse_f64("-2e3").unwrap() == -2000.0, abs_f64(cli::parse_f64("1.25E-2").unwrap() - 0.0125) < 1e-12, cli::parse_f64(".5").unwrap() == 0.5);
+    println!("f64err={} {} {} {}", cli::parse_f64("").is_err(), cli::parse_f64("1e").is_err(), cli::parse_f64("abc").is_err(), cli::parse_f64("1.2.3").is_err());
+    println!("bool={} {} {} {}", cli::parse_bool("YES").unwrap(), cli::parse_bool("off").unwrap(), cli::parse_bool("1").unwrap(), cli::parse_bool("0").unwrap());
+    println!("boolerr={}", cli::parse_bool("nope").is_err());
+
+    let typed = Command::new("typed").option("count", "c", "10", "").option("flagval", "", "true", "").option("ratio", "", "0.5", "");
+    let ta: Vec<String> = vec!["--flagval".to_string(), "no".to_string()];
+    let tm = parse_ok(&typed, ta.as_slice());
+    println!("typed={} {} {} {} {}", tm.value_i64("count").unwrap().unwrap(), tm.value_i64("absent").unwrap().is_none(), tm.value_bool("flagval").unwrap().unwrap(), abs_f64(tm.value_f64("ratio").unwrap().unwrap() - 0.5) < 1e-12, tm.value_u64("count").unwrap().unwrap());
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "cli_basic",
+        files,
+        &[
+            "flags=true true false count=1",
+            "opts=cfg.toml result.txt fallback",
+            "includes=<inc1><inc2>",
+            "pos=-dash extra=1",
+            "extra0=x",
+            "require_err=true",
+            "cmd=tool",
+            "default_output=out.txt count=0",
+            "short_eq=foo",
+            "last_wins=b",
+            "err1=unknown option `--nope`",
+            "err2=unknown option `-z`",
+            "err3=option `--verbose` does not take a value",
+            "err4=option `--config` requires a value",
+            "err5=missing required option `--config`",
+            "err6=missing required argument `<input>`",
+            "err7=unexpected argument `y`",
+            "help_usage=true",
+            "help_flags=true true true",
+            "help_auto=true true",
+            "help_short=true",
+            "version=tool 1.2.3",
+            "version_short=true",
+            "sub=build has=true global=true",
+            "sub_opts=true 4 app",
+            "sub_default=d sub_other=none",
+            "clean=clean rel=false",
+            "sub_err=unknown command `nope`",
+            "sub_help=true",
+            "sub_bad=unknown option `--bad`",
+            "i64=42 -17 8 -9223372036854775808",
+            "i64max=9223372036854775807",
+            "i64err=true true true true true",
+            "u64=18446744073709551615 0",
+            "u64err=true true true",
+            "f64=true true true true",
+            "f64err=true true true true",
+            "bool=true false true false",
+            "boolerr=true",
+            "typed=10 true false true 10",
+        ],
+    );
+}
