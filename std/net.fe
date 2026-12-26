@@ -1,0 +1,604 @@
+//! TCP and UDP networking over the host socket API.
+//!
+//! Addresses use the `host:port` form; IPv6 addresses use brackets, e.g.
+//! `[::1]:8080`. Bind with port `0` to let the operating system pick an
+//! ephemeral port, then read it back with [`TcpListener::local_addr`] or
+//! [`UdpSocket::local_addr`].
+//!
+//! ```iron
+//! use std::net::{TcpListener, TcpStream};
+//!
+//! let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+//! let addr = listener.local_addr().unwrap();
+//! ```
+
+extern "C" {
+    fn iron_net_tcp_listen(addr: &str, err: &mut String) -> *mut c_void;
+    fn iron_net_tcp_connect(addr: &str, timeout_ms: u64, err: &mut String) -> *mut c_void;
+    fn iron_net_tcp_accept(listener: *mut c_void, timeout_ms: u64, err: &mut String) -> *mut c_void;
+    fn iron_net_close(handle: *mut c_void);
+    fn iron_net_local_addr(handle: *mut c_void, out: &mut String) -> bool;
+    fn iron_net_peer_addr(handle: *mut c_void, out: &mut String) -> bool;
+    fn iron_net_stream_read_some(
+        handle: *mut c_void,
+        max: usize,
+        out: &mut String,
+        err: &mut String,
+    ) -> i64;
+    fn iron_net_stream_read_to_end(
+        handle: *mut c_void,
+        out: &mut String,
+        err: &mut String,
+    ) -> bool;
+    fn iron_net_stream_read_line(
+        handle: *mut c_void,
+        out: &mut String,
+        err: &mut String,
+    ) -> i64;
+    fn iron_net_stream_write(handle: *mut c_void, data: &[u8], err: &mut String) -> bool;
+    fn iron_net_stream_shutdown(handle: *mut c_void, how: i32, err: &mut String) -> bool;
+    fn iron_net_set_timeout(handle: *mut c_void, timeout_ms: u64, err: &mut String) -> bool;
+    fn iron_net_set_nodelay(handle: *mut c_void, enabled: bool, err: &mut String) -> bool;
+    fn iron_net_set_nonblocking(handle: *mut c_void, enabled: bool, err: &mut String) -> bool;
+    fn iron_net_resolve(host: &str, port: i32, out: &mut String, err: &mut String) -> bool;
+    fn iron_net_udp_bind(addr: &str, err: &mut String) -> *mut c_void;
+    fn iron_net_udp_connect(handle: *mut c_void, addr: &str, err: &mut String) -> bool;
+    fn iron_net_udp_send_to(
+        handle: *mut c_void,
+        data: &[u8],
+        addr: &str,
+        err: &mut String,
+    ) -> i64;
+    fn iron_net_udp_send(handle: *mut c_void, data: &[u8], err: &mut String) -> i64;
+    fn iron_net_udp_recv_from(
+        handle: *mut c_void,
+        max: usize,
+        data: &mut String,
+        from: &mut String,
+        err: &mut String,
+    ) -> i64;
+}
+
+fn bytes_from_text(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        out.push(text.byte_at(i));
+        i += 1;
+    }
+    out
+}
+
+fn bytes_from_string(raw: String) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        out.push(raw.byte_at(i));
+        i += 1;
+    }
+    out
+}
+
+fn error_or(err: String, fallback: &str) -> String {
+    if err.len() > 0 {
+        return err;
+    }
+    fallback.to_string()
+}
+
+/// Resolve `host` for the given port using the system resolver.
+/// Returns numeric `host:port` strings (IPv6 addresses are bracketed).
+pub fn resolve(host: &str, port: u16) -> Result<Vec<String>, String> {
+    let mut raw = String::new();
+    let mut err = String::new();
+    if !iron_net_resolve(host, port as i32, &mut raw, &mut err) {
+        return Result::Err(error_or(err, "could not resolve host"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw.byte_at(i);
+        if b == 10 {
+            if current.len() > 0 {
+                out.push(current.as_str().to_string());
+                current.clear();
+            }
+        } else {
+            current.push(b as char);
+        }
+        i += 1;
+    }
+    if current.len() > 0 {
+        out.push(current.as_str().to_string());
+    }
+    Result::Ok(out)
+}
+
+/// A bound TCP listening socket.
+pub struct TcpListener {
+    handle: *mut c_void,
+}
+
+/// A connected TCP stream.
+pub struct TcpStream {
+    handle: *mut c_void,
+}
+
+/// A UDP socket.
+pub struct UdpSocket {
+    handle: *mut c_void,
+}
+
+/// A received UDP datagram and the sender's address.
+pub struct Datagram {
+    pub data: Vec<u8>,
+    pub from: String,
+}
+
+extend Datagram {
+    /// Number of bytes in the datagram.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// True when the datagram has no payload.
+    pub fn is_empty(&self) -> bool {
+        self.data.len() == 0
+    }
+}
+
+extend TcpListener {
+    /// Bind a TCP listener to `addr` (for example `127.0.0.1:0`).
+    pub fn bind(addr: &str) -> Result<TcpListener, String> {
+        let mut err = String::new();
+        let handle = iron_net_tcp_listen(addr, &mut err);
+        if handle == 0 as *mut c_void {
+            return Result::Err(error_or(err, "could not bind address"));
+        }
+        Result::Ok(TcpListener { handle: handle })
+    }
+
+    /// Accept the next incoming connection, blocking until one arrives.
+    pub fn accept(&self) -> Result<TcpStream, String> {
+        self.accept_timeout(0)
+    }
+
+    /// Accept the next connection, waiting at most `timeout_ms` milliseconds.
+    /// A timeout of `0` waits indefinitely.
+    pub fn accept_timeout(&self, timeout_ms: u64) -> Result<TcpStream, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("listener is closed"));
+        }
+        let mut err = String::new();
+        let handle = iron_net_tcp_accept(self.handle, timeout_ms, &mut err);
+        if handle == 0 as *mut c_void {
+            return Result::Err(error_or(err, "could not accept connection"));
+        }
+        Result::Ok(TcpStream { handle: handle })
+    }
+
+    /// The local address the listener is bound to.
+    pub fn local_addr(&self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("listener is closed"));
+        }
+        let mut out = String::new();
+        if iron_net_local_addr(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read local address"))
+        }
+    }
+
+    /// Enable or disable non-blocking mode on the listener.
+    pub fn set_nonblocking(&self, enabled: bool) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("listener is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_nonblocking(self.handle, enabled, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not change blocking mode"))
+        }
+    }
+
+    /// True while the listener handle is open.
+    pub fn is_open(&self) -> bool {
+        self.handle != 0 as *mut c_void
+    }
+
+    /// Close the listener explicitly. Dropping also closes it.
+    pub fn close(&mut self) {
+        if self.handle != 0 as *mut c_void {
+            iron_net_close(self.handle);
+            self.handle = 0 as *mut c_void;
+        }
+    }
+}
+
+extend TcpListener with Drop {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+extend TcpStream {
+    /// Connect to a TCP server.
+    pub fn connect(addr: &str) -> Result<TcpStream, String> {
+        TcpStream::connect_timeout(addr, 0)
+    }
+
+    /// Connect to a TCP server, timing out after `timeout_ms` milliseconds.
+    /// A timeout of `0` waits indefinitely.
+    pub fn connect_timeout(addr: &str, timeout_ms: u64) -> Result<TcpStream, String> {
+        let mut err = String::new();
+        let handle = iron_net_tcp_connect(addr, timeout_ms, &mut err);
+        if handle == 0 as *mut c_void {
+            return Result::Err(error_or(err, "could not connect"));
+        }
+        Result::Ok(TcpStream { handle: handle })
+    }
+
+    /// Read up to `max` bytes, blocking until data or end-of-stream.
+    /// An empty vector means the peer closed the connection.
+    pub fn read(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut raw = String::new();
+        let mut err = String::new();
+        let count = iron_net_stream_read_some(self.handle, max, &mut raw, &mut err);
+        if count < 0 {
+            return Result::Err(error_or(err, "could not read from socket"));
+        }
+        Result::Ok(bytes_from_string(raw))
+    }
+
+    /// Alias for [`TcpStream::read`].
+    pub fn read_some(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        self.read(max)
+    }
+
+    /// Read until the peer closes the connection.
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut raw = String::new();
+        let mut err = String::new();
+        if !iron_net_stream_read_to_end(self.handle, &mut raw, &mut err) {
+            return Result::Err(error_or(err, "could not read from socket"));
+        }
+        Result::Ok(bytes_from_string(raw))
+    }
+
+    /// Read until the peer closes the connection and return the UTF-8 text.
+    pub fn read_to_string(&mut self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut raw = String::new();
+        let mut err = String::new();
+        if !iron_net_stream_read_to_end(self.handle, &mut raw, &mut err) {
+            return Result::Err(error_or(err, "could not read from socket"));
+        }
+        Result::Ok(raw)
+    }
+
+    /// Read one line without its trailing newline. `Ok(None)` marks EOF.
+    pub fn read_line(&mut self) -> Result<Option<String>, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut line = String::new();
+        let mut err = String::new();
+        let status = iron_net_stream_read_line(self.handle, &mut line, &mut err);
+        if status < 0 {
+            return Result::Err(error_or(err, "could not read from socket"));
+        }
+        if status == 0 {
+            Result::Ok(Option::None)
+        } else {
+            Result::Ok(Option::Some(line))
+        }
+    }
+
+    /// Read all remaining lines until EOF.
+    pub fn read_lines(&mut self) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut more = true;
+        while more {
+            when self.read_line()? {
+                Option::Some(line) => out.push(line),
+                Option::None => more = false,
+            }
+        }
+        Result::Ok(out)
+    }
+
+    /// Write all UTF-8 bytes of `text`.
+    pub fn write(&self, text: &str) -> Result<(), String> {
+        let bytes = bytes_from_text(text);
+        self.write_bytes(bytes.as_slice())
+    }
+
+    /// Write all bytes in `data`.
+    pub fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_stream_write(self.handle, data, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not write to socket"))
+        }
+    }
+
+    /// Write `line` followed by a newline.
+    pub fn write_line(&self, line: &str) -> Result<(), String> {
+        self.write(line)?;
+        self.write("\n")
+    }
+
+    fn shutdown_how(&self, how: i32) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_stream_shutdown(self.handle, how, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not shut down socket"))
+        }
+    }
+
+    /// Shut down the read half of the connection.
+    pub fn shutdown_read(&self) -> Result<(), String> {
+        self.shutdown_how(0)
+    }
+
+    /// Shut down the write half of the connection.
+    pub fn shutdown_write(&self) -> Result<(), String> {
+        self.shutdown_how(1)
+    }
+
+    /// Shut down both halves of the connection.
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_how(2)
+    }
+
+    /// Set send and receive timeouts in milliseconds (`0` disables them).
+    pub fn set_timeout_ms(&self, timeout_ms: u64) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_timeout(self.handle, timeout_ms, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not set socket timeout"))
+        }
+    }
+
+    /// Enable or disable Nagle's algorithm.
+    pub fn set_nodelay(&self, enabled: bool) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_nodelay(self.handle, enabled, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not set TCP_NODELAY"))
+        }
+    }
+
+    /// Enable or disable non-blocking mode.
+    pub fn set_nonblocking(&self, enabled: bool) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_nonblocking(self.handle, enabled, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not change blocking mode"))
+        }
+    }
+
+    /// The local address of the connection.
+    pub fn local_addr(&self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut out = String::new();
+        if iron_net_local_addr(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read local address"))
+        }
+    }
+
+    /// The peer's address.
+    pub fn peer_addr(&self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("stream is closed"));
+        }
+        let mut out = String::new();
+        if iron_net_peer_addr(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read peer address"))
+        }
+    }
+
+    /// True while the stream handle is open.
+    pub fn is_open(&self) -> bool {
+        self.handle != 0 as *mut c_void
+    }
+
+    /// Close the stream explicitly. Dropping also closes it.
+    pub fn close(&mut self) {
+        if self.handle != 0 as *mut c_void {
+            iron_net_close(self.handle);
+            self.handle = 0 as *mut c_void;
+        }
+    }
+}
+
+extend TcpStream with Drop {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+extend UdpSocket {
+    /// Bind a UDP socket to `addr`.
+    pub fn bind(addr: &str) -> Result<UdpSocket, String> {
+        let mut err = String::new();
+        let handle = iron_net_udp_bind(addr, &mut err);
+        if handle == 0 as *mut c_void {
+            return Result::Err(error_or(err, "could not bind UDP socket"));
+        }
+        Result::Ok(UdpSocket { handle: handle })
+    }
+
+    /// Set the default peer for [`UdpSocket::send`].
+    pub fn connect(&self, addr: &str) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_udp_connect(self.handle, addr, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not connect UDP socket"))
+        }
+    }
+
+    /// Send one datagram to `addr`.
+    pub fn send_to(&self, data: &[u8], addr: &str) -> Result<usize, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut err = String::new();
+        let sent = iron_net_udp_send_to(self.handle, data, addr, &mut err);
+        if sent < 0 {
+            return Result::Err(error_or(err, "could not send datagram"));
+        }
+        Result::Ok(sent as usize)
+    }
+
+    /// Send one datagram to the peer configured with [`UdpSocket::connect`].
+    pub fn send(&self, data: &[u8]) -> Result<usize, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut err = String::new();
+        let sent = iron_net_udp_send(self.handle, data, &mut err);
+        if sent < 0 {
+            return Result::Err(error_or(err, "could not send datagram"));
+        }
+        Result::Ok(sent as usize)
+    }
+
+    /// Receive one datagram (up to `max` bytes) and its sender's address.
+    pub fn recv_from(&mut self, max: usize) -> Result<Datagram, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut raw = String::new();
+        let mut from = String::new();
+        let mut err = String::new();
+        let got = iron_net_udp_recv_from(self.handle, max, &mut raw, &mut from, &mut err);
+        if got < 0 {
+            return Result::Err(error_or(err, "could not receive datagram"));
+        }
+        Result::Ok(Datagram {
+            data: bytes_from_string(raw),
+            from: from,
+        })
+    }
+
+    /// Receive one datagram, discarding the sender address.
+    pub fn recv(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        when self.recv_from(max) {
+            Result::Ok(datagram) => Result::Ok(datagram.data),
+            Result::Err(err) => Result::Err(err),
+        }
+    }
+
+    /// Set send and receive timeouts in milliseconds (`0` disables them).
+    pub fn set_timeout_ms(&self, timeout_ms: u64) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_timeout(self.handle, timeout_ms, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not set socket timeout"))
+        }
+    }
+
+    /// Enable or disable non-blocking mode.
+    pub fn set_nonblocking(&self, enabled: bool) -> Result<(), String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut err = String::new();
+        if iron_net_set_nonblocking(self.handle, enabled, &mut err) {
+            Result::Ok(())
+        } else {
+            Result::Err(error_or(err, "could not change blocking mode"))
+        }
+    }
+
+    /// The local address of the socket.
+    pub fn local_addr(&self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut out = String::new();
+        if iron_net_local_addr(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read local address"))
+        }
+    }
+
+    /// The connected peer's address.
+    pub fn peer_addr(&self) -> Result<String, String> {
+        if self.handle == 0 as *mut c_void {
+            return Result::Err(String::from("socket is closed"));
+        }
+        let mut out = String::new();
+        if iron_net_peer_addr(self.handle, &mut out) {
+            Result::Ok(out)
+        } else {
+            Result::Err(String::from("could not read peer address"))
+        }
+    }
+
+    /// True while the socket handle is open.
+    pub fn is_open(&self) -> bool {
+        self.handle != 0 as *mut c_void
+    }
+
+    /// Close the socket explicitly. Dropping also closes it.
+    pub fn close(&mut self) {
+        if self.handle != 0 as *mut c_void {
+            iron_net_close(self.handle);
+            self.handle = 0 as *mut c_void;
+        }
+    }
+}
+
+extend UdpSocket with Drop {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

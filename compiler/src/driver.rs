@@ -1277,6 +1277,9 @@ fn compile_library_cc(
             for lib in links.iter().chain(options.link_libs.iter()) {
                 cmd.arg(format!("-l{}", lib));
             }
+            if cfg!(windows) {
+                cmd.arg("-lws2_32");
+            }
             if !cfg!(windows) {
                 cmd.arg("-lm");
             }
@@ -1387,6 +1390,7 @@ fn compile_library_msvc(
                     cl.push(format!("{}.lib", lib));
                 }
             }
+            cl.push("ws2_32.lib".into());
             cl.push(format!("/Fe:{}", quote(&out_path.to_string_lossy())));
             cl.push(format!("/Fo:{}\\", quote(&objects.to_string_lossy())));
             cl.push("/link".into());
@@ -1574,6 +1578,9 @@ fn compile_with_cc(
     for lib in &options.link_libs {
         cmd.arg(format!("-l{}", lib));
     }
+    if cfg!(windows) {
+        cmd.arg("-lws2_32");
+    }
     if add_math {
         cmd.arg("-lm");
     }
@@ -1681,6 +1688,7 @@ fn compile_with_msvc(
             cl.push(format!("{}.lib", lib));
         }
     }
+    cl.push("ws2_32.lib".into());
     if options.leak_check {
         cl.push("/DIRON_TRACK_ALLOC".into());
     }

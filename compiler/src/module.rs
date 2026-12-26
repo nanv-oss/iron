@@ -104,6 +104,7 @@ pub fn load_project_with_overrides(
         ("regex", include_str!("../../std/regex.fe")),
         ("log", include_str!("../../std/log.fe")),
         ("cli", include_str!("../../std/cli.fe")),
+        ("net", include_str!("../../std/net.fe")),
     ];
     let base_dir = root_file
         .parent()

@@ -4253,3 +4253,94 @@ fn main() {
         ],
     );
 }
+
+#[test]
+fn networking_tcp_udp_resolve_and_errors() {
+    let files = &[(
+        "root.fe",
+        r#"use std::net;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+
+fn main() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    println!("listen_ok={} {}", addr.starts_with("127.0.0.1:"), listener.accept_timeout(60).is_err());
+    let mut client = TcpStream::connect(addr.as_str()).unwrap();
+    let mut server = listener.accept().unwrap();
+    println!("addr_match={} {} {}", client.peer_addr().unwrap() == addr, server.local_addr().unwrap() == addr, server.peer_addr().unwrap() == client.local_addr().unwrap());
+    client.set_nodelay(true).unwrap();
+    client.set_timeout_ms(2000).unwrap();
+    client.write_line("hello").unwrap();
+    client.write_line("world").unwrap();
+    let line1 = server.read_line().unwrap().unwrap();
+    let line2 = server.read_line().unwrap().unwrap();
+    println!("lines={} {}", line1, line2);
+    server.write_line("reply").unwrap();
+    println!("reply={}", client.read_line().unwrap().unwrap());
+    let raw: Vec<u8> = vec![0u8, 1u8, 255u8];
+    client.write_bytes(raw.as_slice()).unwrap();
+    let got = server.read(3).unwrap();
+    println!("bin={} {} {}", got.len(), got[0], got[2]);
+    client.write("tail-text").unwrap();
+    client.shutdown_write().unwrap();
+    let rest = server.read_to_string().unwrap();
+    println!("rest={}", rest);
+    server.close();
+    println!("eof={} closed={}", client.read(16).unwrap().len(), server.is_open() == false);
+    let eof_line = client.read_line().unwrap();
+    println!("eof_line={}", eof_line.is_none());
+
+    let mut u2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let u1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let a1 = u1.local_addr().unwrap();
+    let a2 = u2.local_addr().unwrap();
+    let d1: Vec<u8> = vec![112u8, 105u8, 110u8, 103u8];
+    let sent1 = u1.send_to(d1.as_slice(), a2.as_str()).unwrap();
+    let g1 = u2.recv_from(64).unwrap();
+    println!("udp1={} {} {} {}", sent1, g1.len(), g1.from == a1, g1.data[1]);
+    u1.connect(a2.as_str()).unwrap();
+    let d2: Vec<u8> = vec![65u8, 66u8];
+    let sent2 = u1.send(d2.as_slice()).unwrap();
+    let g2 = u2.recv(64).unwrap();
+    println!("udp2={} {}", sent2, g2.len());
+    u2.set_timeout_ms(80).unwrap();
+    println!("udp_timeout={}", u2.recv_from(16).is_err());
+
+    let resolved = net::resolve("localhost", 8080).unwrap();
+    let mut found = false;
+    for item in &resolved {
+        if item.ends_with(":8080") {
+            found = true;
+        }
+    }
+    println!("resolve={} {}", resolved.len() > 0, found);
+    println!("bind_err={}", TcpListener::bind("bad-address").is_err());
+    println!("connect_err={}", TcpStream::connect("not-an-address").is_err());
+
+    let udp_local = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    println!("udp_local={}", udp_local.starts_with("127.0.0.1:"));
+}
+"#,
+    )];
+    expect_run_leak_check(
+        "net_basic",
+        files,
+        &[
+            "listen_ok=true true",
+            "addr_match=true true true",
+            "lines=hello world",
+            "reply=reply",
+            "bin=3 0 255",
+            "rest=tail-text",
+            "eof=0 closed=true",
+            "eof_line=true",
+            "udp1=4 4 true 105",
+            "udp2=2 2",
+            "udp_timeout=true",
+            "resolve=true true",
+            "bind_err=true",
+            "connect_err=true",
+            "udp_local=true",
+        ],
+    );
+}
