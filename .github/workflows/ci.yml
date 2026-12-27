@@ -25,14 +25,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential
       - name: Build release
         run: cargo build --release --locked -p ironc
+      - name: Build Ferrite
+        run: ./target/release/ironc ferrite/src/root.fe --release -o target/release/ferrite
       - name: Run unit tests
         run: cargo test --locked -p ironc --lib
       - name: Lint examples
         run: ./target/release/ironlint examples
       - name: Package Linux binaries
         run: |
-          mkdir -p dist/ironc-linux-x86_64
-          cp target/release/ironc target/release/ironlint target/release/ironfmt target/release/ironlsp dist/ironc-linux-x86_64/
+          mkdir -p dist/ironc-linux-x86_64 dist/ferrite-linux-x86_64
+          cp target/release/ironc target/release/ironlint target/release/ironfmt target/release/ironlsp target/release/ferrite dist/ironc-linux-x86_64/
+          cp target/release/ferrite dist/ferrite-linux-x86_64/ferrite
           cp -r runtime dist/ironc-linux-x86_64/
           cp README.md LICENSE IRONBOOK.md dist/ironc-linux-x86_64/
           tar -czf dist/ironc-linux-x86_64.tar.gz -C dist ironc-linux-x86_64
@@ -41,6 +44,12 @@ jobs:
         with:
           name: ironc-linux-x86_64
           path: dist/ironc-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - name: Upload Ferrite Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-linux-x86_64
+          path: dist/ferrite-linux-x86_64/ferrite
           if-no-files-found: error
 
   windows:
@@ -51,6 +60,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release
         run: cargo build --release --locked -p ironc
+      - name: Build Ferrite
+        run: ./target/release/ironc.exe ferrite/src/root.fe --release -o target/release/ferrite.exe
       - name: Run tests
         run: cargo test --locked -p ironc
       - name: Lint examples
@@ -70,9 +81,13 @@ jobs:
           $stage = "dist/ironc-windows-x86_64"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/ironc.exe, target/release/ironlint.exe, target/release/ironfmt.exe, target/release/ironlsp.exe, README.md, LICENSE, IRONBOOK.md -Destination $stage
+          Copy-Item target/release/ironc.exe, target/release/ironlint.exe, target/release/ironfmt.exe, target/release/ironlsp.exe, target/release/ferrite.exe, README.md, LICENSE, IRONBOOK.md -Destination $stage
           Copy-Item runtime -Destination $stage -Recurse
           Compress-Archive -Path $stage -DestinationPath "dist/ironc-windows-x86_64.zip" -Force
+          $ferriteStage = "dist/ferrite-windows-x86_64"
+          Remove-Item -Recurse -Force $ferriteStage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $ferriteStage | Out-Null
+          Copy-Item target/release/ferrite.exe -Destination $ferriteStage
       - name: Package VS Code extension
         working-directory: editors/vscode
         run: npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository --out ../../dist/iron-language.vsix
@@ -81,6 +96,12 @@ jobs:
         with:
           name: ironc-windows-x86_64
           path: dist/ironc-windows-x86_64.zip
+          if-no-files-found: error
+      - name: Upload Ferrite Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-windows-x86_64
+          path: dist/ferrite-windows-x86_64/ferrite.exe
           if-no-files-found: error
       - name: Upload VSIX
         uses: actions/upload-artifact@v4
@@ -103,20 +124,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Collect release assets
+        run: |
+          mkdir -p release-assets
+          find dist -type f -exec cp {} release-assets/ \;
+          cp ironup.sh ironup.ps1 release-assets/
+          ls -la release-assets
       - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -R dist
-          FILES="dist/ironc-linux-x86_64/ironc-linux-x86_64.tar.gz dist/ironc-windows-x86_64/ironc-windows-x86_64.zip dist/iron-language-vsix/iron-language.vsix dist/benchmark-results/benchmark-results.txt"
+          FILES=$(find release-assets -maxdepth 1 -type f | sort | tr '\n' ' ')
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --latest
           else
-            gh release create "$TAG" $FILES --title "Iron $TAG" --generate-notes
+            gh release create "$TAG" $FILES --title "Iron $TAG" --generate-notes --latest
           fi

@@ -10,6 +10,26 @@ from source.
 This repository contains the compiler, runtime, standard library, linter, formatter, LSP
 adapter, VS Code extension, examples, benchmarks and end-to-end tests.
 
+## Install from release
+
+Linux (x86_64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nanv-oss/iron/master/ironup.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/nanv-oss/iron/master/ironup.ps1 | Select-Object -ExpandProperty Content | Invoke-Expression
+```
+
+`ironup` downloads the latest GitHub release and installs `ironc`, `ironlint`, `ironfmt`,
+`ironlsp` and `ferrite` into `~/.iron/bin` on Linux or
+`%LOCALAPPDATA%\Programs\Iron\bin` on Windows, then adds that directory to `PATH`. The Iron
+runtime is installed alongside it under `runtime/`. Set `IRON_INSTALL_DIR` to choose a
+different install prefix or `IRON_VERSION` to install a specific release tag.
+
 ## Quick start
 
 `hello.fe`:
