@@ -9235,7 +9235,7 @@ impl Checker {
         let mut expanded_expr: Option<Expr> = None;
         for rule in rules {
             if let Some(binds) = macro_match_rule(&rule.pattern, tokens) {
-                let template = macro_expand_template(&rule.template, &binds, rule.span)?;
+                let template = macro_expand_template(&rule.template, &binds, None, rule.span)?;
                 let mut out_tokens = Vec::new();
                 macro_tree_to_tokens(&template, &mut out_tokens);
                 out_tokens.push(Token::new(TokenKind::Eof, span));
@@ -11142,6 +11142,99 @@ const MAX_MACRO_DEPTH: usize = 8;
 struct MacroBind {
     kind: String,
     tokens: Vec<MacroTree>,
+    repeated: bool,
+    iterations: Vec<MacroBind>,
+}
+
+struct MacroRep {
+    inner: Vec<MacroTree>,
+    separator: Option<TokenKind>,
+    min_count: usize,
+    next: usize,
+}
+
+fn macro_detect_rep(pats: &[MacroTree], p: usize) -> Option<MacroRep> {
+    match pats.get(p) {
+        Some(MacroTree::Token(TokenKind::Dollar, _)) => {}
+        _ => return None,
+    }
+    let inner = match pats.get(p + 1) {
+        Some(MacroTree::Group(_, children, _)) => children.clone(),
+        _ => return None,
+    };
+    let mut q = p + 2;
+    if let Some(MacroTree::Token(kind, _)) = pats.get(q) {
+        if matches!(kind, TokenKind::Star) || matches!(kind, TokenKind::Plus) {
+            return Some(MacroRep {
+                inner,
+                separator: None,
+                min_count: if matches!(kind, TokenKind::Plus) { 1 } else { 0 },
+                next: q + 1,
+            });
+        }
+    }
+    let separator = match pats.get(q) {
+        Some(MacroTree::Token(kind, _)) => kind.clone(),
+        _ => return None,
+    };
+    q += 1;
+    match pats.get(q) {
+        Some(MacroTree::Token(TokenKind::Star, _)) => Some(MacroRep {
+            inner,
+            separator: Some(separator),
+            min_count: 0,
+            next: q + 1,
+        }),
+        Some(MacroTree::Token(TokenKind::Plus, _)) => Some(MacroRep {
+            inner,
+            separator: Some(separator),
+            min_count: 1,
+            next: q + 1,
+        }),
+        _ => None,
+    }
+}
+
+fn macro_collect_meta_decls(pats: &[MacroTree], out: &mut Vec<String>) {
+    let mut i = 0usize;
+    while i < pats.len() {
+        if let (
+            Some(MacroTree::Token(TokenKind::Dollar, _)),
+            Some(MacroTree::Token(TokenKind::Ident(name), _)),
+            Some(MacroTree::Token(TokenKind::Colon, _)),
+            Some(MacroTree::Token(TokenKind::Ident(_), _)),
+        ) = (pats.get(i), pats.get(i + 1), pats.get(i + 2), pats.get(i + 3))
+        {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.clone());
+            }
+            i += 4;
+            continue;
+        }
+        if let Some(MacroTree::Group(_, children, _)) = pats.get(i) {
+            macro_collect_meta_decls(children, out);
+        }
+        i += 1;
+    }
+}
+
+fn macro_collect_template_metas(template: &[MacroTree], out: &mut Vec<String>) {
+    let mut i = 0usize;
+    while i < template.len() {
+        if matches!(template.get(i), Some(MacroTree::Token(TokenKind::Dollar, _))) {
+            if let Some(MacroTree::Token(TokenKind::Ident(name), _)) = template.get(i + 1) {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(MacroTree::Group(_, children, _)) = template.get(i) {
+            macro_collect_template_metas(children, out);
+        }
+        i += 1;
+    }
 }
 
 fn macro_match_rule(pattern: &MacroTree, input: &[MacroTree]) -> Option<HashMap<String, MacroBind>> {
@@ -11168,6 +11261,27 @@ fn macro_match_seq(
     }
     let mut p = 0usize;
     while p < pats.len() {
+        if let Some(rep) = macro_detect_rep(pats, p) {
+            let acc: HashMap<String, Vec<MacroBind>> = HashMap::new();
+            match macro_match_repeat(
+                &rep.inner,
+                rep.separator.as_ref(),
+                rep.min_count,
+                &pats[rep.next..],
+                input,
+                *pos,
+                binds,
+                &acc,
+                0,
+            ) {
+                Some((next_pos, next_binds)) => {
+                    *pos = next_pos;
+                    *binds = next_binds;
+                    return true;
+                }
+                None => return false,
+            }
+        }
         let meta = match (&pats[p], pats.get(p + 1), pats.get(p + 2), pats.get(p + 3)) {
             (
                 MacroTree::Token(TokenKind::Dollar, _),
@@ -11205,6 +11319,8 @@ fn macro_match_seq(
                     MacroBind {
                         kind: kind.clone(),
                         tokens: input[*pos..end].to_vec(),
+                        repeated: false,
+                        iterations: Vec::new(),
                     },
                 );
                 let mut next_pos = end;
@@ -11249,9 +11365,115 @@ fn macro_match_seq(
     true
 }
 
+fn macro_match_repeat(
+    inner: &[MacroTree],
+    separator: Option<&TokenKind>,
+    min_count: usize,
+    rest: &[MacroTree],
+    input: &[MacroTree],
+    pos: usize,
+    outer_binds: &HashMap<String, MacroBind>,
+    acc: &HashMap<String, Vec<MacroBind>>,
+    count: usize,
+) -> Option<(usize, HashMap<String, MacroBind>)> {
+    let mut declared: Vec<String> = Vec::new();
+    macro_collect_meta_decls(inner, &mut declared);
+    if count >= min_count {
+        let mut trial = outer_binds.clone();
+        for (name, values) in acc {
+            if let Some(first) = values.first() {
+                if !values.is_empty() {
+                    trial.insert(
+                        name.clone(),
+                        MacroBind {
+                            kind: first.kind.clone(),
+                            tokens: Vec::new(),
+                            repeated: true,
+                            iterations: values.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        for name in &declared {
+            if !trial.contains_key(name) {
+                trial.insert(
+                    name.clone(),
+                    MacroBind {
+                        kind: String::from("tt"),
+                        tokens: Vec::new(),
+                        repeated: true,
+                        iterations: Vec::new(),
+                    },
+                );
+            }
+        }
+        let mut next_pos = pos;
+        if macro_match_seq(rest, input, &mut next_pos, &mut trial) {
+            return Some((next_pos, trial));
+        }
+    }
+
+    let iter_start = if count == 0 {
+        pos
+    } else if let Some(sep) = separator {
+        if pos >= input.len() {
+            return None;
+        }
+        match &input[pos] {
+            MacroTree::Token(token, _) if token == sep => pos + 1,
+            _ => return None,
+        }
+    } else {
+        pos
+    };
+
+    for end in (iter_start + 1)..=input.len() {
+        let slice = &input[iter_start..end];
+        let mut iter_binds = outer_binds.clone();
+        let mut sub_pos = 0usize;
+        if !macro_match_seq(inner, slice, &mut sub_pos, &mut iter_binds)
+            || sub_pos != slice.len()
+        {
+            continue;
+        }
+        let mut next_acc = acc.clone();
+        let mut ok = true;
+        for name in &declared {
+            match iter_binds.get(name) {
+                Some(bound) if !bound.repeated => {
+                    next_acc.entry(name.clone()).or_default().push(bound.clone());
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if let Some(result) = macro_match_repeat(
+            inner,
+            separator,
+            min_count,
+            rest,
+            input,
+            end,
+            outer_binds,
+            &next_acc,
+            count + 1,
+        ) {
+            return Some(result);
+        }
+    }
+    None
+}
+
 fn macro_expand_template(
     tree: &MacroTree,
     binds: &HashMap<String, MacroBind>,
+    iteration: Option<usize>,
     call_span: Span,
 ) -> Result<MacroTree> {
     match tree {
@@ -11260,19 +11482,96 @@ fn macro_expand_template(
             let mut out = Vec::new();
             let mut i = 0usize;
             while i < children.len() {
+                if let Some(rep) = macro_detect_rep(children, i) {
+                    let mut names: Vec<String> = Vec::new();
+                    macro_collect_template_metas(&rep.inner, &mut names);
+                    let mut repeat_count: Option<usize> = None;
+                    for name in &names {
+                        if let Some(bound) = binds.get(name) {
+                            if bound.repeated {
+                                if let Some(existing) = repeat_count {
+                                    if existing != bound.iterations.len() {
+                                        return Err(Diagnostic::error(
+                                            "repeated metavariables in the same template group have different lengths",
+                                            call_span,
+                                        ));
+                                    }
+                                } else {
+                                    repeat_count = Some(bound.iterations.len());
+                                }
+                            }
+                        }
+                    }
+                    let count = match repeat_count {
+                        Some(n) => n,
+                        None => {
+                            return Err(Diagnostic::error(
+                                "template repetition does not reference a repeated metavariable",
+                                call_span,
+                            ))
+                        }
+                    };
+                    for idx in 0..count {
+                        if idx > 0 {
+                            if let Some(sep) = &rep.separator {
+                                out.push(MacroTree::Token(sep.clone(), call_span));
+                            }
+                        }
+                        let group = MacroTree::Group(
+                            *delim,
+                            rep.inner.clone(),
+                            call_span,
+                        );
+                        let expanded =
+                            macro_expand_template(&group, binds, Some(idx), call_span)?;
+                        if let MacroTree::Group(_, expanded_children, _) = expanded {
+                            out.extend(expanded_children);
+                        }
+                    }
+                    i = rep.next;
+                    continue;
+                }
                 if let MacroTree::Token(TokenKind::Dollar, _) = &children[i] {
                     if let Some(MacroTree::Token(TokenKind::Ident(name), _)) =
                         children.get(i + 1)
                     {
                         if let Some(bound) = binds.get(name) {
-                            if bound.kind == "expr" {
+                            let selected = if bound.repeated {
+                                let idx = match iteration {
+                                    Some(value) => value,
+                                    None => {
+                                        return Err(Diagnostic::error(
+                                            format!(
+                                                "repeated metavariable `${}` used outside repetition",
+                                                name
+                                            ),
+                                            call_span,
+                                        ))
+                                    }
+                                };
+                                match bound.iterations.get(idx) {
+                                    Some(item) => item,
+                                    None => {
+                                        return Err(Diagnostic::error(
+                                            format!(
+                                                "repeated metavariable `${}` index out of range",
+                                                name
+                                            ),
+                                            call_span,
+                                        ))
+                                    }
+                                }
+                            } else {
+                                bound
+                            };
+                            if selected.kind == "expr" {
                                 out.push(MacroTree::Group(
                                     Delim::Paren,
-                                    bound.tokens.clone(),
+                                    selected.tokens.clone(),
                                     call_span,
                                 ));
                             } else {
-                                out.extend(bound.tokens.iter().cloned());
+                                out.extend(selected.tokens.iter().cloned());
                             }
                             i += 2;
                             continue;
@@ -11283,7 +11582,12 @@ fn macro_expand_template(
                         ));
                     }
                 }
-                out.push(macro_expand_template(&children[i], binds, call_span)?);
+                out.push(macro_expand_template(
+                    &children[i],
+                    binds,
+                    iteration,
+                    call_span,
+                )?);
                 i += 1;
             }
             Ok(MacroTree::Group(*delim, out, call_span))

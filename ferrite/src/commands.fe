@@ -54,7 +54,7 @@ pub fn init_project(path_arg: &str) -> Result<i32, String> {
     }
 
     let project_name = util::base_name(target_dir.as_str());
-    let manifest = config::manifest_template(project_name.as_str(), "main");
+    let manifest = config::manifest_template(project_name.as_str());
     util::write_file(manifest_path.as_str(), manifest.as_str())?;
     util::write_file(root_path.as_str(), HELLO_SOURCE)?;
     println!(

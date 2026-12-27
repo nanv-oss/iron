@@ -30,25 +30,18 @@ fn dispatch_command(matched: cli::Matches) -> Result<i32, String> {
         cwd.as_str()
     ))?;
     let config = config::load_config(project_root.as_str())?;
-    let target = matched.sub_value_or("target", "");
     let release = matched.sub_flag("release") && !matched.sub_flag("debug");
     let verbose = matched.flag("verbose") || matched.sub_flag("verbose");
 
     if sub.as_str() == "build" {
-        return build::build_project(&config, target.as_str(), release, verbose);
+        return build::build_project(&config, release, verbose);
     }
     if sub.as_str() == "run" {
         let run_args = matched.sub_positional_all("args");
-        return build::run_project(
-            &config,
-            target.as_str(),
-            release,
-            verbose,
-            run_args.as_slice(),
-        );
+        return build::run_project(&config, release, verbose, run_args.as_slice());
     }
     if sub.as_str() == "test" {
-        return build::test_project(&config, target.as_str(), release, verbose);
+        return build::test_project(&config, release, verbose);
     }
     Result::Err(format!("unknown command `{}`", sub.as_str()))
 }
@@ -59,30 +52,26 @@ fn run_cli() -> Result<i32, String> {
         .positional("path", false, "Directory to initialize (default: current directory)");
 
     let build_cmd = Command::new("build")
-        .about("Build a target")
+        .about("Build the project")
         .flag("release", "r", "Build with optimizations")
         .flag("debug", "", "Build without optimizations (default)")
-        .flag("verbose", "v", "Show compiler diagnostics")
-        .option("target", "t", "", "Target to build (default: primary target)");
+        .flag("verbose", "v", "Show compiler diagnostics");
 
     let run_cmd = Command::new("run")
-        .about("Build and run a target")
+        .about("Build and run the project")
         .flag("release", "r", "Build with optimizations")
         .flag("debug", "", "Build without optimizations (default)")
         .flag("verbose", "v", "Show compiler diagnostics")
-        .option("target", "t", "", "Target to run (default: primary target)")
         .variadic_positional("args", "Arguments passed to the program");
 
     let test_cmd = Command::new("test")
-        .about("Build and run tests for a target")
+        .about("Build and run the project's tests")
         .flag("release", "r", "Build with optimizations")
         .flag("debug", "", "Build without optimizations (default)")
-        .flag("verbose", "v", "Show compiler diagnostics")
-        .option("target", "t", "", "Target to test (default: primary target)");
+        .flag("verbose", "v", "Show compiler diagnostics");
 
     let publish_cmd = Command::new("publish")
-        .about("Publish a package (not implemented yet)")
-        .option("target", "t", "", "Target to publish (default: primary target)");
+        .about("Publish a package (not implemented yet)");
 
     let router = Command::new("ferrite")
         .about("Ferrite - portable build system for Iron")

@@ -3,71 +3,28 @@
 use std::fs;
 use std::json;
 
-/// A dependency on either another target in the same manifest or a package.
-pub struct Dependency {
-    pub name: String,
-    pub version: String,
-    pub is_package: bool,
-}
-
-/// A version entry from the manifest's top-level `packages` map.
-pub struct PackageVersion {
+/// A package dependency declared in the manifest. Fetching and linking
+/// packages is not implemented yet.
+pub struct PackageDependency {
     pub name: String,
     pub version: String,
 }
 
-/// A build target defined under `targets` in `ferrite.json`.
-pub struct Target {
+/// A parsed single-target `ferrite.json` manifest.
+pub struct Config {
     pub name: String,
+    pub version: String,
+    pub project_root: String,
     pub root: String,
     pub kind: String,
     pub library: String,
     pub output: String,
-    pub deps: Vec<Dependency>,
+    pub deps: Vec<PackageDependency>,
     pub module_paths: Vec<String>,
     pub compiler_args: Vec<String>,
     pub link_libs: Vec<String>,
     pub link_paths: Vec<String>,
     pub leak_check: bool,
-}
-
-/// A parsed `ferrite.json` manifest.
-pub struct Config {
-    pub name: String,
-    pub version: String,
-    pub primary: String,
-    pub project_root: String,
-    pub targets: Vec<Target>,
-    pub module_paths: Vec<String>,
-    pub compiler_args: Vec<String>,
-    pub known_packages: Vec<PackageVersion>,
-}
-
-extend Config {
-    /// Index of the target named `name`, or `-1` when absent.
-    pub fn target_index(&self, name: &str) -> i64 {
-        let mut i: usize = 0;
-        while i < self.targets.len() {
-            if self.targets[i].name.as_str() == name {
-                return i as i64;
-            }
-            i += 1;
-        }
-        let none: i64 = -1;
-        none
-    }
-
-    /// Library kind for a target (`"static"` or `"shared"`) or empty for a binary.
-    pub fn target_library(&self, index: usize) -> String {
-        if self.targets[index].kind.as_str() == "lib" {
-            let kind = self.targets[index].library.as_str();
-            if kind == "shared" {
-                return String::from("shared");
-            }
-            return String::from("static");
-        }
-        String::new()
-    }
 }
 
 fn is_key(key: &str, aliases: &[&str]) -> bool {
@@ -104,34 +61,30 @@ fn read_string_array(value: &json::Json, field: &str) -> Result<Vec<String>, Str
     Result::Ok(out)
 }
 
-fn append_string_dep(
-    out: &mut Vec<Dependency>,
+fn parse_dependency_string(
+    out: &mut Vec<PackageDependency>,
     text: &str,
-    target_name: &str,
 ) -> Result<(), String> {
     let trimmed = text.trim();
     if trimmed.len() == 0 {
-        return Result::Err(format!(
-            "target `{}` contains an empty dependency name", target_name
-        ));
+        return Result::Err(String::from("dependencies contain an empty package name"));
     }
     let at = trimmed.rfind("@");
     if at > 0 {
         let pos = at as usize;
-        if pos + 1 < trimmed.len() {
-            let name = trimmed.substring(0, pos);
-            let version = trimmed.substring(pos + 1, trimmed.len());
-            out.push(Dependency {
-                name: name,
-                version: version,
-                is_package: true,
-            });
-            return Result::Ok(());
+        if pos + 1 >= trimmed.len() {
+            return Result::Err(format!(
+                "package dependency `{}` is missing a version after `@`",
+                trimmed
+            ));
         }
-        return Result::Err(format!(
-            "target `{}`: package dependency `{}` is missing a version",
-            target_name, trimmed
-        ));
+        let name = trimmed.substring(0, pos);
+        let version = trimmed.substring(pos + 1, trimmed.len());
+        out.push(PackageDependency {
+            name: name.to_string(),
+            version: version.to_string(),
+        });
+        return Result::Ok(());
     }
     let colon = trimmed.rfind(":");
     if colon > 0 {
@@ -140,130 +93,83 @@ fn append_string_dep(
             let version = trimmed.substring(pos + 1, trimmed.len());
             if version.len() > 0 && version.byte_at(0) >= 48 && version.byte_at(0) <= 57 {
                 let name = trimmed.substring(0, pos);
-                out.push(Dependency {
-                    name: name,
-                    version: version,
-                    is_package: true,
+                out.push(PackageDependency {
+                    name: name.to_string(),
+                    version: version.to_string(),
                 });
                 return Result::Ok(());
             }
         }
     }
-    out.push(Dependency {
-        name: trimmed.to_string(),
-        version: String::new(),
-        is_package: false,
-    });
-    Result::Ok(())
+    Result::Err(format!(
+        "package dependency `{}` must include a version (use `name@version` or a dependency object)",
+        trimmed
+    ))
 }
 
-fn parse_dep_object(
-    out: &mut Vec<Dependency>,
+fn parse_dependency_object(
+    out: &mut Vec<PackageDependency>,
     entries: &Vec<(String, json::Json)>,
     default_name: &str,
 ) -> Result<(), String> {
     let mut name = default_name.to_string();
     let mut version = String::new();
-    let mut has_version = false;
-    let mut explicit_target = false;
-    let mut explicit_package = false;
     for entry in entries {
         let key = entry.0.as_str();
         let value = &entry.1;
-        if key == "name" {
+        if key == "name" || key == "package" {
             when value.as_str() {
                 Option::Some(text) => name = text.to_string(),
                 Option::None => {
-                    return Result::Err(String::from("dependency `name` must be a string"));
-                }
-            }
-        } else if key == "target" {
-            when value.as_str() {
-                Option::Some(text) => {
-                    name = text.to_string();
-                    explicit_target = true;
-                }
-                Option::None => {
-                    return Result::Err(String::from("dependency `target` must be a string"));
-                }
-            }
-        } else if key == "package" {
-            when value.as_str() {
-                Option::Some(text) => {
-                    name = text.to_string();
-                    explicit_package = true;
-                }
-                Option::None => {
-                    return Result::Err(String::from("dependency `package` must be a string"));
+                    return Result::Err(format!("dependency `{}` must be a string", key));
                 }
             }
         } else if key == "version" {
             when value.as_str() {
-                Option::Some(text) => {
-                    version = text.to_string();
-                    has_version = true;
-                }
+                Option::Some(text) => version = text.to_string(),
                 Option::None => {
                     return Result::Err(String::from("dependency `version` must be a string"));
                 }
             }
+        } else if key == "target" {
+            return Result::Err(String::from(
+                "target dependencies are not supported; dependencies must be packages with a name and version",
+            ));
         } else if key == "path" || key == "root" {
-            // A path-bearing dependency refers to a local target unless it
-            // also declares a version or package name.
+            return Result::Err(String::from(
+                "path dependencies are not supported; dependencies must be packages with a name and version",
+            ));
         }
     }
     if name.len() == 0 {
-        return Result::Err(String::from("dependency is missing a name"));
-    }
-    if explicit_target && has_version {
-        return Result::Err(format!(
-            "dependency `{}` cannot be both a target and a versioned package", name
-        ));
-    }
-    if !explicit_target && version.len() == 0 && !has_version {
-        // Unversioned dependency: resolved as a target first, then against the
-        // top-level package table.
-        out.push(Dependency {
-            name: name.clone(),
-            version: String::new(),
-            is_package: false,
-        });
-        return Result::Ok(());
+        return Result::Err(String::from("dependency is missing a package name"));
     }
     if version.len() == 0 {
-        return Result::Err(format!("package dependency `{}` is missing a version", name.as_str()));
+        return Result::Err(format!(
+            "package dependency `{}` is missing a version",
+            name.as_str()
+        ));
     }
-    if explicit_package {
-        out.push(Dependency {
-            name: name.clone(),
-            version: version.clone(),
-            is_package: true,
-        });
-        return Result::Ok(());
-    }
-    out.push(Dependency {
+    out.push(PackageDependency {
         name: name.clone(),
         version: version.clone(),
-        is_package: true,
     });
     Result::Ok(())
 }
 
 fn parse_dependencies(
     value: &json::Json,
-    out: &mut Vec<Dependency>,
-    target_name: &str,
+    out: &mut Vec<PackageDependency>,
 ) -> Result<(), String> {
     if let Option::Some(items) = value.as_array() {
         for item in items {
             if let Option::Some(text) = item.as_str() {
-                append_string_dep(out, text, target_name)?;
+                parse_dependency_string(out, text)?;
             } else if let Option::Some(entries) = item.as_object() {
-                parse_dep_object(out, entries, "")?;
+                parse_dependency_object(out, entries, "")?;
             } else {
-                return Result::Err(format!(
-                    "target `{}`: dependency entries must be strings or objects",
-                    target_name
+                return Result::Err(String::from(
+                    "dependency entries must be strings or objects",
                 ));
             }
         }
@@ -274,490 +180,214 @@ fn parse_dependencies(
             let key = entry.0.as_str().to_string();
             let item = &entry.1;
             if let Option::Some(version) = item.as_str() {
-                out.push(Dependency {
+                if version.trim().len() == 0 {
+                    return Result::Err(format!(
+                        "package dependency `{}` is missing a version",
+                        key.as_str()
+                    ));
+                }
+                out.push(PackageDependency {
                     name: key,
                     version: version.to_string(),
-                    is_package: true,
-                });
-            } else if let Option::Some(flag) = item.as_bool() {
-                if !flag {
-                    return Result::Err(format!(
-                        "target `{}`: dependency `{}` cannot be disabled with `false`",
-                        target_name, key
-                    ));
-                }
-                out.push(Dependency {
-                    name: key,
-                    version: String::new(),
-                    is_package: false,
                 });
             } else if let Option::Some(nested) = item.as_object() {
-                parse_dep_object(out, nested, key.as_str())?;
+                parse_dependency_object(out, nested, key.as_str())?;
+            } else if item.as_bool().is_some() {
+                return Result::Err(format!(
+                    "package dependency `{}` needs a version string (for example `{}`: `1.0.0`)",
+                    key.as_str(),
+                    key.as_str()
+                ));
             } else {
                 return Result::Err(format!(
-                    "target `{}`: invalid dependency entry for `{}`",
-                    target_name, key
+                    "invalid dependency entry for `{}`",
+                    key.as_str()
                 ));
             }
-        }
-        return Result::Ok(());
-    }
-    Result::Err(format!(
-        "target `{}`: `dependencies` must be an array or object", target_name
-    ))
-}
-
-fn parse_target(name: &str, value: &json::Json) -> Result<Target, String> {
-    let entries = value
-        .as_object()
-        .ok_or(format!("target `{}` must be an object", name))?;
-    let mut root = String::new();
-    let mut kind = String::from("bin");
-    let mut library = String::new();
-    let mut output = String::new();
-    let mut deps: Vec<Dependency> = Vec::new();
-    let mut module_paths: Vec<String> = Vec::new();
-    let mut compiler_args: Vec<String> = Vec::new();
-    let mut link_libs: Vec<String> = Vec::new();
-    let mut link_paths: Vec<String> = Vec::new();
-    let mut leak_check = false;
-
-    for entry in entries {
-        let key = entry.0.as_str();
-        let field = &entry.1;
-        if is_key(key, &["root", "path", "entry", "source", "main"]) {
-            when field.as_str() {
-                Option::Some(text) => root = text.to_string(),
-                Option::None => {
-                    return Result::Err(format!(
-                        "target `{}`: `{}` must be a string", name, key
-                    ));
-                }
-            }
-        } else if is_key(key, &["kind", "type"]) {
-            let text = field
-                .as_str()
-                .ok_or(format!("target `{}`: `{}` must be a string", name, key))?
-                .to_lowercase();
-            if text.as_str() == "bin" || text.as_str() == "binary"
-                || text.as_str() == "exe" || text.as_str() == "executable"
-                || text.as_str() == "test"
-            {
-                kind = String::from("bin");
-            } else if text.as_str() == "lib" || text.as_str() == "library" {
-                kind = String::from("lib");
-            } else if text.as_str() == "static" || text.as_str() == "staticlib" {
-                kind = String::from("lib");
-                library = String::from("static");
-            } else if text.as_str() == "shared" || text.as_str() == "dylib"
-                || text.as_str() == "dll" || text.as_str() == "sharedlib"
-                || text.as_str() == "cdylib"
-            {
-                kind = String::from("lib");
-                library = String::from("shared");
-            } else {
-                return Result::Err(format!(
-                    "target `{}`: unknown target kind `{}`", name, text.as_str()
-                ));
-            }
-        } else if is_key(key, &["library", "library_kind", "lib_kind", "linkage"]) {
-            let text = field
-                .as_str()
-                .ok_or(format!("target `{}`: `{}` must be a string", name, key))?
-                .to_lowercase();
-            if text.as_str() == "static" || text.as_str() == "shared" {
-                kind = String::from("lib");
-                library = text;
-            } else if text.as_str() == "lib" || text.as_str() == "library" {
-                kind = String::from("lib");
-                if library.len() == 0 {
-                    library = String::from("static");
-                }
-            } else {
-                return Result::Err(format!(
-                    "target `{}`: unknown library kind `{}`", name, text.as_str()
-                ));
-            }
-        } else if is_key(key, &["output", "out", "artifact"]) {
-            when field.as_str() {
-                Option::Some(text) => output = text.to_string(),
-                Option::None => {
-                    return Result::Err(format!(
-                        "target `{}`: `{}` must be a string", name, key
-                    ));
-                }
-            }
-        } else if is_key(key, &["dependencies", "deps"]) {
-            parse_dependencies(field, &mut deps, name)?;
-        } else if is_key(key, &["modulePaths", "module_paths", "module-paths", "includes", "include"]) {
-            module_paths = read_string_array(field, key)?;
-        } else if is_key(key, &["compilerArgs", "compiler_args", "flags", "args"]) {
-            compiler_args = read_string_array(field, key)?;
-        } else if is_key(key, &["linkLibs", "link_libs", "libs"]) {
-            link_libs = read_string_array(field, key)?;
-        } else if is_key(key, &["linkPaths", "link_paths", "libPaths", "lib_paths"]) {
-            link_paths = read_string_array(field, key)?;
-        } else if is_key(key, &["leakCheck", "leak_check", "leak-check"]) {
-            leak_check = read_bool_field(field, key)?;
-        } else if is_key(key, &["libraryOutput", "library_output"]) {
-            // Reserved for package publishing metadata.
-        }
-    }
-
-    if root.len() == 0 {
-        return Result::Err(format!(
-            "target `{}` is missing `root` (path to its root .fe file)", name
-        ));
-    }
-    if kind.as_str() == "lib" && library.len() == 0 {
-        library = String::from("static");
-    }
-    if kind.as_str() == "bin" {
-        library = String::new();
-    }
-    Result::Ok(Target {
-        name: name.to_string(),
-        root: root,
-        kind: kind,
-        library: library,
-        output: output,
-        deps: deps,
-        module_paths: module_paths,
-        compiler_args: compiler_args,
-        link_libs: link_libs,
-        link_paths: link_paths,
-        leak_check: leak_check,
-    })
-}
-
-fn target_exists(out: &mut Vec<Target>, name: &str) -> bool {
-    let mut i: usize = 0;
-    while i < out.len() {
-        if (*out)[i].name.as_str() == name {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn target_name_field(entries: &Vec<(String, json::Json)>) -> Result<String, String> {
-    let mut name = String::new();
-    for entry in entries {
-        if entry.0.as_str() == "name" {
-            when entry.1.as_str() {
-                Option::Some(text) => name = text.to_string(),
-                Option::None => {
-                    return Result::Err(String::from("target `name` must be a string"));
-                }
-            }
-        }
-    }
-    if name.len() == 0 {
-        return Result::Err(String::from(
-            "each target in the `targets` array needs a `name` field",
-        ));
-    }
-    Result::Ok(name)
-}
-
-fn parse_targets(value: &json::Json, out: &mut Vec<Target>) -> Result<(), String> {
-    if let Option::Some(entries) = value.as_object() {
-        for entry in entries {
-            let name = entry.0.as_str().to_string();
-            if target_exists(out, name.as_str()) {
-                return Result::Err(format!("duplicate target `{}`", name.as_str()));
-            }
-            let target = parse_target(name.as_str(), &entry.1)?;
-            out.push(target);
-        }
-        return Result::Ok(());
-    }
-    if let Option::Some(items) = value.as_array() {
-        for item in items {
-            let entries = item
-                .as_object()
-                .ok_or(String::from(
-                    "each target in the `targets` array must be an object",
-                ))?;
-            let name = target_name_field(entries)?;
-            if target_exists(out, name.as_str()) {
-                return Result::Err(format!("duplicate target `{}`", name.as_str()));
-            }
-            let target = parse_target(name.as_str(), item)?;
-            out.push(target);
         }
         return Result::Ok(());
     }
     Result::Err(String::from(
-        "`targets` must be an object mapping target names to definitions or an array of target objects",
+        "`dependencies` must be an array or object of packages",
     ))
 }
 
-fn parse_known_packages(
-    value: &json::Json,
-    out: &mut Vec<PackageVersion>,
+fn normalize_kind(text: &str) -> Result<String, String> {
+    let lower = text.to_lowercase();
+    if lower.as_str() == "bin" || lower.as_str() == "binary"
+        || lower.as_str() == "exe" || lower.as_str() == "executable"
+        || lower.as_str() == "test"
+    {
+        return Result::Ok(String::from("bin"));
+    }
+    if lower.as_str() == "lib" || lower.as_str() == "library" {
+        return Result::Ok(String::from("lib"));
+    }
+    if lower.as_str() == "static" || lower.as_str() == "staticlib" {
+        return Result::Ok(String::from("static"));
+    }
+    if lower.as_str() == "shared" || lower.as_str() == "dylib"
+        || lower.as_str() == "dll" || lower.as_str() == "sharedlib"
+        || lower.as_str() == "cdylib"
+    {
+        return Result::Ok(String::from("shared"));
+    }
+    Result::Err(format!("unknown project kind `{}`", lower.as_str()))
+}
+
+fn normalize_library(text: &str) -> Result<String, String> {
+    let lower = text.to_lowercase();
+    if lower.as_str() == "static" || lower.as_str() == "shared" {
+        return Result::Ok(lower.clone());
+    }
+    if lower.as_str() == "lib" || lower.as_str() == "library" {
+        return Result::Ok(String::from("lib"));
+    }
+    Result::Err(format!("unknown library kind `{}`", lower.as_str()))
+}
+
+fn parse_manifest_basic(
+    entries: &Vec<(String, json::Json)>,
+    config: &mut Config,
 ) -> Result<(), String> {
-    if let Option::Some(entries) = value.as_object() {
-        for entry in entries {
-            let name = entry.0.as_str().to_string();
-            let item = &entry.1;
-            if let Option::Some(version) = item.as_str() {
-                out.push(PackageVersion {
-                    name: name,
-                    version: version.to_string(),
-                });
-            } else if let Option::Some(nested) = item.as_object() {
-                let mut version = String::new();
-                for field in nested {
-                    if field.0.as_str() == "version" {
-                        if let Option::Some(text) = field.1.as_str() {
-                            version = text.to_string();
-                        }
-                    }
+    for entry in entries {
+        let key = entry.0.as_str();
+        let field = &entry.1;
+        if key == "name" {
+            when field.as_str() {
+                Option::Some(text) => config.name = text.to_string(),
+                Option::None => {
+                    return Result::Err(String::from("`name` must be a string"));
                 }
-                if version.len() == 0 {
-                    return Result::Err(format!(
-                        "package `{}` is missing a version", name
-                    ));
+            }
+        } else if key == "version" {
+            when field.as_str() {
+                Option::Some(text) => config.version = text.to_string(),
+                Option::None => {
+                    return Result::Err(String::from("`version` must be a string"));
                 }
-                out.push(PackageVersion {
-                    name: name,
-                    version: version,
-                });
-            } else {
-                return Result::Err(format!(
-                    "package `{}` must map to a version string or object", name
-                ));
+            }
+        } else if key == "targets" {
+            return Result::Err(String::from(
+                "multi-target `targets` is not supported; define a single target at the top level of ferrite.json",
+            ));
+        } else if is_key(
+            key,
+            &["primary", "default", "default_target", "defaultTarget", "primary_target"],
+        ) {
+            return Result::Err(String::from(
+                "`primary` is not supported; Ferrite builds a single target per project",
+            ));
+        } else if is_key(key, &["root", "path", "entry", "source", "main"]) {
+            when field.as_str() {
+                Option::Some(text) => config.root = text.to_string(),
+                Option::None => {
+                    return Result::Err(format!("`{}` must be a string", key));
+                }
+            }
+        } else if is_key(key, &["kind", "type"]) {
+            let raw = field
+                .as_str()
+                .ok_or(format!("`{}` must be a string", key))?;
+            let code = normalize_kind(raw)?;
+            if code.as_str() == "bin" {
+                config.kind = String::from("bin");
+            }
+            if code.as_str() == "lib" {
+                config.kind = String::from("lib");
+            }
+            if code.as_str() == "static" {
+                config.kind = String::from("lib");
+                config.library = String::from("static");
+            }
+            if code.as_str() == "shared" {
+                config.kind = String::from("lib");
+                config.library = String::from("shared");
+            }
+        } else if is_key(key, &["library", "library_kind", "lib_kind", "linkage"]) {
+            let raw = field
+                .as_str()
+                .ok_or(format!("`{}` must be a string", key))?;
+            let code = normalize_library(raw)?;
+            config.kind = String::from("lib");
+            if code.as_str() == "static" || code.as_str() == "shared" {
+                config.library = code;
+            }
+        } else if is_key(key, &["output", "out", "artifact"]) {
+            when field.as_str() {
+                Option::Some(text) => config.output = text.to_string(),
+                Option::None => {
+                    return Result::Err(format!("`{}` must be a string", key));
+                }
             }
         }
-        return Result::Ok(());
     }
-    if let Option::Some(items) = value.as_array() {
-        for item in items {
-            if let Option::Some(entries) = item.as_object() {
-                let mut pname = String::new();
-                let mut pversion = String::new();
-                for entry in entries {
-                    let key = entry.0.as_str();
-                    if key == "name" {
-                        if let Option::Some(text) = entry.1.as_str() {
-                            pname = text.to_string();
-                        }
-                    } else if key == "version" {
-                        if let Option::Some(text) = entry.1.as_str() {
-                            pversion = text.to_string();
-                        }
-                    }
-                }
-                if pname.len() == 0 || pversion.len() == 0 {
-                    return Result::Err(String::from(
-                        "`packages` array entries need string `name` and `version` fields",
-                    ));
-                }
-                out.push(PackageVersion {
-                    name: pname,
-                    version: pversion,
-                });
-            } else {
-                return Result::Err(String::from(
-                    "`packages` array entries must be objects with name and version",
-                ));
-            }
+    Result::Ok(())
+}
+
+fn parse_manifest_extra(
+    entries: &Vec<(String, json::Json)>,
+    config: &mut Config,
+) -> Result<(), String> {
+    for entry in entries {
+        let key = entry.0.as_str();
+        let field = &entry.1;
+        if is_key(key, &["dependencies", "deps"]) {
+            parse_dependencies(field, &mut config.deps)?;
+        } else if is_key(
+            key,
+            &["modulePaths", "module_paths", "module-paths", "includes", "include"],
+        ) {
+            config.module_paths = read_string_array(field, key)?;
+        } else if is_key(key, &["compilerArgs", "compiler_args", "flags", "args"]) {
+            config.compiler_args = read_string_array(field, key)?;
+        } else if is_key(key, &["linkLibs", "link_libs", "libs"]) {
+            config.link_libs = read_string_array(field, key)?;
+        } else if is_key(key, &["linkPaths", "link_paths", "libPaths", "lib_paths"]) {
+            config.link_paths = read_string_array(field, key)?;
+        } else if is_key(key, &["leakCheck", "leak_check", "leak-check"]) {
+            config.leak_check = read_bool_field(field, key)?;
         }
-        return Result::Ok(());
     }
-    Result::Err(String::from("`packages` must be an object or array"))
+    Result::Ok(())
 }
 
 fn parse_manifest(
     entries: Vec<(String, json::Json)>,
     project_root: &str,
 ) -> Result<Config, String> {
-    let mut name = crate::util::base_name(project_root);
-    let mut version = String::from("0.1.0");
-    let mut primary = String::new();
-    let mut targets: Vec<Target> = Vec::new();
-    let mut module_paths: Vec<String> = Vec::new();
-    let mut compiler_args: Vec<String> = Vec::new();
-    let mut known_packages: Vec<PackageVersion> = Vec::new();
-    let mut top_deps: Vec<Dependency> = Vec::new();
-
-    for entry in &entries {
-        let key = entry.0.as_str();
-        let field = &entry.1;
-        if key == "name" {
-            if let Option::Some(text) = field.as_str() {
-                name = text.to_string();
-            } else {
-                return Result::Err(String::from("`name` must be a string"));
-            }
-        } else if key == "version" {
-            if let Option::Some(text) = field.as_str() {
-                version = text.to_string();
-            } else {
-                return Result::Err(String::from("`version` must be a string"));
-            }
-        } else if is_key(key, &["primary", "default", "default_target", "defaultTarget", "primary_target"]) {
-            if let Option::Some(text) = field.as_str() {
-                primary = text.to_string();
-            } else {
-                return Result::Err(format!("`{}` must be a string", key));
-            }
-        } else if key == "targets" {
-            parse_targets(field, &mut targets)?;
-        } else if is_key(key, &["modulePaths", "module_paths", "module-paths"]) {
-            module_paths = read_string_array(field, key)?;
-        } else if is_key(key, &["compilerArgs", "compiler_args", "flags"]) {
-            compiler_args = read_string_array(field, key)?;
-        } else if key == "packages" {
-            // Package table: name -> version.
-            parse_known_packages(field, &mut known_packages)?;
-        } else if is_key(key, &["dependencies", "deps"]) {
-            parse_dependencies(field, &mut top_deps, "manifest")?;
-        }
-    }
-
-    if targets.len() == 0 {
-        return Result::Err(String::from(
-            "ferrite.json must define at least one target under `targets`",
-        ));
-    }
-
-    // Top-level dependencies are shared by every target unless the target
-    // already declares one with the same name.
-    let mut di_top: usize = 0;
-    while di_top < top_deps.len() {
-        let mut ti_top: usize = 0;
-        while ti_top < targets.len() {
-            let mut present = false;
-            let mut existing: usize = 0;
-            while existing < targets[ti_top].deps.len() {
-                if targets[ti_top].deps[existing].name.as_str() == top_deps[di_top].name.as_str() {
-                    present = true;
-                }
-                existing += 1;
-            }
-            if !present
-                && targets[ti_top].name.as_str() != top_deps[di_top].name.as_str()
-            {
-                targets[ti_top].deps.push(Dependency {
-                    name: top_deps[di_top].name.clone(),
-                    version: top_deps[di_top].version.clone(),
-                    is_package: top_deps[di_top].is_package,
-                });
-            }
-            ti_top += 1;
-        }
-        di_top += 1;
-    }
-
-    // Resolve unversioned dependencies against targets first, then against
-    // the top-level package table.
-    let mut ti: usize = 0;
-    while ti < targets.len() {
-        let mut di: usize = 0;
-        while di < targets[ti].deps.len() {
-            if !targets[ti].deps[di].is_package {
-                let dep_name = targets[ti].deps[di].name.clone();
-                let mut matched = false;
-                let mut j: usize = 0;
-                while j < targets.len() {
-                    if targets[j].name.as_str() == dep_name.as_str() {
-                        matched = true;
-                    }
-                    j += 1;
-                }
-                if !matched {
-                    let mut known_version = String::new();
-                    let mut k: usize = 0;
-                    while k < known_packages.len() {
-                        if known_packages[k].name.as_str() == dep_name.as_str() {
-                            known_version = known_packages[k].version.clone();
-                        }
-                        k += 1;
-                    }
-                    if known_version.len() > 0 {
-                        targets[ti].deps[di].is_package = true;
-                        targets[ti].deps[di].version = known_version;
-                    } else {
-                        return Result::Err(format!(
-                            "target `{}` depends on `{}`, which is not a target and has no version (use `{}@<version>`)",
-                            targets[ti].name.as_str(),
-                            dep_name.as_str(),
-                            dep_name.as_str()
-                        ));
-                    }
-                }
-            } else if targets[ti].deps[di].version.len() == 0 {
-                let dep_name = targets[ti].deps[di].name.clone();
-                let mut known_version = String::new();
-                let mut k: usize = 0;
-                while k < known_packages.len() {
-                    if known_packages[k].name.as_str() == dep_name.as_str() {
-                        known_version = known_packages[k].version.clone();
-                    }
-                    k += 1;
-                }
-                if known_version.len() == 0 {
-                    return Result::Err(format!(
-                        "package dependency `{}` on target `{}` is missing a version",
-                        dep_name.as_str(),
-                        targets[ti].name.as_str()
-                    ));
-                }
-                targets[ti].deps[di].version = known_version;
-            }
-            di += 1;
-        }
-        ti += 1;
-    }
-
-    if primary.len() == 0 {
-        let mut found_main = false;
-        let mut found_named = false;
-        let mut j: usize = 0;
-        while j < targets.len() {
-            if targets[j].name.as_str() == "main" {
-                found_main = true;
-            }
-            if targets[j].name.as_str() == name.as_str() {
-                found_named = true;
-            }
-            j += 1;
-        }
-        if found_main {
-            primary = String::from("main");
-        } else if found_named {
-            primary = name.clone();
-        } else {
-            primary = targets[0].name.clone();
-        }
-    }
-    let mut primary_found = false;
-    let mut j: usize = 0;
-    while j < targets.len() {
-        if targets[j].name.as_str() == primary.as_str() {
-            primary_found = true;
-        }
-        j += 1;
-    }
-    if !primary_found {
-        return Result::Err(format!(
-            "primary target `{}` is not defined under `targets`", primary.as_str()
-        ));
-    }
-
-    Result::Ok(Config {
-        name: name.clone(),
-        version: version.clone(),
-        primary: primary,
+    let mut config = Config {
+        name: crate::util::base_name(project_root),
+        version: String::from("0.1.0"),
         project_root: project_root.to_string(),
-        targets: targets,
-        module_paths: module_paths,
-        compiler_args: compiler_args,
-        known_packages: known_packages,
-    })
+        root: String::new(),
+        kind: String::from("bin"),
+        library: String::new(),
+        output: String::new(),
+        deps: Vec::new(),
+        module_paths: Vec::new(),
+        compiler_args: Vec::new(),
+        link_libs: Vec::new(),
+        link_paths: Vec::new(),
+        leak_check: false,
+    };
+
+    parse_manifest_basic(&entries, &mut config)?;
+    parse_manifest_extra(&entries, &mut config)?;
+
+    if config.root.len() == 0 {
+        return Result::Err(String::from(
+            "ferrite.json must define `root` (path to the root .fe file)",
+        ));
+    }
+    if config.kind.as_str() == "lib" && config.library.len() == 0 {
+        config.library = String::from("static");
+    }
+    if config.kind.as_str() == "bin" {
+        config.library = String::new();
+    }
+
+    Result::Ok(config)
 }
 
 fn manifest_entries(doc: json::Json) -> Result<Vec<(String, json::Json)>, String> {
@@ -789,25 +419,16 @@ pub fn load_config(project_root: &str) -> Result<Config, String> {
 }
 
 /// Render the starter manifest written by `ferrite init`.
-pub fn manifest_template(project_name: &str, target_name: &str) -> String {
+pub fn manifest_template(project_name: &str) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"name\": \"");
     out.push_str(crate::util::json_escape(project_name).as_str());
     out.push_str("\",\n");
     out.push_str("  \"version\": \"0.1.0\",\n");
-    out.push_str("  \"primary\": \"");
-    out.push_str(crate::util::json_escape(target_name).as_str());
-    out.push_str("\",\n");
-    out.push_str("  \"targets\": {\n");
-    out.push_str("    \"");
-    out.push_str(crate::util::json_escape(target_name).as_str());
-    out.push_str("\": {\n");
-    out.push_str("      \"kind\": \"bin\",\n");
-    out.push_str("      \"root\": \"src/root.fe\",\n");
-    out.push_str("      \"dependencies\": []\n");
-    out.push_str("    }\n");
-    out.push_str("  }\n");
+    out.push_str("  \"kind\": \"bin\",\n");
+    out.push_str("  \"root\": \"src/root.fe\",\n");
+    out.push_str("  \"dependencies\": []\n");
     out.push_str("}\n");
     out
 }

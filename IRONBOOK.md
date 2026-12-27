@@ -911,9 +911,11 @@ fn main() {
   `ident`, `expr`, `pat`, `path`, `ty`, `block`, `literal` and `tt`; `$name:expr`
   substitutions are wrapped in parentheses to preserve precedence when inserted into a
   template. A template may contain literal tokens, groups and metavariable substitutions.
-- Patterns support literal token matching, nested groups, metavariables and multiple rules.
-  Repetition syntax (`$(...)*`/`$(...),*`) and item-position macro expansion are not yet
-  supported.
+- Patterns support literal token matching, nested groups, metavariables, single-level
+  repetition (`$(...)*` / `$(...)+`, optionally with separators such as `$(...),*` or
+  `$(...);+`), and multiple rules. Repeated metavariables expand inside matching template
+  repetitions; placeholders are inserted between repeated template items. Nested repetitions
+  and item-position macro expansion are not yet supported.
 - Invocation uses `name!(...)`, `name![...]`, `name!{...}`, or a module-qualified path, and
   expands to an expression checked at the call site. Token-tree expansion is call-site
   resolved and is not hygienic for template-introduced local names; use the named-parameter
@@ -922,8 +924,8 @@ fn main() {
 - The existing named-parameter `macro name(params) { body }` form remains available and
   retains its AST-expression substitution, call-by-name evaluation and caller-hygiene rules.
 
-Attribute macros, derive-like user procedural macros, item-generating macros and token-tree
-repetitions are not implemented. Built-in `@derive(...)` macros are described in Section 2.16.
+Attribute macros, derive-like user procedural macros and item-generating macros are not
+implemented. Built-in `@derive(...)` macros are described in Section 2.16.
 
 ## 2.18 Syntax changes
 
@@ -2515,10 +2517,11 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
    mode and no event loop, async tasks run on OS threads rather than a cooperative reactor,
    and regex matching is backtracking with a step budget.
 8. Named-parameter macros are expression-level and call-by-name; token-tree `macro_rules!`
-   supports literal/group/metavariable matching and multiple rules but not repetition
-   (`$(...)*`) or item-position expansions, and token-tree expansion resolves template names
-   at the call site without full hygiene. Attribute macros and user procedural/derive macros
-   are unsupported; built-in `@derive` supports Debug, Clone, Default, PartialEq, Eq and Hash
+   supports literal/group/metavariable matching, single-level repetition (`$(...)*` /
+   `$(...)+` with optional separators), and multiple rules but not nested repetition or
+   item-position expansions, and token-tree expansion resolves template names at the call
+   site without full hygiene. Attribute macros and user procedural/derive macros are
+   unsupported; built-in `@derive` supports Debug, Clone, Default, PartialEq, Eq and Hash
    with the field-type limits documented in Section 2.16. Recursive expansion is rejected and
    nesting is capped at 8 active expansions. Built-in/prelude `std` modules have no source
    file, so Go to Definition is unavailable for them.
@@ -2532,9 +2535,9 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 1. Unwinding destructors on panic (currently abort-on-panic by design).
 2. Richer closure capture modes (by-reference captures) and cooperative async scheduling.
 3. Generated C headers for exported APIs and richer C interop helpers.
-4. Macro repetition/pattern syntax, user-defined derive/procedural macros, formatter/AST
-   reflow refinements and additional LSP features (incremental sync, code actions, call
-   hierarchy).
+4. Richer macro pattern syntax (nested repetition, item-position expansion), user-defined
+   derive/procedural macros, formatter/AST reflow refinements and additional LSP features
+   (incremental sync, code actions, call hierarchy).
 5. TLS/HTTPS support for `std::http`, non-blocking/event-driven networking conveniences and
    additional standard-library protocols.
 

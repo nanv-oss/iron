@@ -2901,6 +2901,44 @@ fn main() {
 }
 
 #[test]
+fn macro_rules_repetition_runs() {
+    expect_run_leak_check(
+        "macro_rules_rep",
+        &[(
+            "root.fe",
+            r#"
+macro_rules! add_all {
+    ($($x:expr),*) => { 0 $(+ $x)* };
+}
+
+macro_rules! add_some {
+    ($($x:expr),+) => { 0 $(+ $x)* };
+}
+
+macro_rules! count_semis {
+    ($($name:ident);*) => { 0 $(+ { let $name = 2; $name })* };
+}
+
+macro_rules! let_sum {
+    ($($name:ident = $value:expr),*) => {
+        0 $(+ { let $name = $value; $name })*
+    };
+}
+
+fn main() {
+    println!("{}", add_all!());
+    println!("{}", add_all!(1, 2, 3));
+    println!("{}", add_some!(4, 5));
+    println!("{}", count_semis!(a; b; c));
+    println!("{}", let_sum!(x = 7, y = 8));
+}
+"#,
+        )],
+        &["0", "6", "9", "6", "15"],
+    );
+}
+
+#[test]
 fn user_defined_macro_errors() {
     expect_error(
         "macro_arity",
@@ -2930,6 +2968,14 @@ fn user_defined_macro_errors() {
         "macro_unknown",
         &[("root.fe", "fn main() {\n    nope!(1);\n}\n")],
         "unknown macro `nope!`",
+    );
+    expect_error(
+        "macro_rep_outside",
+        &[(
+            "root.fe",
+            "macro_rules! bad {\n    ($($x:expr),*) => { $x };\n}\n\nfn main() {\n    let _ = bad!(1, 2);\n}\n",
+        )],
+        "used outside repetition",
     );
 }
 
@@ -5071,7 +5117,7 @@ fn ferrite_init_build_run_and_test() {
         "run output did not include hello world:\n{}",
         stdout(&run)
     );
-    let exe_name = if cfg!(windows) { "main.exe" } else { "main" };
+    let exe_name = if cfg!(windows) { "hello app.exe" } else { "hello app" };
     assert!(app_dir.join("target").join("debug").join(exe_name).is_file());
 
     std::fs::write(
@@ -5112,38 +5158,26 @@ fn ferrite_init_build_run_and_test() {
 }
 
 #[test]
-fn ferrite_targets_dependencies_and_cycles() {
+fn ferrite_single_target_packages_and_release() {
     if !c_compiler_available() {
-        eprintln!("skipping `ferrite_targets_dependencies_and_cycles`: no C compiler available");
+        eprintln!("skipping `ferrite_single_target_packages_and_release`: no C compiler available");
         return;
     }
     let ferrite = ferrite_binary();
     let dir = project(
-        "ferrite_targets",
+        "ferrite_single",
         &[
             (
                 "ferrite.json",
                 r#"{
-  "name": "targets",
-  "version": "0.1.0",
-  "primary": "app",
-  "dependencies": { "somepkg": "1.2.3" },
-  "targets": {
-    "mathlib": { "kind": "lib", "library": "static", "root": "src/lib.fe" },
-    "app": { "kind": "bin", "root": "src/root.fe", "dependencies": ["mathlib"] },
-    "alt": { "kind": "bin", "root": "src/alt.fe" }
-  }
+  "name": "single",
+  "version": "0.2.0",
+  "kind": "bin",
+  "root": "src/root.fe",
+  "dependencies": { "somepkg": "1.2.3" }
 }"#,
             ),
-            (
-                "src/lib.fe",
-                "pub extern \"C\" fn add(a: i32, b: i32) -> i32 { a + b }\n",
-            ),
-            (
-                "src/root.fe",
-                "extern \"C\" {\n    fn add(a: i32, b: i32) -> i32;\n}\nfn main() { println!(\"sum={}\", add(3, 4)); }\n",
-            ),
-            ("src/alt.fe", "fn main() { println!(\"alt target\"); }\n"),
+            ("src/root.fe", "fn main() { println!(\"single target\"); }\n"),
         ],
     );
     let run = Command::new(ferrite)
@@ -5154,25 +5188,25 @@ fn ferrite_targets_dependencies_and_cycles() {
         .expect("failed to run ferrite run");
     assert!(
         run.status.success(),
-        "dependent target failed\nstdout:\n{}\nstderr:\n{}",
+        "single target run failed\nstdout:\n{}\nstderr:\n{}",
         stdout(&run),
         stderr(&run)
     );
     assert!(
-        stdout(&run).contains("sum=7"),
+        stdout(&run).contains("single target"),
         "unexpected run output:\n{}",
         stdout(&run)
     );
-    let lib_name = if cfg!(windows) { "mathlib.lib" } else { "libmathlib.a" };
-    assert!(dir.join("target").join("debug").join(lib_name).is_file());
     assert!(
         stderr(&run).contains("somepkg 1.2.3"),
         "expected package dependency warning, got:\n{}",
         stderr(&run)
     );
+    let exe_name = if cfg!(windows) { "single.exe" } else { "single" };
+    assert!(dir.join("target").join("debug").join(exe_name).is_file());
 
     let release = Command::new(ferrite)
-        .args(["build", "--release", "--target", "alt"])
+        .args(["build", "--release"])
         .current_dir(&dir)
         .env("IRONC", bin())
         .output()
@@ -5183,64 +5217,75 @@ fn ferrite_targets_dependencies_and_cycles() {
         stdout(&release),
         stderr(&release)
     );
-    let alt_exe = if cfg!(windows) { "alt.exe" } else { "alt" };
-    let alt_path = dir.join("target").join("release").join(alt_exe);
-    assert!(alt_path.is_file());
-    let alt_run = Command::new(&alt_path)
+    let release_exe = dir.join("target").join("release").join(exe_name);
+    assert!(release_exe.is_file());
+    let direct_run = Command::new(&release_exe)
         .output()
-        .expect("failed to run release alt binary");
+        .expect("failed to run release binary");
     assert!(
-        alt_run.status.success() && stdout(&alt_run).contains("alt target"),
-        "alt binary failed\nstdout:\n{}\nstderr:\n{}",
-        stdout(&alt_run),
-        stderr(&alt_run)
+        direct_run.status.success() && stdout(&direct_run).contains("single target"),
+        "release binary failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&direct_run),
+        stderr(&direct_run)
     );
 
-    let missing = Command::new(ferrite)
-        .args(["build", "--target", "missing"])
-        .current_dir(&dir)
-        .env("IRONC", bin())
-        .output()
-        .expect("failed to run ferrite unknown target");
-    assert!(!missing.status.success());
-    assert!(
-        stderr(&missing).contains("unknown target"),
-        "unexpected unknown-target error:\n{}",
-        stderr(&missing)
-    );
-
-    let cycle_dir = project(
-        "ferrite_cycle",
+    let legacy_dir = project(
+        "ferrite_legacy",
         &[
             (
                 "ferrite.json",
                 r#"{
-  "name": "cycle",
+  "name": "legacy",
   "version": "0.1.0",
-  "primary": "a",
-  "targets": [
-    { "name": "a", "root": "src/a.fe", "dependencies": ["b"] },
-    { "name": "b", "root": "src/b.fe", "dependencies": ["a"] }
-  ]
+  "primary": "main",
+  "targets": { "main": { "root": "src/root.fe" } }
 }"#,
             ),
-            ("src/a.fe", "fn main() {}\n"),
-            ("src/b.fe", "fn main() {}\n"),
+            ("src/root.fe", "fn main() {}\n"),
         ],
     );
-    let cycle = Command::new(ferrite)
+    let legacy = Command::new(ferrite)
         .arg("build")
-        .current_dir(&cycle_dir)
+        .current_dir(&legacy_dir)
         .env("IRONC", bin())
         .output()
-        .expect("failed to run ferrite cycle build");
-    assert!(!cycle.status.success());
+        .expect("failed to run ferrite legacy build");
+    assert!(!legacy.status.success());
     assert!(
-        stderr(&cycle).contains("cycle"),
-        "expected cycle error, got:\n{}",
-        stderr(&cycle)
+        stderr(&legacy).contains("not supported"),
+        "expected multi-target rejection, got:\n{}",
+        stderr(&legacy)
+    );
+
+    let bad_dep_dir = project(
+        "ferrite_bad_dep",
+        &[
+            (
+                "ferrite.json",
+                r#"{
+  "name": "bad",
+  "version": "0.1.0",
+  "root": "src/root.fe",
+  "dependencies": ["broken"]
+}"#,
+            ),
+            ("src/root.fe", "fn main() {}\n"),
+        ],
+    );
+    let bad_dep = Command::new(ferrite)
+        .arg("build")
+        .current_dir(&bad_dep_dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite bad dependency build");
+    assert!(!bad_dep.status.success());
+    assert!(
+        stderr(&bad_dep).contains("must include a version"),
+        "expected package version error, got:\n{}",
+        stderr(&bad_dep)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&cycle_dir);
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+    let _ = std::fs::remove_dir_all(&bad_dep_dir);
 }
