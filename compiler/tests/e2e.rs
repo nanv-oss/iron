@@ -3328,7 +3328,12 @@ fn lsp_adapter_basic_protocol() {
             "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":1,\"character\":22}},\"context\":{{\"includeDeclaration\":true}}}}}}",
             serde_json_quote(&uri)
         ),
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}".to_string(),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"add\"}}".to_string(),
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}".to_string(),
         "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}".to_string(),
     ];
     let mut child = Command::new(env!("CARGO_BIN_EXE_ironlsp"))
@@ -3351,6 +3356,16 @@ fn lsp_adapter_basic_protocol() {
     assert!(stdout.contains("\"data\""), "stdout:\n{}", stdout);
     assert!(stdout.contains("\"newText\""), "stdout:\n{}", stdout);
     assert!(stdout.contains("\"uri\""), "stdout:\n{}", stdout);
+    assert!(
+        stdout.contains("\"selectionRange\"") && stdout.contains("\"name\":\"add\""),
+        "missing document symbols:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"containerName\":\"crate\""),
+        "missing workspace symbols:\n{}",
+        stdout
+    );
     assert!(output.status.success(), "stderr:\n{}", String::from_utf8_lossy(&output.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3483,9 +3498,10 @@ pub const ORIGIN_X: i32 = 0;
         def(8, 7, 26),  // `Rgb { r: .. }` -> user.fe variant field r
         def(9, 7, 13),  // `Color` -> user.fe enum Color
         def(10, 6, 30), // `ORIGIN_X` -> user.fe const ORIGIN_X
-        def(11, 2, 9),  // `user` in use -> root.fe `mod user` declaration
+        def(11, 2, 9),  // `user` in use -> user.fe module file
         def(12, 5, 11), // whitespace -> no location
         def(13, 5, 9),  // local `p` declaration -> itself
+        def(14, 1, 5),  // `mod user;` declaration -> user.fe module file
     ];
     let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
     let output = run_analyzer(server, &refs);
@@ -3515,13 +3531,14 @@ pub const ORIGIN_X: i32 = 0;
     expect_loc(7, "user.fe", 17, 11);
     expect_loc(8, "user.fe", 16, 10);
     expect_loc(9, "user.fe", 21, 11);
-    expect_loc(10, "root.fe", 1, 5);
+    expect_loc(10, "user.fe", 1, 1);
     assert!(
         lines[11].contains("\"location\":null"),
         "expected null location for whitespace, got {}",
         lines[11]
     );
     expect_loc(12, "root.fe", 5, 9);
+    expect_loc(13, "user.fe", 1, 1);
     let _ = user_name;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4761,5 +4778,222 @@ extern "C" fn exposed(x: c_int) -> c_int {
         };
         assert!(path.is_file(), "missing {}", path.display());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyzer_symbols_and_mod_use_completion() {
+    let dir = project(
+        "analyzer_symbols_mod_use",
+        &[
+            (
+                "root.fe",
+                r#"mod models;
+use models::user::{User, make_user};
+
+fn main() {
+    let u = make_user();
+    let _ = User { name: u.name };
+}
+"#,
+            ),
+            ("models/mod.fe", "pub mod user;\n"),
+            (
+                "models/user.fe",
+                r#"pub struct User {
+    pub name: String,
+}
+
+pub fn make_user() -> User {
+    User { name: "iron".to_string() }
+}
+"#,
+            ),
+            ("extra.fe", "pub fn extra() -> i32 { 1 }\n"),
+            ("pkg/mod.fe", "pub fn pkg() -> i32 { 2 }\n"),
+        ],
+    );
+    let root = dir.join("root.fe");
+    let models = dir.join("models").join("mod.fe");
+    let user = dir.join("models").join("user.fe");
+    let server = env!("CARGO_BIN_EXE_ironc");
+    let jstr = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let root_json = jstr(&root.display().to_string());
+    let text = std::fs::read_to_string(&root).unwrap();
+    let body_json = jstr(&text);
+    let def = |id: u32, line: u32, column: u32| -> String {
+        format!(
+            "{{\"id\":{},\"method\":\"definition\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id, root_json, root_json, body_json, line, column
+        )
+    };
+    let complete = |id: u32, text: &str, line: u32, column: u32| -> String {
+        format!(
+            "{{\"id\":{},\"method\":\"complete\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"line\":{},\"column\":{},\"overrides\":{{}}}}\n",
+            id, root_json, root_json, jstr(text), line, column
+        )
+    };
+    let symbols_req = format!(
+        "{{\"id\":6,\"method\":\"documentSymbols\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"{}\",\"overrides\":{{}}}}\n",
+        root_json,
+        jstr(&user.display().to_string()),
+        jstr(&std::fs::read_to_string(&user).unwrap())
+    );
+    let workspace_req = format!(
+        "{{\"id\":7,\"method\":\"workspaceSymbols\",\"root\":\"{}\",\"file\":\"{}\",\"text\":\"\",\"overrides\":{{}},\"query\":\"make\"}}\n",
+        root_json, root_json
+    );
+    let use_root_text = format!("{}\nuse \n", text);
+    let use_root_line = use_root_text
+        .lines()
+        .position(|l| l == "use ")
+        .unwrap() as u32
+        + 1;
+    let use_models_text = format!("{}\nuse models::\n", text);
+    let use_models_line = use_models_text
+        .lines()
+        .position(|l| l == "use models::")
+        .unwrap() as u32
+        + 1;
+    let use_item_text = format!("{}\nuse models::user::m\n", text);
+    let use_item_line = use_item_text
+        .lines()
+        .position(|l| l.contains("use models::user::m"))
+        .unwrap() as u32
+        + 1;
+    let mod_text = "mod \nfn main() {}\n";
+    let requests = [
+        def(1, 1, 5),   // mod models -> models/mod.fe
+        def(2, 2, 5),   // models in use -> models/mod.fe
+        def(3, 2, 14),  // user in use -> models/user.fe
+        def(4, 2, 20),  // User in use -> models/user.fe struct
+        def(5, 5, 14),  // make_user call -> models/user.fe fn
+        symbols_req,
+        workspace_req,
+        complete(8, &use_root_text, use_root_line, 5),
+        complete(9, &use_models_text, use_models_line, 13),
+        complete(10, &use_item_text, use_item_line, 20),
+        complete(11, mod_text, 1, 5),
+    ];
+    let refs: Vec<&str> = requests.iter().map(|s| s.as_str()).collect();
+    let output = run_analyzer(server, &refs);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), requests.len(), "output:\n{}", output);
+    let expect_loc = |idx: usize, file_needle: &str, line: u32, col: u32| {
+        assert!(
+            lines[idx].contains("\"location\":{")
+                && lines[idx].contains(file_needle)
+                && lines[idx].contains(&format!("\"line\":{},\"column\":{}", line, col)),
+            "request {}: expected {}:{}:{}, got {}",
+            idx + 1,
+            file_needle,
+            line,
+            col,
+            lines[idx]
+        );
+    };
+    let _ = models;
+    expect_loc(0, "mod.fe", 1, 1);
+    expect_loc(1, "mod.fe", 1, 1);
+    expect_loc(2, "user.fe", 1, 1);
+    expect_loc(3, "user.fe", 1, 12);
+    expect_loc(4, "user.fe", 5, 8);
+    assert!(
+        lines[5].contains("\"name\":\"User\"") && lines[5].contains("\"name\":\"name\""),
+        "missing struct/field symbols: {}",
+        lines[5]
+    );
+    assert!(
+        lines[5].contains("\"name\":\"make_user\""),
+        "missing function symbol: {}",
+        lines[5]
+    );
+    assert!(
+        lines[6].contains("\"name\":\"make_user\"") && lines[6].contains("user.fe"),
+        "missing workspace symbol: {}",
+        lines[6]
+    );
+    assert!(
+        lines[7].contains("\"label\":\"models\"") && lines[7].contains("\"label\":\"std\""),
+        "missing use root module completions: {}",
+        lines[7]
+    );
+    assert!(
+        lines[8].contains("\"label\":\"user\""),
+        "missing nested module completion: {}",
+        lines[8]
+    );
+    assert!(
+        lines[9].contains("\"label\":\"make_user\""),
+        "missing module item completion: {}",
+        lines[9]
+    );
+    assert!(
+        lines[10].contains("\"label\":\"extra\"") && lines[10].contains("\"label\":\"pkg\""),
+        "missing mod declaration completions: {}",
+        lines[10]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_directory_lives_in_working_directory_and_records_args() {
+    if !c_compiler_available() {
+        eprintln!("skipping `build_directory_lives_in_working_directory_and_records_args`: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "cwd_build_dir",
+        &[
+            (
+                "app/root.fe",
+                "mod helper;\nfn main() { println!(\"value={}\", helper::value()); }\n",
+            ),
+            (
+                "app/helper.fe",
+                "pub fn value() -> i32 { 42 }\n",
+            ),
+        ],
+    );
+    let output = ironc(&dir, &["app/root.fe", "--run"]);
+    assert!(
+        output.status.success(),
+        "build failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stdout(&output).contains("value=42"),
+        "unexpected output:\n{}",
+        stdout(&output)
+    );
+    assert!(
+        dir.join("build").join("debug").join(".iron-cache").join("manifest.txt").is_file(),
+        "expected build directory in compiler working directory"
+    );
+    assert!(
+        !dir.join("app").join("build").exists(),
+        "build directory should not be created next to the root file"
+    );
+    let info_path = dir.join("build").join("last-build.json");
+    let info = std::fs::read_to_string(&info_path).unwrap_or_default();
+    assert!(
+        info.contains("\"root\"") && info.contains("root.fe"),
+        "missing root in build metadata: {}",
+        info
+    );
+    assert!(
+        dir.join("build")
+            .join("debug")
+            .join(".iron-cache")
+            .join("build.json")
+            .is_file(),
+        "missing per-mode build metadata"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -53,7 +53,8 @@ override compiler discovery).
 - **Tooling**: `ironc` CLI with progress tree and per-file IR cache, dead-code and
   redundant-code elimination, `ironlint`, `ironfmt` formatter, `ironlsp` standard LSP adapter
   (also `ironc --lsp`), built-in test runner and a VS Code extension with diagnostics,
-  IntelliSense, references, rename, semantic highlighting and formatting.
+  IntelliSense, outline/workspace symbols, references, rename, semantic highlighting and
+  formatting.
 - **Performance**: monomorphization and a C backend with release LTO; roughly at parity with
   equivalent C on the benchmark suite.
 

@@ -540,10 +540,14 @@ impl Checker {
     // -----------------------------------------------------------------
 
     fn collect(&mut self, tree: &ModuleTree) -> Result<()> {
+        self.register_module_files(&tree.root);
         self.register_module(&tree.root)
     }
 
-    fn register_module(&mut self, module: &crate::module::Module) -> Result<()> {
+    /// Seed file and visibility metadata for every module before item
+    /// registration so declarations (for example `mod` targets and `@impl`
+    /// paths) can resolve child files.
+    fn register_module_files(&mut self, module: &crate::module::Module) {
         let key = mod_key(&module.path);
         self.module_vis.insert(key.clone(), module.vis);
         if let Some(file) = &module.file {
@@ -553,20 +557,24 @@ impl Checker {
         } else if module.path.first().map(|s| s.as_str()) == Some("std")
             && module.path.len() == 2
         {
-            // Embedded standard library module; synthesize a stable unit name.
             let unit = format!("(std)/{}.fe", module.path[1]);
-            self.module_units.insert(key.clone(), unit);
+            self.module_units.insert(key, unit);
         } else if !key.is_empty() {
-            // Inline modules have no file of their own; their spans refer to the
-            // enclosing file, so inherit the parent module's file for tooling.
             let parent_key = mod_key(&module.path[..module.path.len() - 1]);
             if let Some(parent_file) = self.module_files.get(&parent_key).cloned() {
                 self.module_files.insert(key.clone(), parent_file);
             }
             if let Some(parent_unit) = self.module_units.get(&parent_key).cloned() {
-                self.module_units.insert(key.clone(), parent_unit);
+                self.module_units.insert(key, parent_unit);
             }
         }
+        for child in &module.children {
+            self.register_module_files(child);
+        }
+    }
+
+    fn register_module(&mut self, module: &crate::module::Module) -> Result<()> {
+        let key = mod_key(&module.path);
         let mut scope = ModuleScope::default();
         self.seed_prelude(&mut scope);
         for (name, span) in &module.mod_decls {
@@ -574,7 +582,20 @@ impl Checker {
             decl_path.push(name.clone());
             self.module_decls
                 .insert(mod_key(&decl_path), (module.path.clone(), *span));
-            self.record_self_def(&module.path, *span, name, "module");
+            let child = module.children.iter().find(|c| c.name == *name);
+            if child.map(|c| c.file.is_some()).unwrap_or(false) {
+                let child_path = child.unwrap().path.clone();
+                self.record_def_in(
+                    &module.path,
+                    *span,
+                    &child_path,
+                    Span::new(0, 1, 1, 1),
+                    name,
+                    "module",
+                );
+            } else {
+                self.record_self_def(&module.path, *span, name, "module");
+            }
         }
 
         for child in &module.children {
@@ -4347,14 +4368,27 @@ impl Checker {
                 }
             }
             Decl::Module(path) => {
-                if let Some((parent, span)) = self.module_decls.get(path) {
-                    let parent = parent.clone();
-                    let span = *span;
-                    let name = path.rsplit("::").next().unwrap_or(path).to_string();
+                let target = self.module_decls.get(path).and_then(|(parent, span)| {
+                    let key = path.rsplit("::").next().unwrap_or(path).to_string();
+                    let parent_key = mod_key(parent);
+                    let external = match (
+                        self.module_files.get(&parent_key),
+                        self.module_files.get(path),
+                    ) {
+                        (Some(parent_file), Some(child_file)) => parent_file != child_file,
+                        _ => false,
+                    };
+                    if external {
+                        Some((split_mod_key(path), Span::new(0, 1, 1, 1), key))
+                    } else {
+                        Some((parent.clone(), *span, key))
+                    }
+                });
+                if let Some((target_module, span, name)) = target {
                     self.record_def_in(
                         usage_module,
                         usage_span,
-                        &parent,
+                        &target_module,
                         span,
                         &name,
                         "module",
@@ -10708,6 +10742,28 @@ impl Checker {
     fn collect_semantic_items(&mut self) {
         let mut items: Vec<ItemInfo> = Vec::new();
 
+        let mut module_paths: Vec<String> = self.module_vis.keys().cloned().collect();
+        module_paths.sort();
+        for path in module_paths {
+            if path.is_empty() {
+                continue;
+            }
+            let label = path.rsplit("::").next().unwrap_or(&path).to_string();
+            let is_pub = self
+                .module_vis
+                .get(&path)
+                .map(|v| *v != Visibility::Private)
+                .unwrap_or(false);
+            items.push(ItemInfo {
+                label,
+                path: path.clone(),
+                kind: "module".to_string(),
+                detail: format!("module {}", path),
+                documentation: format!("module `{}`", path),
+                is_pub,
+            });
+        }
+
         // Functions (including extern declarations and the embedded std).
         let mut fn_paths: Vec<String> = self.fn_bases.keys().cloned().collect();
         fn_paths.sort();
@@ -10739,6 +10795,7 @@ impl Checker {
                 kind: "function".to_string(),
                 detail,
                 documentation: format!("{} `{}`", what, base.path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
 
@@ -10752,6 +10809,7 @@ impl Checker {
                 kind: "struct".to_string(),
                 detail: format!("struct {}", base.name),
                 documentation: format!("struct `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
 
@@ -10765,6 +10823,7 @@ impl Checker {
                 kind: "enum".to_string(),
                 detail: format!("enum {}", base.name),
                 documentation: format!("enum `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
             self.semantic.enum_variants.push(EnumVariants {
                 name: base.name.clone(),
@@ -10783,6 +10842,7 @@ impl Checker {
                 kind: "interface".to_string(),
                 detail: format!("trait {}", base.name),
                 documentation: format!("trait `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
 
@@ -10796,6 +10856,7 @@ impl Checker {
                 kind: "type".to_string(),
                 detail: format!("type {}", base.name),
                 documentation: format!("type alias `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
 
@@ -10809,6 +10870,7 @@ impl Checker {
                 kind: "constant".to_string(),
                 detail: format!("const {}", base.name),
                 documentation: format!("constant `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
 
@@ -10830,6 +10892,7 @@ impl Checker {
                 kind: "macro".to_string(),
                 detail,
                 documentation: format!("user-defined macro `{}`", path),
+                is_pub: base.vis != Visibility::Private,
             });
         }
         self.semantic.project_items = items;

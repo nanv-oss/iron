@@ -86,8 +86,10 @@ ironc hello.fe --run
 ```
 
 `ironc` resolves modules, type-checks, lowers each file to cached TIR, merges and optimizes the
-IR, writes `build/debug/generated/hello__generated.c`, invokes the C compiler and runs the
-executable. The build prints a progress tree with per-file cache hits/misses.
+IR, writes `<working-directory>/build/debug/generated/hello__generated.c`, invokes the C
+compiler and runs the executable. The build directory lives in the compiler's current working
+directory (not next to the root file), and the build prints a progress tree with per-file cache
+hits/misses.
 
 ## A larger taste
 
@@ -1752,7 +1754,7 @@ ironc --lsp
 | `-L, --link-path <DIR>` | Native library search directory (repeatable) |
 | `--target <TRIPLE>` | Accepted for compatibility; native host compilation only |
 | `--jobs <N>` | Accepted for compatibility; compilation is single-process |
-| `--clean` | Remove `build/<mode>/` before building |
+| `--clean` | Remove `build/<mode>/` in the current working directory before building |
 | `-v, --verbose` | Print extra build metadata after the progress tree |
 | `--analyze-server` | Start the newline-delimited analyzer JSON protocol server |
 | `--lsp` | Start the standard LSP adapter on stdin/stdout (same as `ironlsp`) |
@@ -1787,27 +1789,34 @@ Building test.fe
 ### Build artifacts
 
 ```
-<project>/
-  build/<debug|release>/
-    .iron-cache/
-      manifest.txt                (source/runtime/@impl/config fingerprints)
-      ir/<hash>.ir                (per-file cached IR units)
-    generated/<stem>__generated.c
-    generated/<stem>__generated.exe / .obj   (copied to the output path)
-    generated/lib<stem>__generated.a / .so / <stem>.dll   (library builds)
-    generated/<stem>.tir          (with --emit-ir, after optimization)
-    objects/                      (MSVC object files)
-    c_impl_objects/               (objects/scripts for @impl C files)
-    library_objects/              (objects/import libs for --library builds)
-    compile.bat / compile_library.bat  (MSVC build scripts)
-  <stem>.exe / <stem>             (executable, or -o path)
-  lib<stem>.a / lib<stem>.so / <stem>.lib / <stem>.dll (libraries, or -o path)
+<working-directory>/
+  build/
+    last-build.json               (last root/mode/branch arguments for editor tooling)
+    <debug|release>/
+      build.json                  (per-mode copy of build metadata)
+      .iron-cache/
+        manifest.txt              (source/runtime/@impl/config/root fingerprints)
+        ir/<hash>.ir              (per-file cached IR units)
+      generated/<stem>__generated.c
+      generated/<stem>__generated.exe / .obj   (copied to the output path)
+      generated/lib<stem>__generated.a / .so / <stem>.dll   (library builds)
+      generated/<stem>.tir        (with --emit-ir, after optimization)
+      objects/                    (MSVC object files)
+      c_impl_objects/             (objects/scripts for @impl C files)
+      library_objects/            (objects/import libs for --library builds)
+      compile.bat / compile_library.bat  (MSVC build scripts)
+  <root-dir>/<stem>.exe / <stem>  (default executable next to root file, or -o path)
+  <root-dir>/lib<stem>.a / lib<stem>.so / <stem>.lib / <stem>.dll (libraries, or -o path)
 ```
 
-Per-file IR units are written as files change and merged with cached units of unchanged files
-on subsequent builds. If no source, runtime or configuration fingerprint changed, the build
-reuses the cached IR and generated C and only copies/link-checks the output. The
-`__generated` suffix prevents generated C from colliding with runtime source file names.
+The `build/` directory is created in the directory where `ironc` is invoked (the compiler
+working directory), not next to the root file. `build/last-build.json` and
+`build/<mode>/.iron-cache/build.json` record the root, working directory, mode, module paths,
+link flags, target, output and reusable compiler arguments so editors can reuse the previous
+build configuration. Per-file IR units are written as files change and merged with cached units
+of unchanged files on subsequent builds. If no source, runtime or configuration fingerprint
+changed, the build reuses the cached IR and generated C and only copies/link-checks the output.
+The `__generated` suffix prevents generated C from colliding with runtime source file names.
 
 ## 6.2 The analyzer server and IntelliSense protocol
 
@@ -1952,7 +1961,9 @@ identifier:
 
 `definition` resolves locals and parameters, fields (access, struct literals and patterns),
 functions, methods (inherent, trait and trait-object calls), types, enum variants, constants,
-modules, resolved path segments in `use` imports, and user-defined macro calls. Clicking a
+modules, resolved path segments in `use` imports, and user-defined macro calls. A `mod name;`
+declaration and module segments in `use`/qualified paths jump to the external module file
+(`name.fe` or `name/mod.fe`); inline modules resolve inside their enclosing file. Clicking a
 declaration identifier resolves to itself. Cross-file locations are
 resolved against open overrides first, then the file on disk; the returned range uses the same
 1-based line/char-column convention (the VS Code client converts to UTF-16 range positions).
@@ -1960,6 +1971,27 @@ Inline modules inherit their enclosing file so definitions inside them work.
 
 Hover and signature help are rendered by the client from the `analyze` model; Go to Definition
 calls the `definition` method.
+
+### `documentSymbols` and `workspaceSymbols`
+
+Requests return a hierarchical symbol list for one file or a flat searchable list for the
+project:
+
+```json
+{ "id": 8, "method": "documentSymbols", "root": "...", "file": "D:/app/models/user.fe",
+  "text": "...", "overrides": {} }
+```
+
+```json
+{ "id": 9, "method": "workspaceSymbols", "root": "D:/app/root.fe",
+  "file": "D:/app/root.fe", "text": "", "overrides": {}, "query": "user" }
+```
+
+`documentSymbols` returns `{"id":8,"symbols":[...]}` where each symbol has `name`, `detail`,
+`kind`, full `line`/`column`/`endLine`/`endColumn`, `selection*` ranges, and `children`;
+`workspaceSymbols` returns flat entries with `file` and `containerName`. They power the VS Code
+outline/breadcrumbs and workspace symbol search, and the LSP adapter's
+`textDocument/documentSymbol` and `workspace/symbol` requests.
 
 ### `references`, `prepareRename` and `rename`
 
@@ -2141,19 +2173,26 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
   - *Hover* on variables, parameters, pattern bindings, fields, functions, methods, trait
     methods, built-in functions and built-in/user-defined macros shows the inferred
     type/signature and context (parameter, local, field of `T`, inherent/trait method, ...).
-  - *Completion* lists locals/parameters in scope with types, project items (functions,
-    structs, enums, traits, aliases, constants, user-defined macros as `name!`), keywords,
-    built-in types and macros; after `.` it lists fields and methods of the receiver's
+  - *Completion* lists locals/parameters in scope with types, project items (modules,
+    functions, structs, enums, traits, aliases, constants, user-defined macros as `name!`),
+    keywords, built-in types and macros; after `.` it lists fields and methods of the receiver's
     inferred type, including chained expressions such as `user.profile.` and
-    `make_outer().inner.`; after `::` it lists enum variants, module items and built-in
-    associated items (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
+    `make_outer().inner.`; after `::` it lists enum variants, module children, project items
+    and built-in associated items (`String::from`, `Vec::new`, `HashMap::new`,
+    `Option::Some`, ...). In `use` declarations it suggests visible modules/items for root,
+    `self::`, `super::`, `crate::` and `{...}` group paths; in `mod` declarations it suggests
+    sibling `.fe` files, `<name>/mod.fe` directories and configured module search paths.
   - *Signature help* pops up inside calls (free functions, methods, trait-object methods,
     built-in methods) with the active parameter tracked across nested calls, strings and
     comments.
   - *Go to Definition* (`F12` or `Ctrl+click`) on a symbol jumps to its declaration: locals and
-    parameters, fields, functions, methods, types, enum variants, constants, modules, import
-    path segments, user-defined macro calls and declaration identifiers themselves, across
-    files and inline modules. Placing the cursor on a declaration identifier selects it.
+    parameters, fields, functions, methods, types, enum variants, constants, import path
+    segments, user-defined macro calls and declaration identifiers themselves, across files and
+    inline modules. `mod` declarations and module path segments jump to the external module
+    file. Placing the cursor on a declaration identifier selects it.
+  - *Outline and workspace symbols*: document symbols provide hierarchical breadcrumbs/outline
+    entries for modules, functions, types, fields, variants, methods, constants, macros and
+    inline modules; workspace symbol search searches project symbols across files.
   - *Find References / Rename*: `Shift+F12` lists declaration and usages across project files;
     `F2` renames locals, parameters, fields, functions, methods, types, variants, modules,
     macros and other resolved symbols across files (shadowed locals are handled independently).
@@ -2166,8 +2205,10 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
 - **Commands** (Command Palette → "Iron" or editor context menu): **Analyze File**,
   **Restart Analyzer Server**, **Check Program** (`ironc --check`), **Build (release)**
   (`ironc --release`), **Build and Run** (`ironc --run`). Compiler commands run in an "Iron"
-  terminal using the nearest `root.fe` above the active file and append configured
-  `modulePaths` and `buildArgs`.
+  terminal using the nearest `root.fe` above the active file and reuse the last build's
+  module/link/target/mode/leak-check arguments recorded in `build/last-build.json` (falling back
+  to configured `modulePaths` and `buildArgs`); analyzer requests merge the same last-build
+  module paths with `iron.modulePaths`.
 - **Snippets**: `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `extend`, `extendwith`,
   `when`, `closure`, `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
 - **Editing**: bracket matching/auto-closing, `//` and `/* */` comment toggle, indentation,
@@ -2178,7 +2219,7 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
 | Setting | Default | Description |
 | --- | --- | --- |
 | `iron.compilerPath` | `ironc` | `ironc` executable (also starts `ironc --analyze-server`) |
-| `iron.modulePaths` | `[]` | Extra module search directories for analyzer requests and compiler commands |
+| `iron.modulePaths` | `[]` | Extra module search directories for analyzer requests and compiler commands; merged with module paths from the last build |
 | `iron.lintOnOpen` | `true` | Analyze on open |
 | `iron.lintOnSave` | `true` | Analyze on save |
 | `iron.lintOnType` | `true` | Analyze while typing |
@@ -2302,9 +2343,9 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   named-parameter macros (AST placeholder frames) and token-tree `macro_rules!` rules
   (token substitution parsed as expressions with cycle/nesting guards), collects
   `@derive(...)` traits and checks closure captures, and records semantic info
-  (hovers, bindings with scopes, expression types, call signatures, project items, concrete
-  type members, enum variants, definition bindings). `check_detailed` returns partial semantic
-  info even on error.
+  (hovers, bindings with scopes, expression types, call signatures, project items including
+  modules, concrete type members, enum variants, definition bindings, and module declaration
+  file targets). `check_detailed` returns partial semantic info even on error.
 - **TIR**: monomorphic, C-shaped; `TStmt::{Let{owned}, Forget, ForgetPlace, Assign, If, While, Loop,
   ForRange, ForEach, Match{owned}, Return, Break, Continue, Expr, Block}` plus an internal
   `Keep` marker for `@volatile` locals that is removed after optimization. Built-in
@@ -2317,8 +2358,8 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   `build/<mode>/.iron-cache/ir/<hash>.ir` keyed by source and configuration fingerprints,
   reuses cached units with matching IR hashes, and merges units back into a `Program` before
   code generation. If all inputs and configuration are unchanged, the checker is skipped and
-  cached IR is reused: `--check` exits successfully without merging or optimizing, while builds
-  merge and optimize the cached units (reusing generated C when present). The optimizer performs:
+  cached IR is reused: `--check` skips code generation and linking, while builds merge and
+  optimize the cached units (reusing generated C when present). The optimizer performs:
   - **dead-code elimination**: unreachable functions, structs/enums (including their trait
     tables and drop methods), globals and unused trait definitions are removed based on
     reachability from `main`, `@test` functions (in test builds), exported/no-mangle
@@ -2355,31 +2396,32 @@ native C compiler (clang / gcc / MSVC)  -> executable or object (--emit-obj)
   liveness validation; `std::mem` pointers are entirely caller-managed.
 - **Analyzer server** (`analyzer.rs`, `json.rs`): persistent JSON-lines process implementing
   `analyze`, `complete`, `definition`, `references`, `prepareRename`, `rename`,
-  `semanticTokens` and `format` using the compiler front end with in-memory overrides,
-  caller/callee spans and patched completion text.
+  `documentSymbols`, `workspaceSymbols`, `semanticTokens` and `format` using the compiler
+  front end with in-memory overrides, caller/callee spans and patched completion text.
 - **Formatter** (`formatter.rs`, `bin/ironfmt.rs`): token-based comment-preserving source
   formatter shared by `ironfmt`, the analyzer `format` method and the LSP adapter.
 - **LSP adapter** (`lsp.rs`, `bin/ironlsp.rs`, also `ironc --lsp`): standard JSON-RPC 2.0
   server with diagnostics, hover, completion, signature help, definition, references,
-  prepareRename/rename, semantic tokens and formatting.
+  document/workspace symbols, prepareRename/rename, semantic tokens and formatting.
 - **Linter** (`linter.rs`): AST-only rules + CLI; also called by the analyzer server for the
   active buffer.
 
 ### Driver
 
 `driver.rs` parses options, canonicalizes paths (stripping Windows verbatim prefixes),
-gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), fingerprints runtime and source
-files against `build/<mode>/.iron-cache/manifest.txt`, loads cached per-file IR units or runs
-the checker, merges and optimizes the IR, optionally emits optimized TIR, generates C, invokes
-the C toolchain (MSVC located via `vswhere` with a generated `compile.bat` calling
-`vcvars64.bat`, or `cc`/`clang`/`gcc`, or `IRON_CC`), and copies the built binary/object/library
-to its final output path. It renders the build progress tree with `[Done]` / `[Cached]` steps
-and per-file cache hits/misses. `@link`/`-l`/`-L` are forwarded; `@impl` C files are
-fingerprinted, compiled to separate objects (including for libraries) and linked alongside
-generated/runtime C. `--emit-obj` compiles
-generated C only to an object (no `main`, no runtime). `--library static|shared` builds an
-archive or shared library with the runtime compiled in (`cl /LD`/`lib` on MSVC, `cc -shared`
-and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
+gathers module paths (`-M`, `IRON_PATH`, `<root>/modules`), places `build/<mode>/` in the
+current working directory, fingerprints runtime, source and `@impl` files against
+`build/<mode>/.iron-cache/manifest.txt`, writes `build/last-build.json` and per-mode build
+metadata, loads cached per-file IR units or runs the checker, merges and optimizes the IR,
+optionally emits optimized TIR, generates C, invokes the C toolchain (MSVC located via
+`vswhere` with a generated `compile.bat` calling `vcvars64.bat`, or `cc`/`clang`/`gcc`, or
+`IRON_CC`), and copies the built binary/object/library to its final output path. It renders the
+build progress tree with `[Done]` / `[Cached]` steps and per-file cache hits/misses.
+`@link`/`-l`/`-L` are forwarded; `@impl` C files are fingerprinted, compiled to separate
+objects (including for libraries) and linked alongside generated/runtime C. `--emit-obj`
+compiles generated C only to an object (no `main`, no runtime). `--library static|shared`
+builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib` on MSVC,
+`cc -shared` and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
 
 ---
 
@@ -2415,9 +2457,10 @@ and `ar` otherwise). `--analyze-server` starts the analyzer server loop.
   with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, `ironfmt` source
   formatter, `ironlsp`/`ironc --lsp` standard LSP adapter, benchmarks, analyzer server
-  (hover/completion/signature/definition/references/rename/semanticTokens/format model),
-  VS Code extension with live diagnostics, IntelliSense, Go to Definition, Find References,
-  Rename, semantic highlighting, formatting, snippets and commands.
+  (hover/completion/signature/definition/references/rename/symbols/semanticTokens/format
+  model), VS Code extension with live diagnostics, IntelliSense, outline/workspace symbols,
+  Go to Definition (including `use`/`mod` module files), Find References, Rename, semantic
+  highlighting, formatting, snippets and commands that reuse last-build compiler arguments.
 - Closures: named, anonymous and capturing `fn(...) { ... }` values with by-value captured
   environments, owned/dropped capture storage, mutable closure-local state and `std::thread`
   support; named functions and closures share the `IronClosure` callable representation.

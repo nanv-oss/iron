@@ -77,6 +77,8 @@ pub struct ItemInfo {
     pub kind: String,
     pub detail: String,
     pub documentation: String,
+    /// Whether the item is visible outside its defining module.
+    pub is_pub: bool,
 }
 
 #[derive(Clone, Debug)]

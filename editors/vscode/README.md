@@ -15,21 +15,28 @@ process.
   function, method, trait-method, built-in and macro signatures (including user-defined
   macros) with short documentation.
 - **Completion** - locals and parameters in scope with types, project functions/structs/enums/
-  traits/constants/user-defined macros (`name!`), keywords, built-in types, macros; after `.`
-  fields and methods of the receiver's inferred type (structs, enums, generics, `dyn Trait`,
-  `String`, `Vec`, `HashMap`, arrays, slices), including chained receivers such as
-  `user.profile.` and `make_outer().inner.` and partially typed members such as
-  `user.profile.na`; after `::` enum variants, module items and built-in associated items
-  (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...).
-  Completion understands half-typed code such as `let x = value.`, `Shape::` and
-  `let z = squ`.
+  traits/constants/modules/user-defined macros (`name!`), keywords, built-in types, macros;
+  after `.` fields and methods of the receiver's inferred type (structs, enums, generics,
+  `dyn Trait`, `String`, `Vec`, `HashMap`, arrays, slices), including chained receivers such
+  as `user.profile.` and `make_outer().inner.` and partially typed members such as
+  `user.profile.na`; after `::` enum variants, module children, project items and built-in
+  associated items (`String::from`, `Vec::new`, `HashMap::new`, `Option::Some`, ...);
+  `use` paths (root, `self::`, `super::`, `crate::`, group imports and visibility filtering)
+  and `mod` declarations (sibling `.fe` files, `<name>/mod.fe` directories and module search
+  paths). Completion understands half-typed code such as `let x = value.`, `Shape::`,
+  `let z = squ`, `use models::` and `mod `.
 - **Signature help** - parameter names/types and return type inside calls, with the active
   parameter tracked while typing commas (including nested calls, strings, comments and
   character literals).
 - **Go to Definition** - `F12` or `Ctrl+click` on a symbol jumps to its declaration across
   files and inline modules: locals, parameters, fields, functions, methods, types, enum
   variants, constants, modules, import path segments, user-defined macro calls and declarations
-  themselves.
+  themselves. `mod` declarations and module path segments jump to the external module file
+  (`name.fe` or `name/mod.fe`).
+- **Outline and workspace symbols** - document symbols populate the outline/breadcrumbs for
+  modules, functions, structs/fields, enums/variants, traits, classes, constants, macros,
+  extern blocks and inline modules; workspace symbol search (`Ctrl+T`) searches symbols across
+  project files.
 - **Find References and Rename** - `Shift+F12` lists the declaration and all usages across
   project files; `F2` renames locals, parameters, fields, functions, methods, types, variants,
   modules, macros and other resolved symbols (shadowed locals are handled independently).
@@ -54,8 +61,11 @@ process.
   - `Iron: Check Program` - `ironc --check`
   - `Iron: Build (release)` - `ironc --release`
   - `Iron: Build and Run` - `ironc --run`
-  Commands run in an "Iron" terminal using the nearest `root.fe` above the active file and
-  append configured module paths and build args.
+  Commands run in an "Iron" terminal using the nearest `root.fe` above the active file,
+  reuse the last build's arguments from `build/last-build.json` (or
+  `build/<mode>/.iron-cache/build.json`) such as module paths, link libraries/search paths,
+  target, mode and leak checking, and append configured module paths and build args.
+  Analyzer requests also merge module paths from the last build with `iron.modulePaths`.
 - **Snippets** - `main`, `mainres`, `fn`, `test`, `struct`, `enum`, `extend`, `extendwith`,
   `when`, `closure`, `for`, `println`, `class`, `extern`, `macro`, `defer`, `unsafe`.
 - **Editing behavior** - bracket matching/auto-closing, `//` and `/* */` comment toggling,
@@ -84,12 +94,12 @@ start, a one-time warning is shown; fix the path and run `Iron: Restart Analyzer
 | Setting | Default | Description |
 | --- | --- | --- |
 | `iron.compilerPath` | `ironc` | `ironc` executable (compiler commands and analyzer server) |
-| `iron.modulePaths` | `[]` | Directories passed as `--module-path` to analyzer requests and `ironc` commands |
+| `iron.modulePaths` | `[]` | Extra module search directories passed to analyzer requests and `ironc` commands (merged with last-build module paths) |
 | `iron.lintOnOpen` | `true` | Analyze on open |
 | `iron.lintOnSave` | `true` | Analyze on save |
 | `iron.lintOnType` | `true` | Analyze while typing |
 | `iron.lintDelay` | `80` | Delay in milliseconds before re-analyzing after a change |
-| `iron.buildArgs` | `[]` | Extra arguments for `ironc` commands |
+| `iron.buildArgs` | `[]` | Extra arguments appended to `ironc` commands after last-build arguments |
 
 ## Development
 

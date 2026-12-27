@@ -14,6 +14,7 @@
 //! at a position, including type-directed member completion after `.`.
 
 use crate::checker;
+use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::intel::*;
 use crate::json::{self, Builder, Json};
@@ -71,7 +72,11 @@ fn analyze_patched_completion(req: &Json, file: &Path, text: &str, cursor: usize
     if first.active_module.is_some() {
         return first;
     }
-    analyze_with_placeholder(req, file, text, cursor, ";")
+    let second = analyze_with_placeholder(req, file, text, cursor, ";");
+    if second.active_module.is_some() {
+        return second;
+    }
+    analyze_with_placeholder(req, file, text, cursor, "};")
 }
 
 pub fn handle_request(req: &Json) -> String {
@@ -128,6 +133,13 @@ pub fn handle_request(req: &Json) -> String {
                 id,
                 json::quote(&formatted)
             )
+        }
+        "documentSymbols" | "document_symbols" | "symbols" => {
+            build_symbols_response(id, &document_symbols(req))
+        }
+        "workspaceSymbols" | "workspace_symbols" => {
+            let query = req.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            build_workspace_symbols_response(id, &workspace_symbols(req, query))
         }
         other => build_error_response(id, &format!("unknown method `{}`", other)),
     }
@@ -277,9 +289,32 @@ fn module_paths_from(req: &Json) -> Vec<PathBuf> {
         if let Some(Json::Arr(items)) = req.get(key) {
             for item in items {
                 if let Some(path) = item.as_str() {
-                    out.push(PathBuf::from(path));
+                    let p = PathBuf::from(path);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
                 }
             }
+        }
+    }
+    out
+}
+
+/// Module search paths matching the compiler: explicit paths plus
+/// `IRON_PATH` and an optional `modules/` directory next to the root file.
+fn effective_module_paths(req: &Json, root: &Path) -> Vec<PathBuf> {
+    let mut out = module_paths_from(req);
+    if let Ok(env_paths) = std::env::var("IRON_PATH") {
+        for part in std::env::split_paths(&env_paths) {
+            if !part.as_os_str().is_empty() && !out.contains(&part) {
+                out.push(part);
+            }
+        }
+    }
+    if let Some(dir) = root.parent() {
+        let local = dir.join("modules");
+        if local.is_dir() && !out.contains(&local) {
+            out.push(local);
         }
     }
     out
@@ -965,7 +1000,7 @@ fn analyze_request(req: &Json, patched: Option<(PathBuf, String)>) -> Analysis {
     let root_raw = req.get("root").and_then(|v| v.as_str()).unwrap_or(file_raw);
     let file = normalize(Path::new(file_raw));
     let given_root = normalize(Path::new(root_raw));
-    let module_paths = module_paths_from(req);
+    let module_paths = effective_module_paths(req, &given_root);
     let mut overrides = overrides_from(req);
     let text = if let Some((f, t)) = &patched {
         overrides.insert(f.clone(), t.clone());
@@ -1304,6 +1339,7 @@ fn build_model(analysis: &Analysis) -> String {
         ib.kv_str(&mut f, "kind", &item.kind);
         ib.kv_str(&mut f, "detail", &item.detail);
         ib.kv_str(&mut f, "documentation", &item.documentation);
+        ib.kv_raw(&mut f, "isPub", if item.is_pub { "true" } else { "false" });
         ib.end_obj();
         items.push_str(&ib.finish());
     }
@@ -1509,11 +1545,284 @@ fn project_item_to_completion(item: &ItemInfo) -> CompletionItem {
             "interface" => "interface",
             "constant" => "constant",
             "macro" => "function",
+            "module" => "module",
             _ => "text",
         },
         detail: item.detail.clone(),
         documentation: item.documentation.clone(),
     }
+}
+
+fn path_parent(path: &str) -> &str {
+    path.rsplit_once("::").map(|(parent, _)| parent).unwrap_or("")
+}
+
+fn is_known_module(analysis: &Analysis, path: &str) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    analysis
+        .info
+        .project_items
+        .iter()
+        .any(|item| item.kind == "module" && item.path == path)
+}
+
+fn resolve_module_path(
+    analysis: &Analysis,
+    current_module: &str,
+    qualifier: &str,
+    use_style: bool,
+) -> Option<String> {
+    let mut current: Vec<String> = current_module
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let segs: Vec<&str> = qualifier
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return Some(current.join("::"));
+    }
+    let mut idx = 0usize;
+    match segs[0] {
+        "crate" => {
+            current.clear();
+            idx = 1;
+        }
+        "self" => {
+            idx = 1;
+        }
+        "super" => {
+            while idx < segs.len() && segs[idx] == "super" {
+                current.pop();
+                idx += 1;
+            }
+        }
+        _ => {
+            if use_style {
+                current.clear();
+            }
+        }
+    }
+    for seg in &segs[idx..] {
+        current.push((*seg).to_string());
+        let candidate = current.join("::");
+        if !is_known_module(analysis, &candidate) {
+            return None;
+        }
+    }
+    Some(current.join("::"))
+}
+
+fn can_access_private(current_module: &str, target_module: &str) -> bool {
+    target_module.is_empty()
+        || current_module == target_module
+        || current_module.starts_with(&format!("{}::", target_module))
+}
+
+fn module_completion_items(
+    analysis: &Analysis,
+    target_module: &str,
+    prefix: &str,
+    current_module: &str,
+    for_use: bool,
+) -> Vec<CompletionItem> {
+    let lower_prefix = prefix.to_lowercase();
+    let private_ok = can_access_private(current_module, target_module);
+    let mut out = Vec::new();
+    for item in &analysis.info.project_items {
+        if path_parent(&item.path) != target_module {
+            continue;
+        }
+        if !item.is_pub && !private_ok {
+            continue;
+        }
+        if !lower_prefix.is_empty() && !item.label.to_lowercase().starts_with(&lower_prefix) {
+            continue;
+        }
+        let mut completion = project_item_to_completion(item);
+        if for_use && item.kind == "macro" && completion.label.ends_with('!') {
+            completion.label.pop();
+        }
+        out.push(completion);
+    }
+    out
+}
+
+fn enum_variant_completions(
+    analysis: &Analysis,
+    qualifier: &str,
+    prefix: &str,
+) -> Vec<CompletionItem> {
+    let lower_prefix = prefix.to_lowercase();
+    let mut out = Vec::new();
+    for ev in &analysis.info.enum_variants {
+        let matches = ev.name == qualifier
+            || ev.path == qualifier
+            || ev.path.ends_with(&format!("::{}", qualifier));
+        if matches {
+            for v in &ev.variants {
+                if v.to_lowercase().starts_with(&lower_prefix) {
+                    out.push(CompletionItem {
+                        label: v.clone(),
+                        kind: "enumMember",
+                        detail: format!("{}::{}", ev.name, v),
+                        documentation: format!("variant of enum `{}`", ev.path),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+struct UseCompletionContext {
+    qualifier: String,
+}
+
+fn use_completion_context(before_prefix: &str) -> Option<UseCompletionContext> {
+    let trimmed = before_prefix.trim_end();
+    if trimmed.contains(';') {
+        return None;
+    }
+    let mut text = trimmed.trim_start();
+    if let Some(rest) = text.strip_prefix("pub") {
+        if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+            text = rest.trim_start();
+        }
+    }
+    let rest = text.strip_prefix("use")?;
+    if !rest.is_empty() && !rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+        return None;
+    }
+    let body = rest.trim_start();
+    if body.is_empty() {
+        return Some(UseCompletionContext {
+            qualifier: String::new(),
+        });
+    }
+    if let Some(open) = body.rfind('{') {
+        let after = &body[open + 1..];
+        if !after.contains('}') {
+            let group_path = body[..open].trim().trim_end_matches("::").to_string();
+            let last_start = after.rfind(',').map(|i| i + 1).unwrap_or(0);
+            let item_part = after[last_start..].trim();
+            if item_part.ends_with("::") {
+                let item_path = item_part.trim_end_matches("::").trim();
+                if !item_path.is_empty() {
+                    return Some(UseCompletionContext {
+                        qualifier: format!("{}::{}", group_path, item_path),
+                    });
+                }
+            }
+            return Some(UseCompletionContext {
+                qualifier: group_path,
+            });
+        }
+    }
+    if let Some(stripped) = body.strip_suffix("::") {
+        return Some(UseCompletionContext {
+            qualifier: stripped.trim().to_string(),
+        });
+    }
+    None
+}
+
+fn mod_decl_completion_prefix(before_line: &str) -> Option<String> {
+    let trimmed = before_line.trim_start();
+    if trimmed.contains(';') || trimmed.contains('{') {
+        return None;
+    }
+    let mut text = trimmed;
+    if let Some(rest) = text.strip_prefix("pub") {
+        if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+            text = rest.trim_start();
+        }
+    }
+    let rest = text.strip_prefix("mod")?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    if !rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+        return None;
+    }
+    let body = rest.trim_start();
+    if body.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn module_base_dir(file: &Path, root: &Path) -> PathBuf {
+    if file == root {
+        return file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    }
+    let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == "mod.fe" {
+        return file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    }
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    file.parent().unwrap_or(Path::new(".")).join(stem)
+}
+
+fn mod_decl_completions(req: &Json, file: &Path, prefix: &str) -> Vec<CompletionItem> {
+    let root_raw = req.get("root").and_then(|v| v.as_str()).unwrap_or("");
+    let root = if root_raw.is_empty() {
+        file.to_path_buf()
+    } else {
+        normalize(Path::new(root_raw))
+    };
+    let base_dir = module_base_dir(file, &root);
+    let mut dirs: Vec<PathBuf> = vec![base_dir];
+    for path in effective_module_paths(req, &root) {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    let lower_prefix = prefix.to_lowercase();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<CompletionItem> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if path.join("mod.fe").is_file() {
+                    names.push((name, path.join("mod.fe")));
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("fe") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if stem != "root" && stem != "mod" {
+                        names.push((stem.to_string(), path));
+                    }
+                }
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in names {
+            if !lower_prefix.is_empty() && !name.to_lowercase().starts_with(&lower_prefix) {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            out.push(CompletionItem {
+                label: name.clone(),
+                kind: "module",
+                detail: format!("module `{}`", name),
+                documentation: format!("Module from `{}`", path.display()),
+            });
+        }
+    }
+    out
 }
 
 fn lookup_members(info: &SemanticInfo, ty: &str) -> Option<TypeMembers> {
@@ -1595,8 +1904,7 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
         .map(|i| i + 1)
         .unwrap_or(0);
     let before_line: String = chars[line_start..cursor.min(chars.len())].iter().collect();
-    let trimmed_before = before_line.trim_end();
-    let prefix: String = trimmed_before
+    let prefix: String = before_line
         .chars()
         .rev()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -1609,6 +1917,28 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
         .iter()
         .collect();
     let before_prefix_trimmed = before_prefix.trim_end();
+
+    // 0. `mod name;` candidates from the filesystem (sibling files,
+    // `<name>/mod.fe`, and configured module search paths).
+    if let Some(mod_prefix) = mod_decl_completion_prefix(&before_line) {
+        return mod_decl_completions(req, &file, &mod_prefix);
+    }
+
+    // 0b. `use ...` path completion: suggest modules/items visible from the
+    // resolved module path (including group imports and self/super/crate).
+    if let Some(use_ctx) = use_completion_context(&before_prefix) {
+        let analysis = analyze_patched_completion(req, &file, &text, cursor);
+        let current = analysis.active_module.as_deref().unwrap_or("");
+        if let Some(target) = resolve_module_path(&analysis, current, &use_ctx.qualifier, true)
+        {
+            return module_completion_items(&analysis, &target, &prefix, current, true);
+        }
+        let variants = enum_variant_completions(&analysis, &use_ctx.qualifier, &prefix);
+        if !variants.is_empty() {
+            return variants;
+        }
+        return Vec::new();
+    }
 
     // 1. Member completion after `.`. The receiver may be any expression
     // (`p`, `p.field`, `make()`, `values[0]`, ...) and the user may already
@@ -1687,27 +2017,22 @@ fn completion_items(req: &Json, line: u32, column: u32) -> Vec<CompletionItem> {
             // Patch the incomplete path with a placeholder identifier so the
             // file parses and declarations can be collected.
             let analysis = analyze_patched_completion(req, &file, &text, cursor);
-            let mut out = Vec::new();
-            let lower_prefix = prefix.to_lowercase();
-            // Enum variants?
-            for ev in &analysis.info.enum_variants {
-                let matches = ev.name == qualifier
-                    || ev.path == qualifier
-                    || ev.path.ends_with(&format!("::{}", qualifier));
-                if matches {
-                    for v in &ev.variants {
-                        if v.to_lowercase().starts_with(&lower_prefix) {
-                            out.push(CompletionItem {
-                                label: v.clone(),
-                                kind: "enumMember",
-                                detail: format!("{}::{}", ev.name, v),
-                                documentation: format!("variant of enum `{}`", ev.path),
-                            });
-                        }
+            if let Some(module) = analysis.active_module.as_deref() {
+                if let Some(target) =
+                    resolve_module_path(&analysis, module, &qualifier, false)
+                {
+                    let items =
+                        module_completion_items(&analysis, &target, &prefix, module, false);
+                    if !items.is_empty() {
+                        return items;
                     }
                 }
             }
-            // Project items directly inside that module/type.
+            let lower_prefix = prefix.to_lowercase();
+            // Enum variants?
+            let mut out = enum_variant_completions(&analysis, &qualifier, &prefix);
+            // Project items directly inside that module/type (including
+            // imported module short names and nested module paths).
             for item in &analysis.info.project_items {
                 let full = format!("{}::{}", qualifier, item.label);
                 if item.path.ends_with(&full)
@@ -1831,3 +2156,539 @@ fn build_items_response(id: u32, items: &[CompletionItem]) -> String {
     b.finish()
 }
 
+
+// ---------------------------------------------------------------------------
+// Document and workspace symbols
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SymbolOut {
+    name: String,
+    detail: String,
+    kind: String,
+    start: (u32, u32),
+    end: (u32, u32),
+    sel_start: (u32, u32),
+    sel_end: (u32, u32),
+    children: Vec<SymbolOut>,
+}
+
+struct WorkspaceSymbolOut {
+    symbol: SymbolOut,
+    file: String,
+    container: String,
+}
+
+fn symbol_range(source: &str, span: Span) -> ((u32, u32), (u32, u32)) {
+    let (s, e) = span_bounds(source, span).unwrap_or((0, 1));
+    let start = line_col_at(source, s);
+    let mut end = line_col_at(source, e.max(s + 1));
+    if end.0 < start.0 || (end.0 == start.0 && end.1 <= start.1) {
+        end = (start.0, start.1 + 1);
+    }
+    (start, end)
+}
+
+fn generic_arg_text(arg: &GenericArg) -> String {
+    match arg {
+        GenericArg::Type(t) => type_expr_text(t),
+        GenericArg::Lifetime(l) => format!("'{}", l),
+        GenericArg::Const(_) => "_".to_string(),
+    }
+}
+
+fn type_expr_text(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeExprKind::Path { path, args } => {
+            let mut out = path.display();
+            if !args.is_empty() {
+                let parts: Vec<String> = args.iter().map(generic_arg_text).collect();
+                out.push('<');
+                out.push_str(&parts.join(", "));
+                out.push('>');
+            }
+            out
+        }
+        TypeExprKind::Ref {
+            mutable,
+            lifetime,
+            inner,
+        } => {
+            let mut out = String::from("&");
+            if let Some(lt) = lifetime {
+                out.push('\'');
+                out.push_str(lt);
+                out.push(' ');
+            }
+            if *mutable {
+                out.push_str("mut ");
+            }
+            out.push_str(&type_expr_text(inner));
+            out
+        }
+        TypeExprKind::RawPtr { mutable, inner } => format!(
+            "*{} {}",
+            if *mutable { "mut" } else { "const" },
+            type_expr_text(inner)
+        ),
+        TypeExprKind::Array { elem, .. } => format!("[{}]", type_expr_text(elem)),
+        TypeExprKind::Slice(inner) => format!("[{}]", type_expr_text(inner)),
+        TypeExprKind::Tuple(items) => {
+            let parts: Vec<String> = items.iter().map(type_expr_text).collect();
+            format!("({})", parts.join(", "))
+        }
+        TypeExprKind::FnPtr { params, ret } => {
+            let parts: Vec<String> = params.iter().map(type_expr_text).collect();
+            format!("fn({}) -> {}", parts.join(", "), type_expr_text(ret))
+        }
+        TypeExprKind::Dyn(path) => format!("dyn {}", path.display()),
+        TypeExprKind::Infer => "_".to_string(),
+        TypeExprKind::Never => "!".to_string(),
+        TypeExprKind::Unit => "()".to_string(),
+    }
+}
+
+fn field_symbols(fields: &FieldList, source: &str, out: &mut Vec<SymbolOut>) {
+    let list: &[FieldDecl] = match fields {
+        FieldList::Named(list) => list,
+        FieldList::Tuple(list) => list,
+        FieldList::Unit => return,
+    };
+    for (i, field) in list.iter().enumerate() {
+        let (name, sel_span) = match &field.name {
+            Some(ident) => (ident.name.clone(), ident.span),
+            None => (i.to_string(), field.ty.span),
+        };
+        let full_span = field
+            .name
+            .as_ref()
+            .map(|ident| ident.span.join(field.ty.span))
+            .unwrap_or(field.ty.span);
+        let (start, end) = symbol_range(source, full_span);
+        let (sel_start, sel_end) = symbol_range(source, sel_span);
+        out.push(SymbolOut {
+            name,
+            detail: format!("field: {}", type_expr_text(&field.ty)),
+            kind: "field".to_string(),
+            start,
+            end,
+            sel_start,
+            sel_end,
+            children: Vec::new(),
+        });
+    }
+}
+
+fn item_symbol(item: &Item, source: &str, in_type: bool) -> Option<SymbolOut> {
+    let range = symbol_range(source, item.span);
+    let named = |name: &str,
+                 detail: String,
+                 kind: &str,
+                 sel_span: Span,
+                 children: Vec<SymbolOut>|
+     -> SymbolOut {
+        let sel = symbol_range(source, sel_span);
+        SymbolOut {
+            name: name.to_string(),
+            detail,
+            kind: kind.to_string(),
+            start: range.0,
+            end: range.1,
+            sel_start: sel.0,
+            sel_end: sel.1,
+            children,
+        }
+    };
+    match &item.kind {
+        ItemKind::Fn(decl) => {
+            let what = if in_type { "method" } else { "function" };
+            let prefix = if decl.is_async { "async fn" } else { "fn" };
+            Some(named(
+                &decl.name.name,
+                format!("{} {}", prefix, decl.name.name),
+                what,
+                decl.name.span,
+                Vec::new(),
+            ))
+        }
+        ItemKind::Struct(decl) => {
+            let mut children = Vec::new();
+            field_symbols(&decl.fields, source, &mut children);
+            Some(named(
+                &decl.name.name,
+                format!("struct {}", decl.name.name),
+                "struct",
+                decl.name.span,
+                children,
+            ))
+        }
+        ItemKind::Enum(decl) => {
+            let mut children = Vec::new();
+            for variant in &decl.variants {
+                let (vs, ve) = symbol_range(source, variant.name.span);
+                let mut vchildren = Vec::new();
+                field_symbols(&variant.fields, source, &mut vchildren);
+                children.push(SymbolOut {
+                    name: variant.name.name.clone(),
+                    detail: "variant".to_string(),
+                    kind: "enumMember".to_string(),
+                    start: vs,
+                    end: ve,
+                    sel_start: vs,
+                    sel_end: ve,
+                    children: vchildren,
+                });
+            }
+            Some(named(
+                &decl.name.name,
+                format!("enum {}", decl.name.name),
+                "enum",
+                decl.name.span,
+                children,
+            ))
+        }
+        ItemKind::Impl(block) => {
+            let ty = type_expr_text(&block.self_ty);
+            let label = match &block.trait_path {
+                Some(tr) => format!("impl {} for {}", tr.display(), ty),
+                None => format!("impl {}", ty),
+            };
+            let mut children = Vec::new();
+            for sub in &block.items {
+                if let Some(sym) = item_symbol(sub, source, true) {
+                    children.push(sym);
+                }
+            }
+            Some(named(
+                &label,
+                format!("extend {}", ty),
+                "namespace",
+                block.self_ty.span,
+                children,
+            ))
+        }
+        ItemKind::Trait(decl) => {
+            let mut children = Vec::new();
+            for sub in &decl.items {
+                if let Some(sym) = item_symbol(sub, source, true) {
+                    children.push(sym);
+                }
+            }
+            Some(named(
+                &decl.name.name,
+                format!("trait {}", decl.name.name),
+                "interface",
+                decl.name.span,
+                children,
+            ))
+        }
+        ItemKind::Mod(decl) => {
+            let mut children = Vec::new();
+            if let Some(items) = &decl.items {
+                for sub in items {
+                    if let Some(sym) = item_symbol(sub, source, false) {
+                        children.push(sym);
+                    }
+                }
+            }
+            Some(named(
+                &decl.name.name,
+                format!("module {}", decl.name.name),
+                "module",
+                decl.name.span,
+                children,
+            ))
+        }
+        ItemKind::Const(decl) => Some(named(
+            &decl.name.name,
+            format!("const {}", decl.name.name),
+            "constant",
+            decl.name.span,
+            Vec::new(),
+        )),
+        ItemKind::TypeAlias(decl) => Some(named(
+            &decl.name.name,
+            format!("type {}", decl.name.name),
+            "type",
+            decl.name.span,
+            Vec::new(),
+        )),
+        ItemKind::ExternBlock(block) => {
+            let mut children = Vec::new();
+            for ext in &block.items {
+                match ext {
+                    ExternItem::Fn(decl) => {
+                        let (s, e) = symbol_range(source, decl.name.span);
+                        children.push(SymbolOut {
+                            name: decl.name.name.clone(),
+                            detail: format!("extern fn {}", decl.name.name),
+                            kind: "function".to_string(),
+                            start: s,
+                            end: e,
+                            sel_start: s,
+                            sel_end: e,
+                            children: Vec::new(),
+                        });
+                    }
+                    ExternItem::Static { name, ty, .. } => {
+                        let (s, e) = symbol_range(source, name.span);
+                        children.push(SymbolOut {
+                            name: name.name.clone(),
+                            detail: format!("extern static: {}", type_expr_text(ty)),
+                            kind: "variable".to_string(),
+                            start: s,
+                            end: e,
+                            sel_start: s,
+                            sel_end: e,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Some(named(
+                &format!("extern \"{}\"", block.abi),
+                "extern block".to_string(),
+                "namespace",
+                item.span,
+                children,
+            ))
+        }
+        ItemKind::Class(decl) => {
+            let mut children = Vec::new();
+            for field in &decl.fields {
+                if let Some(name) = &field.name {
+                    let (s, e) = symbol_range(source, name.span);
+                    children.push(SymbolOut {
+                        name: name.name.clone(),
+                        detail: format!("field: {}", type_expr_text(&field.ty)),
+                        kind: "field".to_string(),
+                        start: s,
+                        end: e,
+                        sel_start: s,
+                        sel_end: e,
+                        children: Vec::new(),
+                    });
+                }
+            }
+            for method in &decl.methods {
+                if let Some(sym) = item_symbol(method, source, true) {
+                    children.push(sym);
+                }
+            }
+            Some(named(
+                &decl.name.name,
+                format!("class {}", decl.name.name),
+                "class",
+                decl.name.span,
+                children,
+            ))
+        }
+        ItemKind::Macro(decl) => Some(named(
+            &format!("{}!", decl.name.name),
+            format!("macro {}!", decl.name.name),
+            "macro",
+            decl.name.span,
+            Vec::new(),
+        )),
+        ItemKind::MacroRules(decl) => Some(named(
+            &format!("{}!", decl.name.name),
+            format!("macro_rules! {}", decl.name.name),
+            "macro",
+            decl.name.span,
+            Vec::new(),
+        )),
+        ItemKind::Use(_) => None,
+    }
+}
+
+fn symbols_from_items(items: &[Item], source: &str) -> Vec<SymbolOut> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(sym) = item_symbol(item, source, false) {
+            out.push(sym);
+        }
+    }
+    out
+}
+
+fn request_source_text(req: &Json) -> String {
+    let file_raw = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let file = normalize(Path::new(file_raw));
+    if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
+        if !text.is_empty() || !file.exists() {
+            return text.to_string();
+        }
+    }
+    let overrides = overrides_from(req);
+    overrides
+        .get(&file)
+        .cloned()
+        .or_else(|| std::fs::read_to_string(&file).ok())
+        .unwrap_or_default()
+}
+
+fn document_symbols(req: &Json) -> Vec<SymbolOut> {
+    let source = request_source_text(req);
+    match parser::parse_source(&source) {
+        Ok(items) => symbols_from_items(&items, &source),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn flatten_workspace_symbols(
+    symbols: &[SymbolOut],
+    file: &str,
+    container: &str,
+    out: &mut Vec<WorkspaceSymbolOut>,
+) {
+    for sym in symbols {
+        out.push(WorkspaceSymbolOut {
+            symbol: sym.clone(),
+            file: file.to_string(),
+            container: container.to_string(),
+        });
+        if !sym.children.is_empty() {
+            let child_container = if container.is_empty() {
+                sym.name.clone()
+            } else {
+                format!("{}::{}", container, sym.name)
+            };
+            flatten_workspace_symbols(&sym.children, file, &child_container, out);
+        }
+    }
+}
+
+fn workspace_symbols(req: &Json, query: &str) -> Vec<WorkspaceSymbolOut> {
+    let file_raw = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let root_raw = req.get("root").and_then(|v| v.as_str()).unwrap_or(file_raw);
+    let file = normalize(Path::new(file_raw));
+    let given_root = normalize(Path::new(root_raw));
+    let module_paths = effective_module_paths(req, &given_root);
+    let overrides = overrides_from(req);
+    let mut tree = module::load_project_with_overrides(&given_root, &module_paths, &overrides);
+    if let Ok(t) = &tree {
+        if find_active_module(t, &file).is_none() && given_root != file {
+            tree = module::load_project_with_overrides(&file, &module_paths, &overrides);
+        }
+    } else if given_root != file {
+        tree = module::load_project_with_overrides(&file, &module_paths, &overrides);
+    }
+    let Ok(tree) = tree else {
+        return Vec::new();
+    };
+    let mut all: Vec<WorkspaceSymbolOut> = Vec::new();
+    fn visit(
+        module: &Module,
+        overrides: &HashMap<PathBuf, String>,
+        out: &mut Vec<WorkspaceSymbolOut>,
+    ) {
+        if module.path.first().map(|s| s.as_str()) == Some("std") {
+            return;
+        }
+        if let Some(file) = &module.file {
+            let file_key = norm_file_key(&file.display().to_string());
+            let source = overrides
+                .get(Path::new(&file_key))
+                .cloned()
+                .unwrap_or_else(|| module.source.clone());
+            if let Ok(items) = parser::parse_source(&source) {
+                let symbols = symbols_from_items(&items, &source);
+                let container = if module.path.is_empty() {
+                    "crate".to_string()
+                } else {
+                    module.path.join("::")
+                };
+                flatten_workspace_symbols(&symbols, &file_key, &container, out);
+            }
+        }
+        for child in &module.children {
+            if child.file.is_some() {
+                visit(child, overrides, out);
+            }
+        }
+    }
+    visit(&tree.root, &overrides, &mut all);
+    let q = query.trim().to_lowercase();
+    let mut filtered: Vec<WorkspaceSymbolOut> = if q.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|item| {
+                item.symbol.name.to_lowercase().contains(&q)
+                    || item.symbol.detail.to_lowercase().contains(&q)
+                    || item.container.to_lowercase().contains(&q)
+            })
+            .collect()
+    };
+    filtered.sort_by(|a, b| {
+        (a.symbol.name.as_str(), a.container.as_str(), a.file.as_str()).cmp(&(
+            b.symbol.name.as_str(),
+            b.container.as_str(),
+            b.file.as_str(),
+        ))
+    });
+    filtered.truncate(500);
+    filtered
+}
+
+fn symbol_json(sym: &SymbolOut) -> String {
+    let children: Vec<String> = sym.children.iter().map(symbol_json).collect();
+    let children_raw = format!("[{}]", children.join(","));
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut f = true;
+    b.kv_str(&mut f, "name", &sym.name);
+    b.kv_str(&mut f, "detail", &sym.detail);
+    b.kv_str(&mut f, "kind", &sym.kind);
+    b.kv_u32(&mut f, "line", sym.start.0);
+    b.kv_u32(&mut f, "column", sym.start.1);
+    b.kv_u32(&mut f, "endLine", sym.end.0);
+    b.kv_u32(&mut f, "endColumn", sym.end.1);
+    b.kv_u32(&mut f, "selectionLine", sym.sel_start.0);
+    b.kv_u32(&mut f, "selectionColumn", sym.sel_start.1);
+    b.kv_u32(&mut f, "selectionEndLine", sym.sel_end.0);
+    b.kv_u32(&mut f, "selectionEndColumn", sym.sel_end.1);
+    b.kv_raw(&mut f, "children", &children_raw);
+    b.end_obj();
+    b.finish()
+}
+
+fn build_symbols_response(id: u32, symbols: &[SymbolOut]) -> String {
+    let items: Vec<String> = symbols.iter().map(symbol_json).collect();
+    format!(
+        "{{\"id\":{},\"symbols\":[{}]}}",
+        id,
+        items.join(",")
+    )
+}
+
+fn workspace_symbol_json(item: &WorkspaceSymbolOut) -> String {
+    let sym = &item.symbol;
+    let mut b = Builder::new();
+    b.begin_obj();
+    let mut f = true;
+    b.kv_str(&mut f, "name", &sym.name);
+    b.kv_str(&mut f, "detail", &sym.detail);
+    b.kv_str(&mut f, "kind", &sym.kind);
+    b.kv_str(&mut f, "file", &item.file);
+    b.kv_str(&mut f, "containerName", &item.container);
+    b.kv_u32(&mut f, "line", sym.start.0);
+    b.kv_u32(&mut f, "column", sym.start.1);
+    b.kv_u32(&mut f, "endLine", sym.end.0);
+    b.kv_u32(&mut f, "endColumn", sym.end.1);
+    b.kv_u32(&mut f, "selectionLine", sym.sel_start.0);
+    b.kv_u32(&mut f, "selectionColumn", sym.sel_start.1);
+    b.kv_u32(&mut f, "selectionEndLine", sym.sel_end.0);
+    b.kv_u32(&mut f, "selectionEndColumn", sym.sel_end.1);
+    b.end_obj();
+    b.finish()
+}
+
+fn build_workspace_symbols_response(id: u32, symbols: &[WorkspaceSymbolOut]) -> String {
+    let items: Vec<String> = symbols.iter().map(workspace_symbol_json).collect();
+    format!(
+        "{{\"id\":{},\"symbols\":[{}]}}",
+        id,
+        items.join(",")
+    )
+}

@@ -354,13 +354,15 @@ fn manifest_key(prefix: &str, id: &str) -> String {
     format!("{}:{}", prefix, ir::hash_bytes(id.as_bytes()))
 }
 
-fn config_hash(options: &Options, mode: &str, stem: &str, runtime: &Path) -> String {
+fn config_hash(options: &Options, mode: &str, stem: &str, runtime: &Path, root: &Path) -> String {
     let mut text = String::new();
     text.push_str(VERSION);
     text.push('\n');
     text.push_str(mode);
     text.push('\n');
     text.push_str(stem);
+    text.push('\n');
+    text.push_str(&root.display().to_string());
     text.push('\n');
     text.push_str(if options.test_mode { "test" } else { "build" });
     text.push('\n');
@@ -399,6 +401,165 @@ fn rel_display(path: &Path, root_dir: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn resolved_path(path: &Path, base: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&crate::json::quote(item));
+    }
+    out.push(']');
+    out
+}
+
+fn write_build_info(
+    options: &Options,
+    root: &Path,
+    work_dir: &Path,
+    root_dir: &Path,
+    mode: &str,
+    search_paths: &[PathBuf],
+) -> Result<(), String> {
+    let module_paths: Vec<String> = search_paths
+        .iter()
+        .map(|p| resolved_path(p, work_dir).display().to_string())
+        .collect();
+    let explicit_module_paths: Vec<String> = options
+        .module_paths
+        .iter()
+        .map(|p| resolved_path(p, work_dir).display().to_string())
+        .collect();
+    let link_paths: Vec<String> = options
+        .link_paths
+        .iter()
+        .map(|p| resolved_path(p, work_dir).display().to_string())
+        .collect();
+    let output = options
+        .output
+        .as_ref()
+        .map(|p| resolved_path(p, work_dir).display().to_string());
+    let library = match options.library {
+        Some(kind) => Some(kind.name().to_string()),
+        None => None,
+    };
+    let mut args: Vec<String> = Vec::new();
+    if options.release {
+        args.push("--release".to_string());
+    }
+    for p in &explicit_module_paths {
+        args.push("--module-path".to_string());
+        args.push(p.clone());
+    }
+    for lib in &options.link_libs {
+        args.push("--link-lib".to_string());
+        args.push(lib.clone());
+    }
+    for p in &link_paths {
+        args.push("--link-path".to_string());
+        args.push(p.clone());
+    }
+    if let Some(target) = &options.target {
+        args.push("--target".to_string());
+        args.push(target.clone());
+    }
+    if options.leak_check {
+        args.push("--leak-check".to_string());
+    }
+    if let Some(output) = &output {
+        args.push("--output".to_string());
+        args.push(output.clone());
+    }
+    let mut text = String::new();
+    text.push_str("{\n");
+    text.push_str(&format!(
+        "  \"compilerVersion\": {},\n",
+        crate::json::quote(VERSION)
+    ));
+    text.push_str(&format!(
+        "  \"root\": {},\n",
+        crate::json::quote(&root.display().to_string())
+    ));
+    text.push_str(&format!(
+        "  \"rootDir\": {},\n",
+        crate::json::quote(&root_dir.display().to_string())
+    ));
+    text.push_str(&format!(
+        "  \"workingDirectory\": {},\n",
+        crate::json::quote(&work_dir.display().to_string())
+    ));
+    text.push_str(&format!("  \"mode\": {},\n", crate::json::quote(mode)));
+    text.push_str(&format!("  \"release\": {},\n", options.release));
+    text.push_str(&format!("  \"checkOnly\": {},\n", options.check_only));
+    text.push_str(&format!("  \"test\": {},\n", options.test_mode));
+    text.push_str(&format!("  \"emitObj\": {},\n", options.emit_obj));
+    text.push_str(&format!("  \"leakCheck\": {},\n", options.leak_check));
+    match &library {
+        Some(kind) => text.push_str(&format!(
+            "  \"library\": {},\n",
+            crate::json::quote(kind)
+        )),
+        None => text.push_str("  \"library\": null,\n"),
+    }
+    match &options.target {
+        Some(target) => text.push_str(&format!(
+            "  \"target\": {},\n",
+            crate::json::quote(target)
+        )),
+        None => text.push_str("  \"target\": null,\n"),
+    }
+    match &output {
+        Some(path) => text.push_str(&format!(
+            "  \"output\": {},\n",
+            crate::json::quote(path)
+        )),
+        None => text.push_str("  \"output\": null,\n"),
+    }
+    text.push_str(&format!(
+        "  \"modulePaths\": {},\n",
+        json_string_array(&module_paths)
+    ));
+    text.push_str(&format!(
+        "  \"explicitModulePaths\": {},\n",
+        json_string_array(&explicit_module_paths)
+    ));
+    text.push_str(&format!(
+        "  \"linkLibs\": {},\n",
+        json_string_array(&options.link_libs)
+    ));
+    text.push_str(&format!(
+        "  \"linkPaths\": {},\n",
+        json_string_array(&link_paths)
+    ));
+    text.push_str(&format!("  \"args\": {}\n", json_string_array(&args)));
+    text.push_str("}\n");
+    let outputs = [
+        work_dir.join("build").join("last-build.json"),
+        work_dir
+            .join("build")
+            .join(mode)
+            .join(".iron-cache")
+            .join("build.json"),
+    ];
+    for path in outputs {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("error: could not create build directory: {}", e))?;
+        }
+        fs::write(&path, &text)
+            .map_err(|e| format!("error: could not write `{}`: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 struct SourceUnit {
@@ -459,9 +620,13 @@ fn build(options: Options) -> Result<i32, String> {
         .canonicalize()
         .map_err(|e| format!("error: could not resolve `{}`: {}", root_input.display(), e))?;
     let root = strip_verbatim_prefix(&root);
+    let work_dir = strip_verbatim_prefix(
+        &std::env::current_dir()
+            .map_err(|e| format!("error: could not determine working directory: {}", e))?,
+    );
     let root_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mode = if options.release { "release" } else { "debug" };
-    let build_dir = root_dir.join("build").join(mode);
+    let build_dir = work_dir.join("build").join(mode);
     let stem = compute_stem(&root, options.output.as_deref());
 
     let display_root = root
@@ -479,7 +644,7 @@ fn build(options: Options) -> Result<i32, String> {
                 "│   ",
                 false,
                 StepState::Done,
-                &format!("Remove {}", rel_display(&build_dir, &root_dir)),
+                &format!("Remove {}", rel_display(&build_dir, &work_dir)),
             );
         } else {
             ui.step("│   ", false, StepState::Cached, "Nothing to clean");
@@ -494,7 +659,7 @@ fn build(options: Options) -> Result<i32, String> {
     let cache_path = cache_dir.join("manifest.txt");
     let old_cache = BuildCache::load(&cache_path);
     let mut new_cache = old_cache.clone();
-    new_cache.config = config_hash(&options, mode, &stem, &runtime);
+    new_cache.config = config_hash(&options, mode, &stem, &runtime, &root);
     let config_changed = old_cache.config != new_cache.config;
 
     // --- Compile Runtime ---
@@ -708,9 +873,18 @@ fn build(options: Options) -> Result<i32, String> {
             src_prefix,
             false,
             StepState::Done,
-            &format!("Write IR ({})", rel_display(&ir_path, &root_dir)),
+            &format!("Write IR ({})", rel_display(&ir_path, &work_dir)),
         );
     }
+
+    write_build_info(
+        &options,
+        &root,
+        &work_dir,
+        &root_dir,
+        mode,
+        &search_paths,
+    )?;
 
     let c_impl_sources: Vec<PathBuf> = program
         .c_impls
@@ -768,7 +942,7 @@ fn build(options: Options) -> Result<i32, String> {
             src_prefix,
             false,
             StepState::Done,
-            &format!("Generating code ({})", rel_display(&c_path, &root_dir)),
+            &format!("Generating code ({})", rel_display(&c_path, &work_dir)),
         );
         fs::create_dir_all(&generated_dir)
             .map_err(|e| format!("error: could not create build directory: {}", e))?;
@@ -792,14 +966,14 @@ fn build(options: Options) -> Result<i32, String> {
             src_prefix,
             false,
             StepState::Cached,
-            &format!("Generating code ({})", rel_display(&c_path, &root_dir)),
+            &format!("Generating code ({})", rel_display(&c_path, &work_dir)),
         );
         if options.emit_c {
             println!("Generated C: {}", c_path.display());
         }
     }
 
-    let c_display = rel_display(&c_path, &root_dir);
+    let c_display = rel_display(&c_path, &work_dir);
     if let Some(kind) = options.library {
         let built_lib = generated_dir.join(library_built_name(&stem, kind));
         let final_lib = options
@@ -849,7 +1023,7 @@ fn build(options: Options) -> Result<i32, String> {
             if copied { StepState::Done } else { StepState::Cached },
             &format!(
                 "Copy {} -> {}",
-                rel_display(&built_lib, &root_dir),
+                rel_display(&built_lib, &work_dir),
                 display_to
             ),
         );
@@ -874,7 +1048,7 @@ fn build(options: Options) -> Result<i32, String> {
                     },
                     &format!(
                         "Copy {} -> {}",
-                        rel_display(&import_src, &root_dir),
+                        rel_display(&import_src, &work_dir),
                         import_name
                     ),
                 );
@@ -926,7 +1100,7 @@ fn build(options: Options) -> Result<i32, String> {
             "    ",
             false,
             if copied { StepState::Done } else { StepState::Cached },
-            &format!("Copy {} -> {}", rel_display(&built_obj, &root_dir), display_to),
+            &format!("Copy {} -> {}", rel_display(&built_obj, &work_dir), display_to),
         );
         ui.finish("    ", true);
         new_cache.save(&cache_path)?;
@@ -990,7 +1164,7 @@ fn build(options: Options) -> Result<i32, String> {
         },
         &format!(
             "Copy {} -> {}",
-            rel_display(&built_exe, &root_dir),
+            rel_display(&built_exe, &work_dir),
             display_to
         ),
     );

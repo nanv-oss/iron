@@ -5,9 +5,12 @@
 //     (type/ownership errors from the compiler + ironlint warnings), updated
 //     on open, on save and debounced while typing.
 //   - IntelliSense: hover (variables, functions, methods, fields), completion
-//     (locals, project items, keywords, members after `.`, enum variants after
-//     `::`), signature help, Go to Definition (F12 / Ctrl+click), references,
-//     rename, semantic tokens and document formatting.
+//     (locals, project items, modules, `use`/`mod` paths, keywords, members
+//     after `.`, enum variants after `::`), signature help, Go to Definition
+//     (F12 / Ctrl+click, including `mod`/`use` module files), references,
+//     rename, outline/workspace symbols, semantic tokens and formatting.
+//   - Compiler commands reuse last-build arguments from the project's build
+//     metadata (`build/last-build.json` and `build/<mode>/.iron-cache/build.json`).
 //   - Commands: lint/analyze, check, build (release), run, restart server.
 //   - Status bar summary of errors/warnings for the active Iron file.
 //
@@ -121,7 +124,8 @@ function activate(context) {
             "iron",
             { provideCompletionItems },
             ".",
-            ":"
+            ":",
+            " "
         ),
         vscode.languages.registerSignatureHelpProvider(
             "iron",
@@ -135,6 +139,12 @@ function activate(context) {
             provideRenameEdits,
             prepareRename,
         }),
+        vscode.languages.registerDocumentSymbolProvider("iron", {
+            provideDocumentSymbols,
+        }),
+        vscode.languages.registerWorkspaceSymbolProvider({
+            provideWorkspaceSymbols,
+        }),
         vscode.languages.registerDocumentSemanticTokensProvider(
             "iron",
             { provideDocumentSemanticTokens },
@@ -144,6 +154,24 @@ function activate(context) {
             provideDocumentFormattingEdits,
         })
     );
+
+    const refreshFromBuild = () => {
+        for (const doc of vscode.workspace.textDocuments) {
+            if (doc.languageId === "iron" && doc.uri.scheme === "file") {
+                scheduleAnalyze(doc, 0);
+            }
+        }
+    };
+    for (const pattern of [
+        "**/build/last-build.json",
+        "**/build/*/.iron-cache/build.json",
+    ]) {
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+        watcher.onDidChange(refreshFromBuild);
+        watcher.onDidCreate(refreshFromBuild);
+        watcher.onDidDelete(refreshFromBuild);
+        context.subscriptions.push(watcher);
+    }
 
     startServer(context);
     for (const doc of vscode.workspace.textDocuments) {
@@ -356,7 +384,7 @@ function analysisRequest(doc, extra) {
             file: doc.fileName,
             text: doc.getText(),
             overrides: collectOverrides(doc),
-            modulePaths: cfgFor(doc).get("modulePaths", []),
+            modulePaths: modulePathsForDoc(doc),
         },
         extra
     );
@@ -364,7 +392,7 @@ function analysisRequest(doc, extra) {
 
 function findRootFile(doc) {
     let dir = path.dirname(doc.fileName);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 12; i++) {
         const candidate = path.join(dir, "root.fe");
         if (fs.existsSync(candidate)) {
             return candidate;
@@ -375,7 +403,156 @@ function findRootFile(doc) {
         }
         dir = parent;
     }
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+        if (folder.uri && folder.uri.scheme === "file") {
+            const candidate = path.join(folder.uri.fsPath, "root.fe");
+            if (fs.existsSync(candidate)) {
+                return candidate;
+            }
+        }
+    }
     return doc.fileName;
+}
+
+// ---------------------------------------------------------------------------
+// Last build metadata (build/last-build.json and build/<mode>/.iron-cache/build.json)
+// ---------------------------------------------------------------------------
+
+function normalizeFsPath(p) {
+    if (!p) {
+        return "";
+    }
+    try {
+        return fs.realpathSync.native
+            ? fs.realpathSync.native(p)
+            : fs.realpathSync(p);
+    } catch (_) {
+        return path.resolve(p);
+    }
+}
+
+function sameFsPath(a, b) {
+    if (!a || !b) {
+        return false;
+    }
+    const na = normalizeFsPath(a);
+    const nb = normalizeFsPath(b);
+    return process.platform === "win32"
+        ? na.toLowerCase() === nb.toLowerCase()
+        : na === nb;
+}
+
+function pathKey(p) {
+    const normalized = path.resolve(p);
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function buildInfoCandidates(root) {
+    const bases = new Set();
+    const addBase = (dir) => {
+        if (dir) {
+            bases.add(path.resolve(dir));
+        }
+    };
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+        if (folder.uri && folder.uri.scheme === "file") {
+            addBase(folder.uri.fsPath);
+        }
+    }
+    addBase(process.cwd());
+    let dir = path.dirname(root);
+    for (let i = 0; i < 12; i++) {
+        addBase(dir);
+        const parent = path.dirname(dir);
+        if (parent === dir) {
+            break;
+        }
+        dir = parent;
+    }
+    const files = [];
+    for (const base of bases) {
+        files.push(path.join(base, "build", "last-build.json"));
+        files.push(path.join(base, "build", "debug", ".iron-cache", "build.json"));
+        files.push(path.join(base, "build", "release", ".iron-cache", "build.json"));
+    }
+    return Array.from(new Set(files.map((f) => path.resolve(f))));
+}
+
+function readLastBuildForRoot(root) {
+    let best = null;
+    for (const file of buildInfoCandidates(root)) {
+        let stat;
+        let text;
+        try {
+            stat = fs.statSync(file);
+            text = fs.readFileSync(file, "utf8");
+        } catch (_) {
+            continue;
+        }
+        let data;
+        try {
+            data = JSON.parse(text);
+        } catch (_) {
+            continue;
+        }
+        if (!data || !data.root || !sameFsPath(data.root, root)) {
+            continue;
+        }
+        if (!best || stat.mtimeMs > best.mtime) {
+            best = { info: data, mtime: stat.mtimeMs };
+        }
+    }
+    return best ? best.info : null;
+}
+
+function resolveConfiguredPath(p, doc, root) {
+    if (!p) {
+        return "";
+    }
+    if (path.isAbsolute(p)) {
+        return p;
+    }
+    const rootDir = path.dirname(root);
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+        if (folder.uri && folder.uri.scheme === "file") {
+            const folderDir = path.resolve(folder.uri.fsPath);
+            if (rootDir === folderDir || rootDir.startsWith(folderDir + path.sep)) {
+                return path.join(folderDir, p);
+            }
+        }
+    }
+    return path.join(rootDir, p);
+}
+
+function modulePathsForRoot(doc, root) {
+    const paths = [];
+    const seen = new Set();
+    const add = (p) => {
+        if (!p) {
+            return;
+        }
+        const resolved = path.resolve(p);
+        const key = pathKey(resolved);
+        if (!seen.has(key)) {
+            seen.add(key);
+            paths.push(resolved);
+        }
+    };
+    const info = readLastBuildForRoot(root);
+    if (info && Array.isArray(info.modulePaths)) {
+        for (const p of info.modulePaths) {
+            add(p);
+        }
+    }
+    for (const p of cfgFor(doc).get("modulePaths", [])) {
+        add(resolveConfiguredPath(p, doc, root));
+    }
+    return paths;
+}
+
+function modulePathsForDoc(doc) {
+    const root = findRootFile(doc);
+    return modulePathsForRoot(doc, root);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,7 +821,7 @@ async function provideDefinition(document, position) {
                 line: pos.line,
                 column: pos.column,
             }),
-            2000
+            5000
         );
     } catch (error) {
         return null;
@@ -712,9 +889,15 @@ const KIND_MAP = {
     module: vscode.CompletionItemKind.Module,
 };
 
-async function provideCompletionItems(document, position) {
+async function provideCompletionItems(document, position, token, context) {
     if (document.languageId !== "iron") {
         return [];
+    }
+    if (context && context.triggerCharacter === " ") {
+        const line = document.lineAt(position.line).text.slice(0, position.character);
+        if (!/(^|\s)(pub\s+)?(use|mod)\b/.test(line)) {
+            return [];
+        }
     }
     const pos = cursorAsServerPos(document, position);
     let response;
@@ -725,7 +908,7 @@ async function provideCompletionItems(document, position) {
                 line: pos.line,
                 column: pos.column,
             }),
-            2000
+            3000
         );
     } catch (error) {
         return [];
@@ -740,11 +923,136 @@ async function provideCompletionItems(document, position) {
         if (item.documentation) {
             completion.documentation = new vscode.MarkdownString(item.documentation);
         }
-        // Preserve the server's ordering (locals, members, project items,
-        // then keywords/types/macros).
+        // Preserve the server's ordering (locals, modules, members, project
+        // items, then keywords/types/macros).
         completion.sortText = String(index).padStart(4, "0");
         return completion;
     });
+}
+
+// ---------------------------------------------------------------------------
+// Document and workspace symbols
+// ---------------------------------------------------------------------------
+
+const SYMBOL_KIND_MAP = {
+    module: vscode.SymbolKind.Module,
+    namespace: vscode.SymbolKind.Namespace,
+    class: vscode.SymbolKind.Class,
+    method: vscode.SymbolKind.Method,
+    property: vscode.SymbolKind.Property,
+    field: vscode.SymbolKind.Field,
+    enum: vscode.SymbolKind.Enum,
+    enumMember: vscode.SymbolKind.EnumMember,
+    interface: vscode.SymbolKind.Interface,
+    trait: vscode.SymbolKind.Interface,
+    function: vscode.SymbolKind.Function,
+    macro: vscode.SymbolKind.Function,
+    variable: vscode.SymbolKind.Variable,
+    constant: vscode.SymbolKind.Constant,
+    struct: vscode.SymbolKind.Struct,
+    type: vscode.SymbolKind.TypeParameter,
+    typeAlias: vscode.SymbolKind.TypeParameter,
+};
+
+function symbolKind(kind) {
+    return SYMBOL_KIND_MAP[kind] || vscode.SymbolKind.Variable;
+}
+
+function toDocumentSymbol(document, sym) {
+    const range = toRange(document, sym.line, sym.column, sym.endLine, sym.endColumn);
+    const selRange = toRange(
+        document,
+        sym.selectionLine || sym.line,
+        sym.selectionColumn || sym.column,
+        sym.selectionEndLine || sym.endLine || sym.line,
+        sym.selectionEndColumn || sym.endColumn || sym.column
+    );
+    const ds = new vscode.DocumentSymbol(
+        sym.name || "",
+        sym.detail || "",
+        symbolKind(sym.kind),
+        range,
+        selRange
+    );
+    ds.children = (sym.children || []).map((child) => toDocumentSymbol(document, child));
+    return ds;
+}
+
+async function provideDocumentSymbols(document) {
+    if (document.languageId !== "iron" || document.uri.scheme !== "file") {
+        return [];
+    }
+    let response;
+    try {
+        response = await sendRequest(
+            analysisRequest(document, { method: "documentSymbols" }),
+            5000
+        );
+    } catch (_) {
+        return [];
+    }
+    return (response.symbols || []).map((sym) => toDocumentSymbol(document, sym));
+}
+
+function workspaceRoot() {
+    const editor = vscode.window.activeTextEditor;
+    if (editor && editor.document.languageId === "iron" && editor.document.uri.scheme === "file") {
+        return findRootFile(editor.document);
+    }
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+        if (folder.uri && folder.uri.scheme === "file") {
+            const candidate = path.join(folder.uri.fsPath, "root.fe");
+            if (fs.existsSync(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return null;
+}
+
+async function provideWorkspaceSymbols(query) {
+    const root = workspaceRoot();
+    if (!root) {
+        return [];
+    }
+    const active =
+        vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.languageId === "iron"
+            ? vscode.window.activeTextEditor.document
+            : vscode.workspace.textDocuments.find((d) => d.languageId === "iron") || null;
+    const payload = {
+        method: "workspaceSymbols",
+        root: root,
+        file: root,
+        text: "",
+        overrides: collectOverrides(active),
+        modulePaths: modulePathsForRoot(active, root),
+        query: query || "",
+    };
+    let response;
+    try {
+        response = await sendRequest(payload, 5000);
+    } catch (_) {
+        return [];
+    }
+    const results = [];
+    for (const sym of response.symbols || []) {
+        if (!sym.file) {
+            continue;
+        }
+        const location = new vscode.Location(
+            vscode.Uri.file(sym.file),
+            rangeForLocation(sym.file, sym.line, sym.column, sym.endLine, sym.endColumn)
+        );
+        results.push(
+            new vscode.SymbolInformation(
+                sym.name || "",
+                symbolKind(sym.kind),
+                sym.containerName || "",
+                location
+            )
+        );
+    }
+    return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,6 +1411,7 @@ function runCompiler(mode) {
     const config = cfgFor(doc);
     const compiler = config.get("compilerPath", "ironc");
     const root = findRootFile(doc);
+    const saved = readLastBuildForRoot(root);
     const args = [];
     if (mode === "check") {
         args.push("--check");
@@ -1111,8 +1420,42 @@ function runCompiler(mode) {
     } else {
         args.push("--release");
     }
+    if (mode !== "build" && saved && saved.mode === "release") {
+        args.push("--release");
+    }
+    const seenModulePaths = new Set();
+    const addModulePath = (modulePath) => {
+        if (!modulePath) {
+            return;
+        }
+        const resolved = path.resolve(modulePath);
+        const key = pathKey(resolved);
+        if (!seenModulePaths.has(key)) {
+            seenModulePaths.add(key);
+            args.push("--module-path", shellQuote(resolved));
+        }
+    };
+    if (saved && Array.isArray(saved.modulePaths)) {
+        for (const modulePath of saved.modulePaths) {
+            addModulePath(modulePath);
+        }
+    }
     for (const modulePath of config.get("modulePaths", [])) {
-        args.push("--module-path", shellQuote(modulePath));
+        addModulePath(resolveConfiguredPath(modulePath, doc, root));
+    }
+    if (saved) {
+        for (const lib of saved.linkLibs || []) {
+            args.push("--link-lib", shellQuote(lib));
+        }
+        for (const linkPath of saved.linkPaths || []) {
+            args.push("--link-path", shellQuote(path.resolve(linkPath)));
+        }
+        if (saved.target) {
+            args.push("--target", shellQuote(saved.target));
+        }
+        if (saved.leakCheck) {
+            args.push("--leak-check");
+        }
     }
     for (const extra of config.get("buildArgs", [])) {
         args.push(extra);

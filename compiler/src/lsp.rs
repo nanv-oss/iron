@@ -226,6 +226,8 @@ impl Server {
             "textDocument/rename" => self.rename(params),
             "textDocument/semanticTokens/full" => self.semantic_tokens(params),
             "textDocument/formatting" => self.formatting(params),
+            "textDocument/documentSymbol" => self.document_symbols(params),
+            "workspace/symbol" => self.workspace_symbols(params),
             other => Err((-32601, format!("method not found: {}", other))),
         }
     }
@@ -271,6 +273,8 @@ impl Server {
              \"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\
              \"definitionProvider\":true,\
              \"referencesProvider\":true,\
+             \"documentSymbolProvider\":true,\
+             \"workspaceSymbolProvider\":true,\
              \"renameProvider\":{{\"prepareProvider\":true}},\
              \"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":{},\"tokenModifiers\":[]}},\"full\":true}},\
              \"documentFormattingProvider\":true\
@@ -802,6 +806,73 @@ impl Server {
             json::quote(&formatted)
         ))
     }
+
+    fn document_symbols(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(path) = self.document_path(params) else {
+            return Ok("[]".into());
+        };
+        let resp = self.analyzer_request("documentSymbols", &path, Vec::new())?;
+        let source = self.doc_text(&path);
+        let symbols = resp
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let items: Vec<String> = symbols
+            .iter()
+            .map(|sym| lsp_document_symbol(sym, &source))
+            .collect();
+        Ok(format!("[{}]", items.join(",")))
+    }
+
+    fn workspace_symbols(&self, params: &Json) -> Result<String, (i32, String)> {
+        let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let path = self
+            .root
+            .as_deref()
+            .map(|root| Path::new(root).join("root.fe").display().to_string())
+            .unwrap_or_default();
+        if path.is_empty() {
+            return Ok("[]".into());
+        }
+        let resp = self.analyzer_request(
+            "workspaceSymbols",
+            &path,
+            vec![("query".into(), Json::Str(query.to_string()))],
+        )?;
+        let symbols = resp
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for sym in &symbols {
+            let name = sym.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = sym.get("kind").and_then(|v| v.as_str()).unwrap_or("variable");
+            let file = sym.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            let source = self.doc_text(file);
+            let range = analyzer_range_json(
+                &source,
+                sym.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+                sym.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+                sym.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+                sym.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+            );
+            let container = sym
+                .get("containerName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            out.push(format!(
+                "{{\"name\":{},\"kind\":{},\"location\":{{\"uri\":{},\"range\":{}}},\"containerName\":{}}}",
+                json::quote(name),
+                symbol_kind(kind),
+                json::quote(&path_to_uri(file)),
+                range,
+                json::quote(container)
+            ));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    }
 }
 
 fn completion_kind(kind: &str) -> u32 {
@@ -821,6 +892,60 @@ fn completion_kind(kind: &str) -> u32 {
         "macro" => 3,
         _ => 1,
     }
+}
+
+fn symbol_kind(kind: &str) -> u32 {
+    match kind {
+        "module" => 2,
+        "namespace" => 3,
+        "class" => 5,
+        "method" => 6,
+        "property" => 7,
+        "field" => 8,
+        "enum" => 10,
+        "interface" | "trait" => 11,
+        "function" | "macro" => 12,
+        "variable" => 13,
+        "constant" => 14,
+        "enumMember" => 22,
+        "struct" => 23,
+        "type" | "typeAlias" => 26,
+        _ => 13,
+    }
+}
+
+fn lsp_document_symbol(sym: &Json, source: &str) -> String {
+    let name = sym.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let detail = sym.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = sym.get("kind").and_then(|v| v.as_str()).unwrap_or("variable");
+    let range = analyzer_range_json(
+        source,
+        sym.get("line").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("column").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("endLine").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+    );
+    let selection = analyzer_range_json(
+        source,
+        sym.get("selectionLine").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("selectionColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("selectionEndLine").and_then(|v| v.as_u32()).unwrap_or(1),
+        sym.get("selectionEndColumn").and_then(|v| v.as_u32()).unwrap_or(1),
+    );
+    let children: Vec<String> = sym
+        .get("children")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(|c| lsp_document_symbol(c, source)).collect())
+        .unwrap_or_default();
+    format!(
+        "{{\"name\":{},\"detail\":{},\"kind\":{},\"range\":{},\"selectionRange\":{},\"children\":[{}]}}",
+        json::quote(name),
+        json::quote(detail),
+        symbol_kind(kind),
+        range,
+        selection,
+        children.join(",")
+    )
 }
 
 fn norm_key(path: &str) -> String {
