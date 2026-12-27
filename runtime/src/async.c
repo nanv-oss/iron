@@ -2,6 +2,10 @@
    Tasks own a result buffer of a compile-time-known size; awaiting joins the
    worker and moves the result bytes into the caller's typed storage. */
 
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ironrt.h"
 
 #include <string.h>

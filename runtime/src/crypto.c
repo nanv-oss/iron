@@ -1,6 +1,10 @@
 /* Cryptographic hashing, HMAC/PBKDF2, encoding and random bytes.
    Portable C17; no external crypto library is required. */
 
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ironrt.h"
 
 #include <stdint.h>

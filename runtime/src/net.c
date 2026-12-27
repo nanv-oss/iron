@@ -1,6 +1,10 @@
 /* Portable TCP/UDP sockets and address resolution.
    Windows uses Winsock 2 (ws2_32); POSIX uses BSD sockets. */
 
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ironrt.h"
 
 #include <stdint.h>

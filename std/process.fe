@@ -26,7 +26,7 @@ mod libc {
 }
 
 extern "C" {
-    fn iron_process_run(program: *const c_char, args: *const c_char, cwd: *const c_char) -> c_int;
+    fn iron_process_run(program: *const c_void, args: *const c_void, cwd: *const c_void) -> c_int;
 }
 
 /// Terminate the process with the given exit code.
@@ -105,7 +105,11 @@ extend Command {
         let args_c = marshal::CString::new(joined.as_str())?;
         let cwd_c = marshal::CString::new(self.cwd.as_str())?;
         let code = unsafe {
-            iron_process_run(program_c.as_ptr(), args_c.as_ptr(), cwd_c.as_ptr())
+            iron_process_run(
+                program_c.as_ptr() as *const c_void,
+                args_c.as_ptr() as *const c_void,
+                cwd_c.as_ptr() as *const c_void,
+            )
         };
         if code < 0 {
             return Result::Err(format!("failed to run process `{}`", self.program.as_str()));

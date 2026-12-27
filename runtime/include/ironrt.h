@@ -155,7 +155,7 @@ int64_t iron_time_millis(void);
 void iron_time_sleep_millis(uint64_t ms);
 size_t iron_thread_spawn(IronClosure f);
 void iron_thread_join(size_t handle);
-int iron_process_run(const char* program, const char* args, const char* cwd);
+int iron_process_run(void* program, void* args, void* cwd);
 
 /* Async task runtime. */
 typedef struct IronTask IronTask;

@@ -801,7 +801,10 @@ static void iron_cmd_append_arg(char** buf, size_t* len, size_t* cap, const char
 }
 #endif
 
-int iron_process_run(const char* program, const char* args, const char* cwd) {
+int iron_process_run(void* program_ptr, void* args_ptr, void* cwd_ptr) {
+    const char* program = (const char*)program_ptr;
+    const char* args = (const char*)args_ptr;
+    const char* cwd = (const char*)cwd_ptr;
     if (program == NULL || program[0] == '\0') {
         return -1;
     }
