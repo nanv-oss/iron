@@ -12,6 +12,9 @@
    `ironc --leak-check` or by defining IRON_TRACK_ALLOC. */
 
 #include <stdio.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 typedef struct IronAllocHeader {
     size_t size;
@@ -20,22 +23,45 @@ typedef struct IronAllocHeader {
 
 #define IRON_ALLOC_MAGIC ((size_t)0x1A2B3C4D5E6F7788ULL)
 
-static size_t g_live_allocs = 0;
-static size_t g_live_bytes = 0;
+static volatile long long g_live_allocs = 0;
+static volatile long long g_live_bytes = 0;
+
+static void iron_live_add(volatile long long* counter, long long delta) {
+#if defined(_MSC_VER)
+    _InterlockedExchangeAdd64(counter, delta);
+#else
+    __atomic_fetch_add(counter, delta, __ATOMIC_RELAXED);
+#endif
+}
+
+static long long iron_live_read(volatile long long* counter) {
+#if defined(_MSC_VER)
+    return _InterlockedExchangeAdd64(counter, 0);
+#else
+    return __atomic_load_n(counter, __ATOMIC_RELAXED);
+#endif
+}
 
 static void iron_alloc_report(void) {
-    if (g_live_allocs != 0) {
-        fprintf(stderr, "ironrt: leak check failed: %zu allocation(s), %zu byte(s) still live\n",
-                g_live_allocs, g_live_bytes);
+    long long allocs = iron_live_read(&g_live_allocs);
+    long long bytes = iron_live_read(&g_live_bytes);
+    if (allocs != 0) {
+        fprintf(stderr, "ironrt: leak check failed: %lld allocation(s), %lld byte(s) still live\n",
+                allocs, bytes);
     } else if (getenv("IRON_LEAK_VERBOSE") != NULL) {
         fprintf(stderr, "ironrt: leak check passed: no live allocations\n");
     }
 }
 
 static void iron_alloc_register(void) {
-    static int registered = 0;
-    if (!registered) {
-        registered = 1;
+    static volatile long long registered = 0;
+    long long previous;
+#if defined(_MSC_VER)
+    previous = _InterlockedExchange64(&registered, 1);
+#else
+    previous = __atomic_exchange_n(&registered, 1, __ATOMIC_SEQ_CST);
+#endif
+    if (previous == 0) {
         atexit(iron_alloc_report);
     }
 }
@@ -50,8 +76,8 @@ void* iron_alloc(size_t size) {
     }
     header->size = size;
     header->magic = IRON_ALLOC_MAGIC;
-    g_live_allocs++;
-    g_live_bytes += size;
+    iron_live_add(&g_live_allocs, 1);
+    iron_live_add(&g_live_bytes, (long long)size);
     iron_alloc_register();
     return (void*)(header + 1);
 }
@@ -67,7 +93,7 @@ void* iron_realloc(void* ptr, size_t size) {
     if (old_header->magic != IRON_ALLOC_MAGIC) {
         iron_panic(iron_str_cstr("invalid realloc pointer"));
     }
-    g_live_bytes -= old_header->size;
+    iron_live_add(&g_live_bytes, -(long long)old_header->size);
     IronAllocHeader* header =
         (IronAllocHeader*)realloc(old_header, sizeof(IronAllocHeader) + size);
     if (header == NULL) {
@@ -75,7 +101,7 @@ void* iron_realloc(void* ptr, size_t size) {
     }
     header->size = size;
     header->magic = IRON_ALLOC_MAGIC;
-    g_live_bytes += size;
+    iron_live_add(&g_live_bytes, (long long)size);
     return (void*)(header + 1);
 }
 
@@ -88,8 +114,8 @@ void iron_free(void* ptr) {
         iron_panic(iron_str_cstr("double free or invalid free"));
     }
     header->magic = 0;
-    g_live_allocs--;
-    g_live_bytes -= header->size;
+    iron_live_add(&g_live_allocs, -1);
+    iron_live_add(&g_live_bytes, -(long long)header->size);
     free(header);
 }
 
