@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [master, main]
-    tags: ["v*"]
+    tags: ["*"]
   pull_request:
   workflow_dispatch:
 
@@ -118,33 +118,84 @@ jobs:
 
   release:
     name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine release metadata
+        id: meta
+        run: |
+          SKIP=false
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            IS_TAG=true
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE=true
+            else
+              PRERELEASE=false
+            fi
+          else
+            IS_TAG=false
+            PRERELEASE=true
+            if git tag --points-at HEAD | grep -v -- '-' | grep -q .; then
+              echo "Commit is already on a release tag; skipping prerelease publication."
+              SKIP=true
+              TAG=""
+            else
+              VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' compiler/Cargo.toml | head -n 1)
+              if [[ -z "$VERSION" ]]; then
+                VERSION="0.0.0"
+              fi
+              TAG="v${VERSION}-pre.${GITHUB_SHA::7}"
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG (prerelease=$PRERELEASE, skip=$SKIP)"
       - name: Download artifacts
+        if: steps.meta.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           path: dist
       - name: Collect release assets
+        if: steps.meta.outputs.skip != 'true'
         run: |
           mkdir -p release-assets
           find dist -type f -exec cp {} release-assets/ \;
           cp ironup.sh ironup.ps1 release-assets/
           ls -la release-assets
       - name: Create or update release
+        if: steps.meta.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          IS_TAG: ${{ steps.meta.outputs.is_tag }}
         run: |
           FILES=$(find release-assets -maxdepth 1 -type f | sort | tr '\n' ' ')
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
-            gh release edit "$TAG" --latest
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --prerelease
+            else
+              gh release edit "$TAG" --latest
+            fi
           else
-            gh release create "$TAG" $FILES --title "Iron $TAG" --generate-notes --latest
+            if [[ "$PRERELEASE" == "true" ]]; then
+              if [[ "$IS_TAG" == "true" ]]; then
+                gh release create "$TAG" $FILES --title "Iron $TAG (prerelease)" --generate-notes --prerelease
+              else
+                gh release create "$TAG" $FILES --title "Iron $TAG (prerelease)" --generate-notes --prerelease --target "$GITHUB_SHA"
+              fi
+            else
+              gh release create "$TAG" $FILES --title "Iron $TAG" --generate-notes --latest
+            fi
           fi

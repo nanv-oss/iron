@@ -1,6 +1,9 @@
 /* Platform services used by the Iron standard library. */
 
 #if !defined(_WIN32)
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #define _POSIX_C_SOURCE 200809L
 #endif
 

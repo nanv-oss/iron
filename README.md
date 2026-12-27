@@ -24,9 +24,10 @@ Windows (PowerShell):
 Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/nanv-oss/iron/master/ironup.ps1 | Select-Object -ExpandProperty Content | Invoke-Expression
 ```
 
-`ironup` downloads the latest GitHub release and installs `ironc`, `ironlint`, `ironfmt`,
-`ironlsp` and `ferrite` into `~/.iron/bin` on Linux or
-`%LOCALAPPDATA%\Programs\Iron\bin` on Windows, then adds that directory to `PATH`. The Iron
+`ironup` shows a menu to install/update or uninstall Iron and Ferrite. Installing or updating
+lets you choose the latest stable release or the latest prerelease, then installs `ironc`,
+`ironlint`, `ironfmt`, `ironlsp` and `ferrite` into `~/.iron/bin` on Linux or
+`%LOCALAPPDATA%\Programs\Iron\bin` on Windows and adds that directory to `PATH`. The Iron
 runtime is installed alongside it under `runtime/`. Set `IRON_INSTALL_DIR` to choose a
 different install prefix or `IRON_VERSION` to install a specific release tag.
 
