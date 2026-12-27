@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -664,6 +665,224 @@ void iron_time_sleep_millis(uint64_t ms) {
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000);
     nanosleep(&ts, NULL);
+#endif
+}
+
+static char* iron_plain_copy(const char* text) {
+    size_t len = strlen(text);
+    char* out = (char*)malloc(len + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, text, len + 1);
+    return out;
+}
+
+static char** iron_process_argv(const char* program, const char* joined, int* out_argc) {
+    size_t count = 1;
+    if (joined != NULL && joined[0] != '\0') {
+        count++;
+        const char* p = joined;
+        while (*p != '\0') {
+            if (*p == '\x1f') {
+                count++;
+            }
+            p++;
+        }
+    }
+    char** argv = (char**)malloc((count + 1) * sizeof(char*));
+    if (argv == NULL) {
+        return NULL;
+    }
+    argv[0] = iron_plain_copy(program);
+    size_t index = 1;
+    if (joined != NULL && joined[0] != '\0') {
+        const char* start = joined;
+        const char* p = joined;
+        while (true) {
+            if (*p == '\x1f' || *p == '\0') {
+                size_t len = (size_t)(p - start);
+                char* item = (char*)malloc(len + 1);
+                if (item == NULL) {
+                    break;
+                }
+                memcpy(item, start, len);
+                item[len] = '\0';
+                argv[index++] = item;
+                if (*p == '\0') {
+                    break;
+                }
+                start = p + 1;
+            }
+            p++;
+        }
+    }
+    argv[index] = NULL;
+    if (out_argc != NULL) {
+        *out_argc = (int)index;
+    }
+    return argv;
+}
+
+static void iron_process_free_argv(char** argv, int argc) {
+    if (argv == NULL) {
+        return;
+    }
+    for (int i = 0; i < argc; i++) {
+        free(argv[i]);
+    }
+    free(argv);
+}
+
+#if defined(_WIN32)
+static void iron_cmd_append(char** buf, size_t* len, size_t* cap, char ch) {
+    if (*len + 2 > *cap) {
+        size_t next = *cap == 0 ? 64 : *cap * 2;
+        while (*len + 2 > next) {
+            next *= 2;
+        }
+        char* grown = (char*)realloc(*buf, next);
+        if (grown == NULL) {
+            return;
+        }
+        *buf = grown;
+        *cap = next;
+    }
+    (*buf)[(*len)++] = ch;
+    (*buf)[*len] = '\0';
+}
+
+static void iron_cmd_append_text(char** buf, size_t* len, size_t* cap, const char* text) {
+    while (*text != '\0') {
+        iron_cmd_append(buf, len, cap, *text);
+        text++;
+    }
+}
+
+static void iron_cmd_append_arg(char** buf, size_t* len, size_t* cap, const char* arg) {
+    bool needs_quotes = *arg == '\0';
+    for (const char* p = arg; *p != '\0'; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"') {
+            needs_quotes = true;
+            break;
+        }
+    }
+    if (!needs_quotes) {
+        iron_cmd_append_text(buf, len, cap, arg);
+        return;
+    }
+    iron_cmd_append(buf, len, cap, '"');
+    const char* p = arg;
+    while (*p != '\0') {
+        size_t backslashes = 0;
+        while (*p == '\\') {
+            backslashes++;
+            p++;
+        }
+        if (*p == '"') {
+            for (size_t i = 0; i < backslashes * 2 + 1; i++) {
+                iron_cmd_append(buf, len, cap, '\\');
+            }
+            iron_cmd_append(buf, len, cap, '"');
+            p++;
+        } else if (*p == '\0') {
+            for (size_t i = 0; i < backslashes * 2; i++) {
+                iron_cmd_append(buf, len, cap, '\\');
+            }
+        } else {
+            for (size_t i = 0; i < backslashes; i++) {
+                iron_cmd_append(buf, len, cap, '\\');
+            }
+            iron_cmd_append(buf, len, cap, *p);
+            p++;
+        }
+    }
+    iron_cmd_append(buf, len, cap, '"');
+}
+#endif
+
+int iron_process_run(const char* program, const char* args, const char* cwd) {
+    if (program == NULL || program[0] == '\0') {
+        return -1;
+    }
+    fflush(NULL);
+    int argc = 0;
+    char** argv = iron_process_argv(program, args, &argc);
+    if (argv == NULL) {
+        return -1;
+    }
+#if defined(_WIN32)
+    char* command_line = NULL;
+    size_t cmd_len = 0;
+    size_t cmd_cap = 0;
+    for (int i = 0; i < argc; i++) {
+        if (i > 0) {
+            iron_cmd_append(&command_line, &cmd_len, &cmd_cap, ' ');
+        }
+        iron_cmd_append_arg(&command_line, &cmd_len, &cmd_cap, argv[i]);
+    }
+    if (command_line == NULL) {
+        command_line = iron_plain_copy("");
+    }
+    const char* work_dir = (cwd != NULL && cwd[0] != '\0') ? cwd : NULL;
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    ZeroMemory(&startup, sizeof(startup));
+    ZeroMemory(&process, sizeof(process));
+    startup.cb = sizeof(startup);
+    BOOL ok = CreateProcessA(
+        NULL,
+        command_line,
+        NULL,
+        NULL,
+        FALSE,
+        0,
+        NULL,
+        work_dir,
+        &startup,
+        &process
+    );
+    free(command_line);
+    if (!ok) {
+        iron_process_free_argv(argv, argc);
+        return -1;
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    iron_process_free_argv(argv, argc);
+    return (int)exit_code;
+#else
+    const char* work_dir = (cwd != NULL && cwd[0] != '\0') ? cwd : NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        iron_process_free_argv(argv, argc);
+        return -1;
+    }
+    if (pid == 0) {
+        if (work_dir != NULL && chdir(work_dir) != 0) {
+            _exit(127);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            iron_process_free_argv(argv, argc);
+            return -1;
+        }
+    }
+    iron_process_free_argv(argv, argc);
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
 #endif
 }
 

@@ -1,0 +1,74 @@
+//! Project creation and placeholder commands.
+
+use std::fs;
+
+use crate::config;
+use crate::util;
+
+const HELLO_SOURCE: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
+
+/// Create `ferrite.json`, `src/root.fe` and the project directory.
+pub fn init_project(path_arg: &str) -> Result<i32, String> {
+    let cwd = fs::current_dir()?;
+    let chosen = if path_arg.len() > 0 {
+        util::expand_home(path_arg)
+    } else {
+        cwd.as_str().to_string()
+    };
+    let target_dir = util::resolve_path(cwd.as_str(), chosen.as_str());
+    if fs::exists(target_dir.as_str()) && !fs::is_dir(target_dir.as_str()) {
+        return Result::Err(format!(
+            "`{}` exists and is not a directory", target_dir.as_str()
+        ));
+    }
+    let manifest_path = fs::join(target_dir.as_str(), "ferrite.json");
+    if fs::exists(manifest_path.as_str()) {
+        return Result::Err(format!(
+            "`{}` already exists; this directory is already a Ferrite project",
+            manifest_path.as_str()
+        ));
+    }
+    let src_dir = fs::join(target_dir.as_str(), "src");
+    let root_path = fs::join(src_dir.as_str(), "root.fe");
+    if fs::exists(root_path.as_str()) {
+        return Result::Err(format!(
+            "`{}` already exists; refusing to overwrite it", root_path.as_str()
+        ));
+    }
+
+    when fs::create_dir_all(target_dir.as_str()) {
+        Result::Ok(_) => {}
+        Result::Err(error) => {
+            return Result::Err(format!(
+                "could not create `{}`: {}", target_dir.as_str(), error
+            ));
+        }
+    }
+    when fs::create_dir_all(src_dir.as_str()) {
+        Result::Ok(_) => {}
+        Result::Err(error) => {
+            return Result::Err(format!(
+                "could not create `{}`: {}", src_dir.as_str(), error
+            ));
+        }
+    }
+
+    let project_name = util::base_name(target_dir.as_str());
+    let manifest = config::manifest_template(project_name.as_str(), "main");
+    util::write_file(manifest_path.as_str(), manifest.as_str())?;
+    util::write_file(root_path.as_str(), HELLO_SOURCE)?;
+    println!(
+        "Initialized Ferrite project `{}` in {}",
+        project_name.as_str(),
+        target_dir.as_str()
+    );
+    println!("  Created ferrite.json");
+    println!("  Created src/root.fe");
+    Result::Ok(0)
+}
+
+/// Placeholder for package publishing.
+pub fn publish_project() -> Result<i32, String> {
+    eprintln!("error: `ferrite publish` is not implemented yet");
+    Result::Ok(1)
+}

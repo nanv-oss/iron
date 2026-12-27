@@ -1,0 +1,131 @@
+//! Ferrite: a portable, cargo-inspired build system for Iron.
+
+mod util;
+mod config;
+mod build;
+mod commands;
+
+use std::cli;
+use std::cli::{Command, ParseOutcome};
+use std::fs;
+use std::process;
+
+fn dispatch_command(matched: cli::Matches) -> Result<i32, String> {
+    let sub = matched.subcommand().to_string();
+    if sub.as_str() == "init" {
+        let path = matched.sub_positional_or("path", "");
+        return commands::init_project(path.as_str());
+    }
+    if sub.as_str() == "publish" {
+        return commands::publish_project();
+    }
+    if sub.len() == 0 {
+        eprintln!("error: no command given (try `ferrite --help`)");
+        return Result::Ok(2);
+    }
+
+    let cwd = fs::current_dir()?;
+    let project_root = util::find_project_root(cwd.as_str()).ok_or(format!(
+        "could not find ferrite.json in `{}` or any parent directory (run `ferrite init` first)",
+        cwd.as_str()
+    ))?;
+    let config = config::load_config(project_root.as_str())?;
+    let target = matched.sub_value_or("target", "");
+    let release = matched.sub_flag("release") && !matched.sub_flag("debug");
+    let verbose = matched.flag("verbose") || matched.sub_flag("verbose");
+
+    if sub.as_str() == "build" {
+        return build::build_project(&config, target.as_str(), release, verbose);
+    }
+    if sub.as_str() == "run" {
+        let run_args = matched.sub_positional_all("args");
+        return build::run_project(
+            &config,
+            target.as_str(),
+            release,
+            verbose,
+            run_args.as_slice(),
+        );
+    }
+    if sub.as_str() == "test" {
+        return build::test_project(&config, target.as_str(), release, verbose);
+    }
+    Result::Err(format!("unknown command `{}`", sub.as_str()))
+}
+
+fn run_cli() -> Result<i32, String> {
+    let init_cmd = Command::new("init")
+        .about("Create a new Ferrite project (ferrite.json, src/root.fe)")
+        .positional("path", false, "Directory to initialize (default: current directory)");
+
+    let build_cmd = Command::new("build")
+        .about("Build a target")
+        .flag("release", "r", "Build with optimizations")
+        .flag("debug", "", "Build without optimizations (default)")
+        .flag("verbose", "v", "Show compiler diagnostics")
+        .option("target", "t", "", "Target to build (default: primary target)");
+
+    let run_cmd = Command::new("run")
+        .about("Build and run a target")
+        .flag("release", "r", "Build with optimizations")
+        .flag("debug", "", "Build without optimizations (default)")
+        .flag("verbose", "v", "Show compiler diagnostics")
+        .option("target", "t", "", "Target to run (default: primary target)")
+        .variadic_positional("args", "Arguments passed to the program");
+
+    let test_cmd = Command::new("test")
+        .about("Build and run tests for a target")
+        .flag("release", "r", "Build with optimizations")
+        .flag("debug", "", "Build without optimizations (default)")
+        .flag("verbose", "v", "Show compiler diagnostics")
+        .option("target", "t", "", "Target to test (default: primary target)");
+
+    let publish_cmd = Command::new("publish")
+        .about("Publish a package (not implemented yet)")
+        .option("target", "t", "", "Target to publish (default: primary target)");
+
+    let router = Command::new("ferrite")
+        .about("Ferrite - portable build system for Iron")
+        .version("0.1.0")
+        .flag("verbose", "v", "Verbose output")
+        .subcommand(init_cmd)
+        .subcommand(build_cmd)
+        .subcommand(run_cmd)
+        .subcommand(test_cmd)
+        .subcommand(publish_cmd);
+
+    when router.parse_env() {
+        Result::Ok(ParseOutcome::Parsed(matches)) => {
+            return dispatch_command(matches);
+        }
+        Result::Ok(ParseOutcome::Help(text)) => {
+            println!("{}", text);
+            return Result::Ok(0);
+        }
+        Result::Ok(ParseOutcome::Version(text)) => {
+            println!("{}", text);
+            return Result::Ok(0);
+        }
+        Result::Err(message) => {
+            eprintln!("error: {}", message);
+            eprintln!("{}", router.usage());
+            return Result::Ok(2);
+        }
+        Result::Ok(_) => {}
+    }
+    Result::Ok(2)
+}
+
+fn main() {
+    when run_cli() {
+        Result::Ok(code) => {
+            if code != 0 {
+                process::exit(code);
+            }
+        }
+        Result::Err(message) => {
+            eprintln!("error: {}", message);
+            process::exit(1);
+        }
+    }
+}

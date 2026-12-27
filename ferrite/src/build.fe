@@ -1,0 +1,513 @@
+//! Target planning and compiler invocation.
+
+use std::env;
+use std::fs;
+use std::process;
+
+use crate::config;
+use crate::util;
+
+fn vec_has(items: &mut Vec<String>, value: &str) -> bool {
+    let mut i: usize = 0;
+    while i < items.len() {
+        if (*items)[i].as_str() == value {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_unique(items: &mut Vec<String>, value: &str) {
+    if !vec_has(items, value) {
+        items.push(value.to_string());
+    }
+}
+
+fn mode_name(release: bool) -> String {
+    if release {
+        return String::from("release");
+    }
+    String::from("debug")
+}
+
+fn is_macos() -> bool {
+    when env::var("OSTYPE") {
+        Option::Some(value) => return value.to_lowercase().contains("darwin"),
+        Option::None => {}
+    }
+    false
+}
+
+fn library_file_name(name: &str, kind: &str) -> String {
+    if kind == "shared" {
+        if util::is_windows() {
+            return format!("{}.dll", name);
+        }
+        if is_macos() {
+            return format!("lib{}.dylib", name);
+        }
+        return format!("lib{}.so", name);
+    }
+    if util::is_windows() {
+        return format!("{}.lib", name);
+    }
+    format!("lib{}.a", name)
+}
+
+/// Chosen target name: the requested target, or the manifest's primary target.
+pub fn selected_target(config: &config::Config, requested: &str) -> String {
+    if requested.len() > 0 {
+        return requested.to_string();
+    }
+    config.primary.clone()
+}
+
+/// Resolve a target's output artifact path.
+pub fn output_path(
+    config: &config::Config,
+    target_name: &str,
+    mode: &str,
+) -> Result<String, String> {
+    let index = config.target_index(target_name);
+    if index < 0 {
+        return Result::Err(format!("unknown target `{}`", target_name));
+    }
+    let target = &config.targets[index as usize];
+    let root = config.project_root.as_str();
+    if target.output.len() > 0 {
+        return Result::Ok(util::resolve_path(root, target.output.as_str()));
+    }
+    let mut dir_rel = fs::join("target", mode);
+    let out_dir = util::resolve_path(root, dir_rel.as_str());
+    let file_name = if target.kind.as_str() == "lib" {
+        library_file_name(target.name.as_str(), target.library.as_str())
+    } else {
+        format!("{}{}", target.name.as_str(), util::exe_suffix().as_str())
+    };
+    Result::Ok(fs::join(out_dir.as_str(), file_name.as_str()))
+}
+
+/// Path used for the test-runner executable of a target.
+pub fn test_output_path(
+    config: &config::Config,
+    target_name: &str,
+    mode: &str,
+) -> Result<String, String> {
+    let index = config.target_index(target_name);
+    if index < 0 {
+        return Result::Err(format!("unknown target `{}`", target_name));
+    }
+    let target = &config.targets[index as usize];
+    let out_dir_rel = fs::join("target", mode);
+    let out_dir = util::resolve_path(config.project_root.as_str(), out_dir_rel.as_str());
+    let file_name = format!("{}-test{}", target.name.as_str(), util::exe_suffix().as_str());
+    Result::Ok(fs::join(out_dir.as_str(), file_name.as_str()))
+}
+
+fn visit_target(
+    config: &config::Config,
+    name: &str,
+    stack: &mut Vec<String>,
+    order: &mut Vec<String>,
+) -> Result<(), String> {
+    let index = config.target_index(name);
+    if index < 0 {
+        return Result::Err(format!("unknown target `{}`", name));
+    }
+    if vec_has(stack, name) {
+        return Result::Err(format!("dependency cycle involving target `{}`", name));
+    }
+    if vec_has(order, name) {
+        return Result::Ok(());
+    }
+    let target_index = index as usize;
+    stack.push(name.to_string());
+    let mut dep_index: usize = 0;
+    while dep_index < config.targets[target_index].deps.len() {
+        if !config.targets[target_index].deps[dep_index].is_package {
+            let dep_name = config.targets[target_index].deps[dep_index].name.clone();
+            visit_target(config, dep_name.as_str(), stack, order)?;
+        }
+        dep_index += 1;
+    }
+    let _ = stack.pop();
+    order.push(name.to_string());
+    Result::Ok(())
+}
+
+/// Topological build order for `target` (dependencies before dependents).
+pub fn build_order(config: &config::Config, target: &str) -> Result<Vec<String>, String> {
+    let mut stack: Vec<String> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    visit_target(config, target, &mut stack, &mut order)?;
+    Result::Ok(order)
+}
+
+fn collect_dep_info(
+    config: &config::Config,
+    target_name: &str,
+    mode: &str,
+    module_paths: &mut Vec<String>,
+    link_libs: &mut Vec<String>,
+    link_paths: &mut Vec<String>,
+    seen: &mut Vec<String>,
+) -> Result<(), String> {
+    let index_value = config.target_index(target_name);
+    if index_value < 0 {
+        return Result::Ok(());
+    }
+    let index = index_value as usize;
+    let mut dep_index: usize = 0;
+    while dep_index < config.targets[index].deps.len() {
+        let dep = &config.targets[index].deps[dep_index];
+        if !dep.is_package {
+            let dep_name = dep.name.clone();
+            if !vec_has(seen, dep_name.as_str()) {
+                seen.push(dep_name.clone());
+                let dep_index_value = config.target_index(dep_name.as_str());
+                if dep_index_value >= 0 {
+                    let di = dep_index_value as usize;
+                    let dep_root = util::resolve_path(
+                        config.project_root.as_str(),
+                        config.targets[di].root.as_str(),
+                    );
+                    if let Option::Some(parent) = fs::parent(dep_root.as_str()) {
+                        push_unique(module_paths, parent.as_str());
+                    }
+                    let mut m: usize = 0;
+                    while m < config.targets[di].module_paths.len() {
+                        let path = util::resolve_path(
+                            config.project_root.as_str(),
+                            config.targets[di].module_paths[m].as_str(),
+                        );
+                        push_unique(module_paths, path.as_str());
+                        m += 1;
+                    }
+                    if config.targets[di].kind.as_str() == "lib" {
+                        let dep_output = output_path(config, dep_name.as_str(), mode)?;
+                        if let Option::Some(parent) = fs::parent(dep_output.as_str()) {
+                            push_unique(link_paths, parent.as_str());
+                        }
+                        push_unique(link_libs, config.targets[di].name.as_str());
+                    }
+                    collect_dep_info(
+                        config,
+                        dep_name.as_str(),
+                        mode,
+                        module_paths,
+                        link_libs,
+                        link_paths,
+                        seen,
+                    )?;
+                }
+            }
+        }
+        dep_index += 1;
+    }
+    Result::Ok(())
+}
+
+/// Find the `ironc` compiler executable. `IRONC`/`IRON_COMPILER` override PATH.
+pub fn compiler_command() -> String {
+    let mut candidate = String::new();
+    when env::var("IRONC") {
+        Option::Some(value) => {
+            if value.len() > 0 {
+                candidate = value;
+            }
+        }
+        Option::None => {}
+    }
+    if candidate.len() == 0 {
+        when env::var("IRON_COMPILER") {
+            Option::Some(value) => {
+                if value.len() > 0 {
+                    candidate = value;
+                }
+            }
+            Option::None => {}
+        }
+    }
+    if candidate.len() == 0 {
+        return String::from("ironc");
+    }
+    if fs::is_absolute(candidate.as_str()) {
+        return candidate.clone();
+    }
+    let has_separator = candidate.contains("/") || candidate.contains("\\");
+    if has_separator || fs::exists(candidate.as_str()) {
+        when fs::current_dir() {
+            Result::Ok(cwd) => {
+                return util::resolve_path(cwd.as_str(), candidate.as_str());
+            }
+            Result::Err(_) => {}
+        }
+    }
+    candidate
+}
+
+fn package_warnings(config: &config::Config, target_name: &str) {
+    let index = config.target_index(target_name);
+    if index < 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < config.targets[index as usize].deps.len() {
+        let dep = &config.targets[index as usize].deps[i];
+        if dep.is_package {
+            eprintln!(
+                "warning: target `{}` depends on package `{} {}`; package dependencies are not implemented yet, skipping",
+                target_name,
+                dep.name.as_str(),
+                dep.version.as_str()
+            );
+        }
+        i += 1;
+    }
+}
+
+fn build_one(
+    config: &config::Config,
+    target_name: &str,
+    release: bool,
+    verbose: bool,
+    test_mode: bool,
+) -> Result<i32, String> {
+    let index_value = config.target_index(target_name);
+    if index_value < 0 {
+        return Result::Err(format!("unknown target `{}`", target_name));
+    }
+    let index = index_value as usize;
+    let target = &config.targets[index];
+    let mode = mode_name(release);
+    package_warnings(config, target_name);
+
+    let root_path = util::resolve_path(config.project_root.as_str(), target.root.as_str());
+    if !fs::is_file(root_path.as_str()) {
+        return Result::Err(format!(
+            "target `{}`: root file `{}` does not exist",
+            target_name, root_path.as_str()
+        ));
+    }
+
+    let output = if test_mode {
+        test_output_path(config, target_name, mode.as_str())?
+    } else {
+        output_path(config, target_name, mode.as_str())?
+    };
+    util::ensure_parent(output.as_str())?;
+
+    let mut args: Vec<String> = Vec::new();
+    if test_mode {
+        args.push(String::from("test"));
+    }
+    args.push(root_path.clone());
+    args.push(String::from("-o"));
+    args.push(output.clone());
+    if release {
+        args.push(String::from("--release"));
+    } else {
+        args.push(String::from("--debug"));
+    }
+    if !test_mode && target.kind.as_str() == "lib" {
+        args.push(String::from("--library"));
+        if target.library.as_str() == "shared" {
+            args.push(String::from("shared"));
+        } else {
+            args.push(String::from("static"));
+        }
+    }
+    if target.leak_check {
+        args.push(String::from("--leak-check"));
+    }
+    if verbose {
+        args.push(String::from("--verbose"));
+    }
+
+    let mut module_paths: Vec<String> = Vec::new();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_paths: Vec<String> = Vec::new();
+    let mut g: usize = 0;
+    while g < config.module_paths.len() {
+        let path = util::resolve_path(
+            config.project_root.as_str(),
+            config.module_paths[g].as_str(),
+        );
+        push_unique(&mut module_paths, path.as_str());
+        g += 1;
+    }
+    let mut m: usize = 0;
+    while m < target.module_paths.len() {
+        let path = util::resolve_path(
+            config.project_root.as_str(),
+            target.module_paths[m].as_str(),
+        );
+        push_unique(&mut module_paths, path.as_str());
+        m += 1;
+    }
+    let mut l: usize = 0;
+    while l < target.link_libs.len() {
+        push_unique(&mut link_libs, target.link_libs[l].as_str());
+        l += 1;
+    }
+    let mut lp: usize = 0;
+    while lp < target.link_paths.len() {
+        let path = util::resolve_path(
+            config.project_root.as_str(),
+            target.link_paths[lp].as_str(),
+        );
+        push_unique(&mut link_paths, path.as_str());
+        lp += 1;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    collect_dep_info(
+        config,
+        target_name,
+        mode.as_str(),
+        &mut module_paths,
+        &mut link_libs,
+        &mut link_paths,
+        &mut seen,
+    )?;
+
+    let mut mi: usize = 0;
+    while mi < module_paths.len() {
+        args.push(String::from("--module-path"));
+        args.push(module_paths[mi].clone());
+        mi += 1;
+    }
+    let mut li: usize = 0;
+    while li < link_libs.len() {
+        args.push(String::from("--link-lib"));
+        args.push(link_libs[li].clone());
+        li += 1;
+    }
+    let mut pi: usize = 0;
+    while pi < link_paths.len() {
+        args.push(String::from("--link-path"));
+        args.push(link_paths[pi].clone());
+        pi += 1;
+    }
+    let mut ca: usize = 0;
+    while ca < config.compiler_args.len() {
+        args.push(config.compiler_args[ca].clone());
+        ca += 1;
+    }
+    let mut ta: usize = 0;
+    while ta < target.compiler_args.len() {
+        args.push(target.compiler_args[ta].clone());
+        ta += 1;
+    }
+
+    let compiler = compiler_command();
+    println!(
+        "[ferrite] building target `{}` ({})",
+        target_name, mode.as_str()
+    );
+    if verbose {
+        print!("[ferrite] {} ", compiler.as_str());
+        let mut vi: usize = 0;
+        while vi < args.len() {
+            print!("{} ", args[vi].as_str());
+            vi += 1;
+        }
+        println!("");
+    }
+    let code = process::Command::new(compiler.as_str())
+        .args(args.as_slice())
+        .current_dir(config.project_root.as_str())
+        .run()?;
+    if code != 0 {
+        eprintln!(
+            "error: target `{}` failed with exit code {}", target_name, code
+        );
+    }
+    Result::Ok(code)
+}
+
+/// Build the selected target and all of its local target dependencies.
+pub fn build_project(
+    config: &config::Config,
+    requested_target: &str,
+    release: bool,
+    verbose: bool,
+) -> Result<i32, String> {
+    let target = selected_target(config, requested_target);
+    if config.target_index(target.as_str()) < 0 {
+        return Result::Err(format!("unknown target `{}`", target.as_str()));
+    }
+    let order = build_order(config, target.as_str())?;
+    let mut i: usize = 0;
+    while i < order.len() {
+        let code = build_one(config, order[i].as_str(), release, verbose, false)?;
+        if code != 0 {
+            return Result::Ok(code);
+        }
+        i += 1;
+    }
+    Result::Ok(0)
+}
+
+/// Build and execute the selected binary target.
+pub fn run_project(
+    config: &config::Config,
+    requested_target: &str,
+    release: bool,
+    verbose: bool,
+    run_args: &[String],
+) -> Result<i32, String> {
+    let target = selected_target(config, requested_target);
+    let index_value = config.target_index(target.as_str());
+    if index_value < 0 {
+        return Result::Err(format!("unknown target `{}`", target.as_str()));
+    }
+    if config.targets[index_value as usize].kind.as_str() == "lib" {
+        return Result::Err(format!("cannot run library target `{}`", target.as_str()));
+    }
+    let order = build_order(config, target.as_str())?;
+    let mut i: usize = 0;
+    while i < order.len() {
+        let code = build_one(config, order[i].as_str(), release, verbose, false)?;
+        if code != 0 {
+            return Result::Ok(code);
+        }
+        i += 1;
+    }
+    let mode = mode_name(release);
+    let output = output_path(config, target.as_str(), mode.as_str())?;
+    if !fs::is_file(output.as_str()) {
+        return Result::Err(format!(
+            "target `{}` did not produce executable `{}`", target.as_str(), output.as_str()
+        ));
+    }
+    let code = process::Command::new(output.as_str())
+        .args(run_args)
+        .current_dir(config.project_root.as_str())
+        .run()?;
+    Result::Ok(code)
+}
+
+/// Build the selected target in test mode (`ironc test`) and run its tests.
+pub fn test_project(
+    config: &config::Config,
+    requested_target: &str,
+    release: bool,
+    verbose: bool,
+) -> Result<i32, String> {
+    let target = selected_target(config, requested_target);
+    if config.target_index(target.as_str()) < 0 {
+        return Result::Err(format!("unknown target `{}`", target.as_str()));
+    }
+    let order = build_order(config, target.as_str())?;
+    let mut i: usize = 0;
+    while i < order.len() {
+        let is_selected = order[i].as_str() == target.as_str();
+        let code = build_one(config, order[i].as_str(), release, verbose, is_selected)?;
+        if code != 0 {
+            return Result::Ok(code);
+        }
+        i += 1;
+    }
+    Result::Ok(0)
+}

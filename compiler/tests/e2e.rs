@@ -4997,3 +4997,250 @@ fn build_directory_lives_in_working_directory_and_records_args() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn ferrite_binary() -> &'static Path {
+    static FERRITE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FERRITE.get_or_init(|| {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("compiler crate should live inside the repository")
+            .to_path_buf();
+        let root_fe = repo_root.join("ferrite").join("src").join("root.fe");
+        let tool_dir = std::env::temp_dir().join(format!(
+            "iron_e2e_ferrite_tool_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tool_dir);
+        std::fs::create_dir_all(&tool_dir).unwrap();
+        let exe_name = if cfg!(windows) { "ferrite.exe" } else { "ferrite" };
+        let exe = tool_dir.join(exe_name);
+        let output = Command::new(bin())
+            .arg(root_fe.to_str().unwrap())
+            .arg("-o")
+            .arg(exe.to_str().unwrap())
+            .current_dir(&repo_root)
+            .output()
+            .expect("failed to run ironc to build ferrite");
+        assert!(
+            output.status.success(),
+            "building ferrite failed\nstdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        exe
+    })
+}
+
+#[test]
+fn ferrite_init_build_run_and_test() {
+    if !c_compiler_available() {
+        eprintln!("skipping `ferrite_init_build_run_and_test`: no C compiler available");
+        return;
+    }
+    let ferrite = ferrite_binary();
+    let dir = project("ferrite_cli", &[]);
+    let app_dir = dir.join("hello app");
+    let init = Command::new(ferrite)
+        .arg("init")
+        .arg(app_dir.to_str().unwrap())
+        .output()
+        .expect("failed to run ferrite init");
+    assert!(
+        init.status.success(),
+        "init failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&init),
+        stderr(&init)
+    );
+    assert!(app_dir.join("ferrite.json").is_file());
+    assert!(app_dir.join("src").join("root.fe").is_file());
+
+    let run = Command::new(ferrite)
+        .arg("run")
+        .current_dir(&app_dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite run");
+    assert!(
+        run.status.success(),
+        "run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&run),
+        stderr(&run)
+    );
+    assert!(
+        stdout(&run).contains("Hello, world!"),
+        "run output did not include hello world:\n{}",
+        stdout(&run)
+    );
+    let exe_name = if cfg!(windows) { "main.exe" } else { "main" };
+    assert!(app_dir.join("target").join("debug").join(exe_name).is_file());
+
+    std::fs::write(
+        app_dir.join("src").join("root.fe"),
+        "fn main() {}\n\n@test\nfn addition() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
+    let test = Command::new(ferrite)
+        .arg("test")
+        .current_dir(&app_dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite test");
+    assert!(
+        test.status.success(),
+        "test failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&test),
+        stderr(&test)
+    );
+    assert!(
+        stdout(&test).contains("PASS") && stdout(&test).contains("1 passed"),
+        "unexpected test output:\n{}",
+        stdout(&test)
+    );
+
+    let publish = Command::new(ferrite)
+        .arg("publish")
+        .current_dir(&app_dir)
+        .output()
+        .expect("failed to run ferrite publish");
+    assert!(!publish.status.success());
+    assert!(
+        stderr(&publish).contains("not implemented"),
+        "unexpected publish error:\n{}",
+        stderr(&publish)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ferrite_targets_dependencies_and_cycles() {
+    if !c_compiler_available() {
+        eprintln!("skipping `ferrite_targets_dependencies_and_cycles`: no C compiler available");
+        return;
+    }
+    let ferrite = ferrite_binary();
+    let dir = project(
+        "ferrite_targets",
+        &[
+            (
+                "ferrite.json",
+                r#"{
+  "name": "targets",
+  "version": "0.1.0",
+  "primary": "app",
+  "dependencies": { "somepkg": "1.2.3" },
+  "targets": {
+    "mathlib": { "kind": "lib", "library": "static", "root": "src/lib.fe" },
+    "app": { "kind": "bin", "root": "src/root.fe", "dependencies": ["mathlib"] },
+    "alt": { "kind": "bin", "root": "src/alt.fe" }
+  }
+}"#,
+            ),
+            (
+                "src/lib.fe",
+                "pub extern \"C\" fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            ),
+            (
+                "src/root.fe",
+                "extern \"C\" {\n    fn add(a: i32, b: i32) -> i32;\n}\nfn main() { println!(\"sum={}\", add(3, 4)); }\n",
+            ),
+            ("src/alt.fe", "fn main() { println!(\"alt target\"); }\n"),
+        ],
+    );
+    let run = Command::new(ferrite)
+        .arg("run")
+        .current_dir(&dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite run");
+    assert!(
+        run.status.success(),
+        "dependent target failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&run),
+        stderr(&run)
+    );
+    assert!(
+        stdout(&run).contains("sum=7"),
+        "unexpected run output:\n{}",
+        stdout(&run)
+    );
+    let lib_name = if cfg!(windows) { "mathlib.lib" } else { "libmathlib.a" };
+    assert!(dir.join("target").join("debug").join(lib_name).is_file());
+    assert!(
+        stderr(&run).contains("somepkg 1.2.3"),
+        "expected package dependency warning, got:\n{}",
+        stderr(&run)
+    );
+
+    let release = Command::new(ferrite)
+        .args(["build", "--release", "--target", "alt"])
+        .current_dir(&dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite release build");
+    assert!(
+        release.status.success(),
+        "release build failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&release),
+        stderr(&release)
+    );
+    let alt_exe = if cfg!(windows) { "alt.exe" } else { "alt" };
+    let alt_path = dir.join("target").join("release").join(alt_exe);
+    assert!(alt_path.is_file());
+    let alt_run = Command::new(&alt_path)
+        .output()
+        .expect("failed to run release alt binary");
+    assert!(
+        alt_run.status.success() && stdout(&alt_run).contains("alt target"),
+        "alt binary failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&alt_run),
+        stderr(&alt_run)
+    );
+
+    let missing = Command::new(ferrite)
+        .args(["build", "--target", "missing"])
+        .current_dir(&dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite unknown target");
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("unknown target"),
+        "unexpected unknown-target error:\n{}",
+        stderr(&missing)
+    );
+
+    let cycle_dir = project(
+        "ferrite_cycle",
+        &[
+            (
+                "ferrite.json",
+                r#"{
+  "name": "cycle",
+  "version": "0.1.0",
+  "primary": "a",
+  "targets": [
+    { "name": "a", "root": "src/a.fe", "dependencies": ["b"] },
+    { "name": "b", "root": "src/b.fe", "dependencies": ["a"] }
+  ]
+}"#,
+            ),
+            ("src/a.fe", "fn main() {}\n"),
+            ("src/b.fe", "fn main() {}\n"),
+        ],
+    );
+    let cycle = Command::new(ferrite)
+        .arg("build")
+        .current_dir(&cycle_dir)
+        .env("IRONC", bin())
+        .output()
+        .expect("failed to run ferrite cycle build");
+    assert!(!cycle.status.success());
+    assert!(
+        stderr(&cycle).contains("cycle"),
+        "expected cycle error, got:\n{}",
+        stderr(&cycle)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cycle_dir);
+}

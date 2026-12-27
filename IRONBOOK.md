@@ -1502,7 +1502,7 @@ is imported into every module. Runnable examples for each module live in `exampl
 | `std::io` | `read_line() -> String` (reads stdin without the trailing newline) |
 | `std::env` | `args() -> Vec<String>`, `var(name: &str) -> Option<String>` |
 | `std::time` | `now_millis() -> i64` (Unix epoch ms), `sleep_millis(ms: u64)` |
-| `std::process` | `exit(code: i32)` |
+| `std::process` | `exit(code: i32)`, `Command` (`new`, `arg`, `args`, `current_dir`, `program`, `arguments`, `working_dir`, `run`, `status`), `run(program, arguments, cwd)`; executes child processes directly (no shell), inheriting stdin/stdout/stderr and returning the exit code |
 | `std::thread` | `thread::JoinHandle` (`join(&self)`), `spawn(f: fn()) -> JoinHandle` |
 | `std::json` | `Json` (`Null`, `Bool(bool)`, `Number(f64)`, `String(String)`, `Array(Vec<Json>)`, `Object(Vec<(String, Json)>)`), `parse(input) -> Result<Json, String>`, `stringify(value) -> String`; accessors `is_null`, `as_bool`, `as_f64`, `as_i64`, `as_str`, `as_array`, `as_object` and methods `parse`, `stringify`, `to_string` |
 | `std::marshal` | `CString` (`new`, `as_ptr`, `as_str`, `len`, `is_empty`, `to_string`, `into_string`, automatic `Drop`), `string_from_cstr`, `str_from_cstr`, `utf8_to_utf16(&str) -> Vec<u16>`, `utf16_to_utf8(&[u16]) -> Result<String, String>` |

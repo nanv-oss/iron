@@ -1,0 +1,10 @@
+/target
+build/
+dist/
+/ferrite
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tir

@@ -1,0 +1,186 @@
+//! Shared path, environment and filesystem helpers for Ferrite.
+
+use std::env;
+use std::fs;
+
+/// True when running on Windows.
+pub fn is_windows() -> bool {
+    when env::var("OS") {
+        Option::Some(value) => value.to_lowercase().contains("windows"),
+        Option::None => env::var("WINDIR").is_some() || env::var("ComSpec").is_some(),
+    }
+}
+
+/// Executable suffix for the host platform.
+pub fn exe_suffix() -> String {
+    if is_windows() {
+        return String::from(".exe");
+    }
+    String::new()
+}
+
+/// Join `path` onto `base` unless it is already absolute, then normalize.
+pub fn resolve_path(base: &str, path: &str) -> String {
+    if fs::is_absolute(path) {
+        return fs::normalize(path);
+    }
+    let joined = fs::join(base, path);
+    fs::normalize(joined.as_str())
+}
+
+fn env_nonempty(name: &str) -> String {
+    when env::var(name) {
+        Option::Some(value) => {
+            if value.len() > 0 {
+                return value;
+            }
+        }
+        Option::None => {}
+    }
+    String::new()
+}
+
+/// Expand a leading `~` or `~/` path component using `HOME`/`USERPROFILE`.
+pub fn expand_home(path: &str) -> String {
+    if path.len() == 0 || path.byte_at(0) != 126 {
+        return path.to_string();
+    }
+    let mut home = String::new();
+    if is_windows() {
+        home = env_nonempty("USERPROFILE");
+        if home.len() == 0 {
+            home = env_nonempty("HOME");
+        }
+    } else {
+        home = env_nonempty("HOME");
+        if home.len() == 0 {
+            home = env_nonempty("USERPROFILE");
+        }
+    }
+    if home.len() == 0 {
+        return path.to_string();
+    }
+    if path.len() == 1 {
+        return home.clone();
+    }
+    let sep = path.byte_at(1);
+    if sep != 47 && sep != 92 {
+        return path.to_string();
+    }
+    let mut start: usize = 1;
+    while start < path.len() {
+        let b = path.byte_at(start);
+        if b == 47 || b == 92 {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    if start >= path.len() {
+        return home.clone();
+    }
+    let rest = path.substring(start, path.len());
+    fs::join(home.as_str(), rest.as_str())
+}
+
+/// Last path component of a directory path, with a fallback name.
+pub fn base_name(path: &str) -> String {
+    let normalized = fs::normalize(path);
+    when fs::file_name(normalized.as_str()) {
+        Option::Some(name) => {
+            if name.len() > 0 {
+                return name;
+            }
+        }
+        Option::None => {}
+    }
+    String::from("ferrite_app")
+}
+
+/// Walk upward from `start` until a directory containing `ferrite.json` is found.
+pub fn find_project_root(start: &str) -> Option<String> {
+    let mut current = fs::normalize(start);
+    let mut guard: i32 = 0;
+    while guard < 256 {
+        let manifest = fs::join(current.as_str(), "ferrite.json");
+        if fs::is_file(manifest.as_str()) {
+            return Option::Some(current.clone());
+        }
+        let parent = fs::parent(current.as_str());
+        when parent {
+            Option::Some(value) => {
+                let next = fs::normalize(value.as_str());
+                if next.as_str() == current.as_str() {
+                    break;
+                }
+                current = next;
+            }
+            Option::None => break,
+        }
+        guard += 1;
+    }
+    Option::None
+}
+
+/// Escape a string for inclusion in JSON.
+pub fn json_escape(value: &str) -> String {
+    let mut out = String::new();
+    let len = value.len();
+    let mut i: usize = 0;
+    let mut chunk_start: usize = 0;
+    while i < len {
+        let b = value.byte_at(i);
+        let mut replacement = "";
+        if b == 34 {
+            replacement = "\\\"";
+        } else if b == 92 {
+            replacement = "\\\\";
+        } else if b == 10 {
+            replacement = "\\n";
+        } else if b == 13 {
+            replacement = "\\r";
+        } else if b == 9 {
+            replacement = "\\t";
+        }
+        if replacement.len() > 0 {
+            if i > chunk_start {
+                out.push_str(value.slice(chunk_start, i));
+            }
+            out.push_str(replacement);
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if chunk_start < len {
+        out.push_str(value.slice(chunk_start, len));
+    }
+    out
+}
+
+/// Create the parent directory of `path` if it has one.
+pub fn ensure_parent(path: &str) -> Result<(), String> {
+    when fs::parent(path) {
+        Option::Some(parent) => {
+            if parent.len() > 0 && !fs::is_dir(parent.as_str()) {
+                let created = fs::create_dir_all(parent.as_str());
+                if created.is_err() {
+                    return Result::Err(format!(
+                        "could not create directory `{}`", parent.as_str()
+                    ));
+                }
+            }
+        }
+        Option::None => {}
+    }
+    Result::Ok(())
+}
+
+/// Write a file, creating parent directories as needed.
+pub fn write_file(path: &str, contents: &str) -> Result<(), String> {
+    ensure_parent(path)?;
+    when fs::write(path, contents) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(err) => Result::Err(format!("could not write `{}`: {}", path, err)),
+    }
+}
+

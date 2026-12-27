@@ -1,3 +1,20 @@
+//! Process control and child process execution.
+//!
+//! ```iron
+//! use std::process::Command;
+//!
+//! let code = Command::new("ironc")
+//!     .arg("src/root.fe")
+//!     .current_dir(".")
+//!     .run()?;
+//! ```
+//!
+//! Child processes inherit the parent's standard input, output and error
+//! streams. `Command` passes arguments directly to the operating system (no
+//! shell parsing), and `current_dir` sets the child's working directory.
+
+use std::marshal;
+
 mod libc {
     extern "C" {
         fn exit(code: c_int);
@@ -8,7 +25,101 @@ mod libc {
     }
 }
 
+extern "C" {
+    fn iron_process_run(program: *const c_char, args: *const c_char, cwd: *const c_char) -> c_int;
+}
+
 /// Terminate the process with the given exit code.
 pub fn exit(code: i32) {
     libc::terminate(code);
+}
+
+/// A command to execute as a child process.
+pub struct Command {
+    program: String,
+    args: Vec<String>,
+    cwd: String,
+}
+
+extend Command {
+    /// Start defining a command for `program`.
+    ///
+    /// Bare names (for example `ironc`) are resolved through `PATH`.
+    pub fn new(program: &str) -> Command {
+        Command {
+            program: program.to_string(),
+            args: Vec::new(),
+            cwd: String::new(),
+        }
+    }
+
+    /// Append a single argument.
+    pub fn arg(mut self, argument: &str) -> Command {
+        self.args.push(argument.to_string());
+        self
+    }
+
+    /// Append several arguments in order.
+    pub fn args(mut self, arguments: &[String]) -> Command {
+        for argument in arguments {
+            self.args.push(argument.as_str().to_string());
+        }
+        self
+    }
+
+    /// Set the child process working directory.
+    ///
+    /// An empty string keeps the parent's current directory.
+    pub fn current_dir(mut self, directory: &str) -> Command {
+        self.cwd = directory.to_string();
+        self
+    }
+
+    /// Program name this command will execute.
+    pub fn program(&self) -> &str {
+        self.program.as_str()
+    }
+
+    /// Arguments configured for this command.
+    pub fn arguments(&self) -> &Vec<String> {
+        &self.args
+    }
+
+    /// Working directory configured for this command.
+    pub fn working_dir(&self) -> &str {
+        self.cwd.as_str()
+    }
+
+    /// Run the child process, wait for it and return its exit code.
+    pub fn run(&self) -> Result<i32, String> {
+        let program_c = marshal::CString::new(self.program.as_str())?;
+        let mut joined = String::new();
+        let mut i = 0;
+        while i < self.args.len() {
+            if i > 0 {
+                joined.push(31 as char);
+            }
+            joined.push_str(self.args[i].as_str());
+            i += 1;
+        }
+        let args_c = marshal::CString::new(joined.as_str())?;
+        let cwd_c = marshal::CString::new(self.cwd.as_str())?;
+        let code = unsafe {
+            iron_process_run(program_c.as_ptr(), args_c.as_ptr(), cwd_c.as_ptr())
+        };
+        if code < 0 {
+            return Result::Err(format!("failed to run process `{}`", self.program.as_str()));
+        }
+        Result::Ok(code as i32)
+    }
+
+    /// Alias for [`Command::run`].
+    pub fn status(&self) -> Result<i32, String> {
+        self.run()
+    }
+}
+
+/// Run `program` with `arguments` in `cwd` and return its exit code.
+pub fn run(program: &str, arguments: &[String], cwd: &str) -> Result<i32, String> {
+    Command::new(program).args(arguments).current_dir(cwd).run()
 }
