@@ -45,6 +45,7 @@ struct Options {
     output: Option<PathBuf>,
     emit_c: bool,
     emit_ir: bool,
+    emit_header: Option<PathBuf>,
     check_only: bool,
     run: bool,
     release: bool,
@@ -107,6 +108,32 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             }
             "--emit-c" => options.emit_c = true,
             "--emit-ir" => options.emit_ir = true,
+            "--emit-header" | "--header" => {
+                if let Some(value) = args.get(i + 1) {
+                    if !value.starts_with('-') {
+                        i += 1;
+                        options.emit_header = Some(PathBuf::from(value));
+                    } else {
+                        options.emit_header = Some(PathBuf::new());
+                    }
+                } else {
+                    options.emit_header = Some(PathBuf::new());
+                }
+            }
+            other if other.starts_with("--emit-header=") => {
+                let value = &other["--emit-header=".len()..];
+                if value.is_empty() {
+                    return Err("`--emit-header` requires a path".to_string());
+                }
+                options.emit_header = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--header=") => {
+                let value = &other["--header=".len()..];
+                if value.is_empty() {
+                    return Err("`--emit-header` requires a path".to_string());
+                }
+                options.emit_header = Some(PathBuf::from(value));
+            }
             "--emit-obj" => options.emit_obj = true,
             "--library" | "--lib" => {
                 i += 1;
@@ -214,6 +241,7 @@ fn print_usage() {
          \x20       --check           Validate the program without generating code\n\
          \x20       --emit-c          Keep and report the generated C file\n\
          \x20       --emit-ir         Write the typed IR to the build directory\n\
+         \x20       --emit-header [PATH] Write a C header for exported functions\n\
          \x20       --emit-obj        Compile to a relocatable object instead of an executable\n\
          \x20       --library <KIND>  Build a static or shared library instead of an executable\n\
          \x20       --run             Compile and run the executable\n\
@@ -898,6 +926,32 @@ fn build(options: Options) -> Result<i32, String> {
                 path.display()
             ));
         }
+    }
+
+    if let Some(header_opt) = &options.emit_header {
+        let header_path = if header_opt.as_os_str().is_empty() {
+            match &options.output {
+                Some(out) => out.with_extension("h"),
+                None => root_dir.join(format!("{}.h", stem)),
+            }
+        } else {
+            header_opt.clone()
+        };
+        if let Some(parent) = header_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("error: could not create header directory: {}", e))?;
+            }
+        }
+        let guard_stem = header_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(stem.as_str());
+        let header = codegen::generate_header(&program, guard_stem)
+            .map_err(|d| d.render_context())?;
+        fs::write(&header_path, header)
+            .map_err(|e| format!("error: could not write `{}`: {}", header_path.display(), e))?;
+        println!("Generated C header: {}", header_path.display());
     }
 
     if options.check_only {

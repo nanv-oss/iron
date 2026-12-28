@@ -2770,6 +2770,67 @@ extern "C" fn iron_add(a: c_int, b: c_int) -> c_int {
 }
 
 #[test]
+fn emit_header_generates_c_api_declarations() {
+    let dir = project(
+        "emit_header",
+        &[(
+            "root.fe",
+            r#"
+pub extern "C" fn exported_add(a: c_int, b: c_int) -> c_int {
+    a + b
+}
+
+extern "C" fn exported_scale(value: f64, factor: f32) -> f64 {
+    value * factor as f64
+}
+
+fn main() {}
+"#,
+        )],
+    );
+    let explicit = ironc(&dir, &["root.fe", "--check", "--emit-header", "api.h"]);
+    assert!(
+        explicit.status.success(),
+        "explicit header generation failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&explicit),
+        stderr(&explicit)
+    );
+    let header_path = dir.join("api.h");
+    let header = std::fs::read_to_string(&header_path).unwrap_or_default();
+    assert!(
+        header.contains("#ifndef IRON_API_H") && header.contains("#define IRON_API_H"),
+        "missing include guard:\n{}",
+        header
+    );
+    assert!(header.contains("#include \"ironrt.h\""), "{}", header);
+    assert!(
+        header.contains("int32_t exported_add(int32_t a, int32_t b);"),
+        "missing exported_add prototype:\n{}",
+        header
+    );
+    assert!(
+        header.contains("double exported_scale(double value, float factor);"),
+        "missing exported_scale prototype:\n{}",
+        header
+    );
+    assert!(header.contains("#ifdef __cplusplus"), "{}", header);
+
+    let automatic = ironc(&dir, &["root.fe", "--check", "--emit-header"]);
+    assert!(
+        automatic.status.success(),
+        "automatic header generation failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&automatic),
+        stderr(&automatic)
+    );
+    let auto_name = format!(
+        "{}.h",
+        dir.file_name().unwrap().to_string_lossy()
+    );
+    assert!(dir.join(auto_name).is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn user_defined_macros_are_hygienic() {
     expect_error(
         "macro_hygiene",

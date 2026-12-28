@@ -1459,7 +1459,20 @@ caller.exe
 The build still writes generated C under `build/<mode>/generated/` and reuses per-file IR and
 native artifacts incrementally.
 
-## 4.5 Linking native libraries
+## 4.5 Generated C headers
+
+`--emit-header [PATH]` writes a C header declaring exported `extern "C" fn` functions and
+the generated companion types reachable from their signatures:
+
+```bash
+ironc mathlib.fe --library static --emit-header mathlib.h
+```
+
+The header includes `"ironrt.h"`, standard integer/bool headers and C++ `extern "C"`
+guards. Without an explicit path, the header is written beside the output (or next to the
+root file when no output is set) using the build stem with a `.h` extension.
+
+## 4.6 Linking native libraries
 
 ```rust
 @link("user32")        // library attribute
@@ -1475,14 +1488,15 @@ ironc root.fe -l sqlite3 -L path/to/lib --run
 - `-L, --link-path <DIR>` adds a library search directory.
 - `@link("name")` attributes merge with `-l` flags.
 
-## 4.6 Limits
+## 4.7 Limits
 
 - Variadic C functions (`printf`-style) are supported for `extern` declarations, but extra
   variadic arguments must be `Copy` scalars or pointers; owning Iron values and formatted
   `&str` values are not passed through C varargs automatically (use `c"..."`).
 - C function-like macros are not callable from Iron; wrap in a C helper.
 - C structs/unions cannot be imported directly from headers; declare a layout-compatible Iron
-  struct and pass pointers. Generated C headers for exported APIs are not emitted yet.
+  struct and pass pointers. `--emit-header` generates headers for exported APIs, but C headers
+  cannot be parsed for imports.
 - `bool` maps to C `bool`; do not mix with C `int` booleans.
 - String ownership does not cross automatically (`IronStr`/`IronString` are runtime types).
   Use `c"..."` for constants and raw pointers for C-allocated buffers; `std::marshal` provides
@@ -1748,6 +1762,7 @@ ironc --lsp
 | `--debug` | Unoptimized build with debug info (default) |
 | `--emit-c` | Print the path of the generated C file |
 | `--emit-ir` | Write the optimized typed IR (`build/<mode>/generated/<stem>.tir`) |
+| `--emit-header [PATH]` | Write a C header for exported `extern "C"` functions and companion types |
 | `--emit-obj` | Compile only generated C to a relocatable object (no `main`, no runtime) |
 | `--library <KIND>` / `--lib <KIND>` | Build a `static` or `shared` library (no `main`; runtime included; Windows shared also installs an import `.lib`) |
 | `--leak-check` | Build runtime with allocation tracking (including `std::mem` blocks); report leaks and invalid/double frees at exit |
@@ -2534,7 +2549,8 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 
 1. Unwinding destructors on panic (currently abort-on-panic by design).
 2. Richer closure capture modes (by-reference captures) and cooperative async scheduling.
-3. Generated C headers for exported APIs and richer C interop helpers.
+3. Richer C interop helpers (importing C headers, exported globals and additional type
+   bridges).
 4. Richer macro pattern syntax (nested repetition, item-position expansion), user-defined
    derive/procedural macros, formatter/AST reflow refinements and additional LSP features
    (incremental sync, code actions, call hierarchy).
