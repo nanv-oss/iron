@@ -2986,16 +2986,21 @@ macro_rules! let_sum {
     };
 }
 
+macro_rules! nested_sum {
+    ($($($x:expr),*);*) => { 0 $($(+ $x)*)* };
+}
+
 fn main() {
     println!("{}", add_all!());
     println!("{}", add_all!(1, 2, 3));
     println!("{}", add_some!(4, 5));
     println!("{}", count_semis!(a; b; c));
     println!("{}", let_sum!(x = 7, y = 8));
+    println!("{}", nested_sum!(1, 2; 3, 4));
 }
 "#,
         )],
-        &["0", "6", "9", "6", "15"],
+        &["0", "6", "9", "6", "15", "10"],
     );
 }
 

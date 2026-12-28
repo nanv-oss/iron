@@ -9235,7 +9235,7 @@ impl Checker {
         let mut expanded_expr: Option<Expr> = None;
         for rule in rules {
             if let Some(binds) = macro_match_rule(&rule.pattern, tokens) {
-                let template = macro_expand_template(&rule.template, &binds, None, rule.span)?;
+                let template = macro_expand_template(&rule.template, &binds, &[], rule.span)?;
                 let mut out_tokens = Vec::new();
                 macro_tree_to_tokens(&template, &mut out_tokens);
                 out_tokens.push(Token::new(TokenKind::Eof, span));
@@ -11441,10 +11441,10 @@ fn macro_match_repeat(
         let mut ok = true;
         for name in &declared {
             match iter_binds.get(name) {
-                Some(bound) if !bound.repeated => {
+                Some(bound) => {
                     next_acc.entry(name.clone()).or_default().push(bound.clone());
                 }
-                _ => {
+                None => {
                     ok = false;
                     break;
                 }
@@ -11470,10 +11470,43 @@ fn macro_match_repeat(
     None
 }
 
+fn macro_repeat_count(
+    binds: &HashMap<String, MacroBind>,
+    name: &str,
+    path: &[usize],
+) -> std::result::Result<Option<usize>, String> {
+    let Some(root) = binds.get(name) else {
+        return Ok(None);
+    };
+    if !root.repeated {
+        return Ok(None);
+    }
+    let mut current = root;
+    for idx in path {
+        if !current.repeated {
+            return Ok(None);
+        }
+        current = match current.iterations.get(*idx) {
+            Some(item) => item,
+            None => {
+                return Err(format!(
+                    "repeated metavariable `${}` index out of range",
+                    name
+                ))
+            }
+        };
+    }
+    if current.repeated {
+        Ok(Some(current.iterations.len()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn macro_expand_template(
     tree: &MacroTree,
     binds: &HashMap<String, MacroBind>,
-    iteration: Option<usize>,
+    path: &[usize],
     call_span: Span,
 ) -> Result<MacroTree> {
     match tree {
@@ -11487,18 +11520,18 @@ fn macro_expand_template(
                     macro_collect_template_metas(&rep.inner, &mut names);
                     let mut repeat_count: Option<usize> = None;
                     for name in &names {
-                        if let Some(bound) = binds.get(name) {
-                            if bound.repeated {
-                                if let Some(existing) = repeat_count {
-                                    if existing != bound.iterations.len() {
-                                        return Err(Diagnostic::error(
-                                            "repeated metavariables in the same template group have different lengths",
-                                            call_span,
-                                        ));
-                                    }
-                                } else {
-                                    repeat_count = Some(bound.iterations.len());
+                        let count = macro_repeat_count(binds, name, path)
+                            .map_err(|message| Diagnostic::error(message, call_span))?;
+                        if let Some(count) = count {
+                            if let Some(existing) = repeat_count {
+                                if existing != count {
+                                    return Err(Diagnostic::error(
+                                        "repeated metavariables in the same template group have different lengths",
+                                        call_span,
+                                    ));
                                 }
+                            } else {
+                                repeat_count = Some(count);
                             }
                         }
                     }
@@ -11517,13 +11550,15 @@ fn macro_expand_template(
                                 out.push(MacroTree::Token(sep.clone(), call_span));
                             }
                         }
+                        let mut next_path = path.to_vec();
+                        next_path.push(idx);
                         let group = MacroTree::Group(
                             *delim,
                             rep.inner.clone(),
                             call_span,
                         );
                         let expanded =
-                            macro_expand_template(&group, binds, Some(idx), call_span)?;
+                            macro_expand_template(&group, binds, &next_path, call_span)?;
                         if let MacroTree::Group(_, expanded_children, _) = expanded {
                             out.extend(expanded_children);
                         }
@@ -11536,34 +11571,35 @@ fn macro_expand_template(
                         children.get(i + 1)
                     {
                         if let Some(bound) = binds.get(name) {
-                            let selected = if bound.repeated {
-                                let idx = match iteration {
-                                    Some(value) => value,
-                                    None => {
-                                        return Err(Diagnostic::error(
-                                            format!(
-                                                "repeated metavariable `${}` used outside repetition",
-                                                name
-                                            ),
-                                            call_span,
-                                        ))
+                            let mut selected = bound;
+                            if bound.repeated {
+                                for idx in path {
+                                    if !selected.repeated {
+                                        break;
                                     }
-                                };
-                                match bound.iterations.get(idx) {
-                                    Some(item) => item,
-                                    None => {
-                                        return Err(Diagnostic::error(
-                                            format!(
-                                                "repeated metavariable `${}` index out of range",
-                                                name
-                                            ),
-                                            call_span,
-                                        ))
-                                    }
+                                    selected = match selected.iterations.get(*idx) {
+                                        Some(item) => item,
+                                        None => {
+                                            return Err(Diagnostic::error(
+                                                format!(
+                                                    "repeated metavariable `${}` index out of range",
+                                                    name
+                                                ),
+                                                call_span,
+                                            ))
+                                        }
+                                    };
                                 }
-                            } else {
-                                bound
-                            };
+                                if selected.repeated {
+                                    return Err(Diagnostic::error(
+                                        format!(
+                                            "repeated metavariable `${}` used outside repetition",
+                                            name
+                                        ),
+                                        call_span,
+                                    ));
+                                }
+                            }
                             if selected.kind == "expr" {
                                 out.push(MacroTree::Group(
                                     Delim::Paren,
@@ -11585,7 +11621,7 @@ fn macro_expand_template(
                 out.push(macro_expand_template(
                     &children[i],
                     binds,
-                    iteration,
+                    path,
                     call_span,
                 )?);
                 i += 1;

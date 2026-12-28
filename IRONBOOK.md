@@ -911,11 +911,11 @@ fn main() {
   `ident`, `expr`, `pat`, `path`, `ty`, `block`, `literal` and `tt`; `$name:expr`
   substitutions are wrapped in parentheses to preserve precedence when inserted into a
   template. A template may contain literal tokens, groups and metavariable substitutions.
-- Patterns support literal token matching, nested groups, metavariables, single-level
-  repetition (`$(...)*` / `$(...)+`, optionally with separators such as `$(...),*` or
-  `$(...);+`), and multiple rules. Repeated metavariables expand inside matching template
-  repetitions; placeholders are inserted between repeated template items. Nested repetitions
-  and item-position macro expansion are not yet supported.
+- Patterns support literal token matching, nested groups, metavariables, repetition
+  (`$(...)*` / `$(...)+`, optionally with separators such as `$(...),*` or `$(...);+`,
+  including nested repetitions), and multiple rules. Repeated metavariables expand inside
+  matching template repetitions; placeholders are inserted between repeated template items.
+  Item-position macro expansion is not yet supported.
 - Invocation uses `name!(...)`, `name![...]`, `name!{...}`, or a module-qualified path, and
   expands to an expression checked at the call site. Token-tree expansion is call-site
   resolved and is not hygienic for template-introduced local names; use the named-parameter
@@ -2540,11 +2540,11 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
    mode and no event loop, async tasks run on OS threads rather than a cooperative reactor,
    and regex matching is backtracking with a step budget.
 8. Named-parameter macros are expression-level and call-by-name; token-tree `macro_rules!`
-   supports literal/group/metavariable matching, single-level repetition (`$(...)*` /
-   `$(...)+` with optional separators), and multiple rules but not nested repetition or
-   item-position expansions, and token-tree expansion resolves template names at the call
-   site without full hygiene. Attribute macros and user procedural/derive macros are
-   unsupported; built-in `@derive` supports Debug, Clone, Default, PartialEq, Eq and Hash
+   supports literal/group/metavariable matching, nested repetition (`$(...)*` / `$(...)+`
+   with optional separators), and multiple rules but not item-position expansions, and
+   token-tree expansion resolves template names at the call site without full hygiene.
+   Attribute macros and user procedural/derive macros are unsupported; built-in `@derive`
+   supports Debug, Clone, Default, PartialEq, Eq and Hash
    with the field-type limits documented in Section 2.16. Recursive expansion is rejected and
    nesting is capped at 8 active expansions. Built-in/prelude `std` modules have no source
    file, so Go to Definition is unavailable for them.
@@ -2559,8 +2559,8 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 2. Richer closure capture modes (by-reference captures) and cooperative async scheduling.
 3. Richer C interop helpers (importing C headers, exported globals and additional type
    bridges).
-4. Richer macro pattern syntax (nested repetition, item-position expansion), user-defined
-   derive/procedural macros and formatter/AST reflow refinements.
+4. Item-position macro expansion, user-defined derive/procedural macros and formatter/AST
+   reflow refinements.
 5. TLS/HTTPS support for `std::http`, non-blocking/event-driven networking conveniences and
    additional standard-library protocols.
 
