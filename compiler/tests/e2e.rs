@@ -3477,6 +3477,87 @@ fn lsp_adapter_basic_protocol() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn lsp_incremental_sync_and_code_actions() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = project(
+        "lsp_incremental",
+        &[(
+            "root.fe",
+            "fn main() {\n    let mut x = 1;\n    let unused = 2;\n    println!(\"{}\", x);\n}\n",
+        )],
+    );
+    let root = dir.join("root.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let uri = format!("file:///{}", root.display().to_string().replace('\\', "/"));
+    let root_uri = format!("file:///{}", dir.display().to_string().replace('\\', "/"));
+    let messages = [
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":{},\"capabilities\":{{}}}}}}",
+            serde_json_quote(&root_uri)
+        ),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}".to_string(),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"iron\",\"version\":1,\"text\":{}}}}}}}",
+            serde_json_quote(&uri),
+            serde_json_quote(&text)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":5,\"character\":0}}}},\"context\":{{\"diagnostics\":[]}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{},\"version\":2}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":8}},\"end\":{{\"line\":1,\"character\":12}}}},\"text\":\"\"}},{{\"range\":{{\"start\":{{\"line\":2,\"character\":8}},\"end\":{{\"line\":2,\"character\":14}}}},\"text\":\"_unused\"}}]}}}}",
+            serde_json_quote(&uri)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeAction\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":5,\"character\":0}}}},\"context\":{{\"diagnostics\":[]}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}".to_string(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}".to_string(),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironlsp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ironlsp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for msg in &messages {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", msg.len(), msg).unwrap();
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stderr:\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        stdout.contains("\"change\":2"),
+        "missing incremental sync capability:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("Remove unnecessary `mut`"),
+        "missing unused_mut quick fix:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("Prefix unused binding with `_`")
+            && stdout.contains("_unused"),
+        "missing unused_variable quick fix:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"id\":3,\"result\":[]"),
+        "incremental edits did not clear diagnostics/actions:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn serde_json_quote(s: &str) -> String {
     ironc::json::quote(s)
 }

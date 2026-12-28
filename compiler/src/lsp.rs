@@ -167,12 +167,12 @@ impl Server {
                             if let Some(changes) =
                                 params.get("contentChanges").and_then(|v| v.as_array())
                             {
-                                if let Some(last) = changes.last() {
-                                    if let Some(text) = last.get("text").and_then(|v| v.as_str()) {
-                                        self.docs.insert(norm_key(&path), text.to_string());
-                                        self.publish_diagnostics(&path);
-                                    }
+                                let mut source = self.doc_text(&path);
+                                for change in changes {
+                                    source = apply_content_change(&source, change);
                                 }
+                                self.docs.insert(norm_key(&path), source);
+                                self.publish_diagnostics(&path);
                             }
                         }
                     }
@@ -226,6 +226,7 @@ impl Server {
             "textDocument/rename" => self.rename(params),
             "textDocument/semanticTokens/full" => self.semantic_tokens(params),
             "textDocument/formatting" => self.formatting(params),
+            "textDocument/codeAction" => self.code_action(params),
             "textDocument/documentSymbol" => self.document_symbols(params),
             "workspace/symbol" => self.workspace_symbols(params),
             other => Err((-32601, format!("method not found: {}", other))),
@@ -267,7 +268,7 @@ impl Server {
         );
         Ok(format!(
             "{{\"capabilities\":{{\
-             \"textDocumentSync\":1,\
+             \"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\
              \"hoverProvider\":true,\
              \"completionProvider\":{{\"triggerCharacters\":[\".\",\":\"]}},\
              \"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\
@@ -275,6 +276,7 @@ impl Server {
              \"referencesProvider\":true,\
              \"documentSymbolProvider\":true,\
              \"workspaceSymbolProvider\":true,\
+             \"codeActionProvider\":true,\
              \"renameProvider\":{{\"prepareProvider\":true}},\
              \"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":{},\"tokenModifiers\":[]}},\"full\":true}},\
              \"documentFormattingProvider\":true\
@@ -807,6 +809,97 @@ impl Server {
         ))
     }
 
+    fn code_action(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(path) = self.document_path(params) else {
+            return Ok("[]".into());
+        };
+        let source = self.doc_text(&path);
+        let resp = self.analyzer_request("analyze", &path, Vec::new())?;
+        let uri = path_to_uri(&path);
+        let selection = params.get("range").and_then(|r| {
+            let start = r.get("start")?;
+            let end = r.get("end")?;
+            Some((
+                (
+                    start.get("line").and_then(|v| v.as_u32()).unwrap_or(0),
+                    start.get("character").and_then(|v| v.as_u32()).unwrap_or(0),
+                ),
+                (
+                    end.get("line").and_then(|v| v.as_u32()).unwrap_or(0),
+                    end.get("character").and_then(|v| v.as_u32()).unwrap_or(0),
+                ),
+            ))
+        });
+        let mut actions: Vec<String> = Vec::new();
+        if let Some(diags) = resp.get("diagnostics").and_then(|v| v.as_array()) {
+            for d in diags {
+                let file = d.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                if norm_key(file) != norm_key(&path) {
+                    continue;
+                }
+                let start = analyzer_pos_to_lsp(&source, d.get("line"), d.get("column"));
+                let end = analyzer_pos_to_lsp(&source, d.get("endLine"), d.get("endColumn"));
+                if let Some((sel_start, sel_end)) = selection {
+                    if end < sel_start || start > sel_end {
+                        continue;
+                    }
+                }
+                let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                let message = d.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                let source_name = d.get("source").and_then(|v| v.as_str()).unwrap_or("ironlint");
+                let severity = match d.get("severity").and_then(|v| v.as_str()) {
+                    Some("warning") => 2,
+                    _ => 1,
+                };
+                let diag_json = format!(
+                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":{},\"code\":{},\"source\":{},\"message\":{}}}",
+                    start.0,
+                    start.1,
+                    end.0,
+                    end.1,
+                    severity,
+                    json::quote(code),
+                    json::quote(source_name),
+                    json::quote(message)
+                );
+                if code == "unused_mut" {
+                    let name_offset = lsp_to_byte_offset(&source, start.0, start.1);
+                    if let Some(mut_offset) = find_preceding_mut(&source, name_offset) {
+                        let mut_start = byte_offset_to_lsp_position(&source, mut_offset);
+                        actions.push(format!(
+                            "{{\"title\":\"Remove unnecessary `mut`\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{}],\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"\"}}]}}}}}}",
+                            diag_json,
+                            json::quote(&uri),
+                            mut_start.0,
+                            mut_start.1,
+                            start.0,
+                            start.1
+                        ));
+                    }
+                } else if code == "unused_variable" {
+                    let start_off = lsp_to_byte_offset(&source, start.0, start.1);
+                    let end_off = lsp_to_byte_offset(&source, end.0, end.1);
+                    if start_off < end_off && end_off <= source.len() && source.is_char_boundary(start_off) && source.is_char_boundary(end_off) {
+                        let name = &source[start_off..end_off];
+                        if !name.is_empty() && !name.starts_with('_') {
+                            actions.push(format!(
+                                "{{\"title\":\"Prefix unused binding with `_`\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{}],\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]}}}}}}",
+                                diag_json,
+                                json::quote(&uri),
+                                start.0,
+                                start.1,
+                                end.0,
+                                end.1,
+                                json::quote(&format!("_{}", name))
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(format!("[{}]", actions.join(",")))
+    }
+
     fn document_symbols(&self, params: &Json) -> Result<String, (i32, String)> {
         let Some(path) = self.document_path(params) else {
             return Ok("[]".into());
@@ -1000,6 +1093,118 @@ fn encode_uri_path(path: &str) -> String {
         }
     }
     out
+}
+
+fn apply_content_change(source: &str, change: &Json) -> String {
+    let text = change.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(range) = change.get("range") else {
+        return text.to_string();
+    };
+    let pos = |name: &str| -> (u32, u32) {
+        range
+            .get(name)
+            .and_then(|p| {
+                Some((
+                    p.get("line").and_then(|v| v.as_u32()).unwrap_or(0),
+                    p.get("character").and_then(|v| v.as_u32()).unwrap_or(0),
+                ))
+            })
+            .unwrap_or((0, 0))
+    };
+    let start_pos = pos("start");
+    let end_pos = pos("end");
+    let start = lsp_to_byte_offset(source, start_pos.0, start_pos.1);
+    let end = lsp_to_byte_offset(source, end_pos.0, end_pos.1);
+    if start <= end
+        && end <= source.len()
+        && source.is_char_boundary(start)
+        && source.is_char_boundary(end)
+    {
+        let mut out = String::with_capacity(source.len() + text.len());
+        out.push_str(&source[..start]);
+        out.push_str(text);
+        out.push_str(&source[end..]);
+        out
+    } else {
+        source.to_string()
+    }
+}
+
+fn lsp_to_byte_offset(source: &str, line: u32, character: u32) -> usize {
+    let bytes = source.as_bytes();
+    let mut current_line = 0u32;
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    while current_line < line {
+        if i >= bytes.len() {
+            return source.len();
+        }
+        if bytes[i] == b'\n' {
+            current_line += 1;
+            i += 1;
+            line_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let mut units = 0u32;
+    let mut idx = line_start;
+    for ch in source[line_start..].chars() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        if units >= character {
+            return idx;
+        }
+        let next = units + ch.len_utf16() as u32;
+        if next > character {
+            return idx;
+        }
+        units = next;
+        idx += ch.len_utf8();
+    }
+    idx
+}
+
+fn byte_offset_to_lsp_position(source: &str, target: usize) -> (u32, u32) {
+    let mut line = 0u32;
+    let mut character = 0u32;
+    let mut idx = 0usize;
+    for ch in source.chars() {
+        if idx >= target {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            character = 0;
+        } else if ch != '\r' {
+            character += ch.len_utf16() as u32;
+        }
+        idx += ch.len_utf8();
+    }
+    (line, character)
+}
+
+fn find_preceding_mut(source: &str, name_offset: usize) -> Option<usize> {
+    if name_offset > source.len() || !source.is_char_boundary(name_offset) {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut end = name_offset;
+    while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    if end < 3 || &source[end - 3..end] != "mut" {
+        return None;
+    }
+    let start = end - 3;
+    if start > 0 {
+        let before = bytes[start - 1];
+        if before.is_ascii_alphanumeric() || before == b'_' {
+            return None;
+        }
+    }
+    Some(start)
 }
 
 fn source_lines(source: &str) -> Vec<&str> {
