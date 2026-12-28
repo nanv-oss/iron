@@ -4833,6 +4833,67 @@ fn main() {
 }
 
 #[test]
+fn repr_packed_structs_follow_packed_layout() {
+    if !c_compiler_available() {
+        eprintln!("skipping `repr_packed_structs_follow_packed_layout`: no C compiler available");
+        return;
+    }
+    let dir = project(
+        "repr_packed",
+        &[(
+            "root.fe",
+            r#"@repr(packed)
+struct Packed {
+    a: u8,
+    b: u32,
+}
+
+struct Unpacked {
+    a: u8,
+    b: u32,
+}
+
+fn main() {
+    let p = Packed { a: 9, b: 7 };
+    let u = Unpacked { a: 9, b: 7 };
+    println!("{} {}", p.a, u.b);
+}
+"#,
+        )],
+    );
+    let output = ironc(&dir, &["root.fe", "--emit-c", "-o", "packed_probe"]);
+    assert!(
+        output.status.success(),
+        "packed repr build failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let generated = dir
+        .join("build")
+        .join("debug")
+        .join("generated")
+        .join("packed_probe__generated.c");
+    let c_source = std::fs::read_to_string(&generated).unwrap_or_default();
+    let packed_pos = c_source
+        .find("#pragma pack(push, 1)\nstruct Iron_Packed")
+        .unwrap_or_else(|| panic!("missing packed struct pragma:\n{}", c_source));
+    let pack_pop = c_source[packed_pos..]
+        .find("#pragma pack(pop)")
+        .unwrap_or(0);
+    assert!(pack_pop > 0, "missing matching pack pop:\n{}", c_source);
+    let unpacked_pos = c_source
+        .find("struct Iron_Unpacked {")
+        .unwrap_or(0);
+    assert!(unpacked_pos > 0, "missing unpacked struct:\n{}", c_source);
+    assert!(
+        !c_source.contains("#pragma pack(push, 1)\nstruct Iron_Unpacked"),
+        "unpacked struct should not use pack pragma:\n{}",
+        c_source
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn c_impl_attaches_and_compiles_c_files() {
     expect_run_leak_check(
         "c_impl_basic",

@@ -750,7 +750,7 @@ fn platform_entry() {}
 | `@impl("file.c")` | Attaches an external C source file to an `extern "C"` block; compiled and linked automatically (searched relative to the declaring Iron file, then relative to the root file) |
 | `@no_mangle` | Disables C name mangling; does not export the function (use `extern "C" fn` to export) |
 | `@derive(...)` | Generates built-in derive support (`Debug`, `Clone`, `Default`, `PartialEq`, `Eq`, `Hash`) |
-| `@repr(C)`, `@repr(packed)` | Parsed; structs already use C layout, packing is not implemented |
+| `@repr(C)`, `@repr(packed)` | Structs already use C layout; `@repr(packed)` emits byte-packed layout (`#pragma pack(push, 1)` / `pop`) in generated C and headers |
 | `@volatile` / `@keep` | Keeps a function, struct/enum or local binding alive through IR optimization passes |
 
 Unreferenced functions, structs/enums and pure local `let` bindings are removed from the

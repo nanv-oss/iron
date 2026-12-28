@@ -97,6 +97,7 @@ struct StructBase {
     name_span: Span,
     tuple: bool,
     volatile: bool,
+    packed: bool,
     vis: Visibility,
 }
 
@@ -185,6 +186,7 @@ struct StructDef {
     field_spans: Vec<Span>,
     tuple: bool,
     volatile: bool,
+    packed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -844,6 +846,7 @@ impl Checker {
                         name_span: decl.name.span,
                         tuple,
                         volatile: has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep"),
+                        packed: has_repr_packed(&item.attrs),
                         vis: item.vis,
                     },
                 );
@@ -1010,6 +1013,7 @@ impl Checker {
                         name_span: decl.name.span,
                         tuple: false,
                         volatile: has_attr(&item.attrs, "volatile") || has_attr(&item.attrs, "keep"),
+                        packed: has_repr_packed(&item.attrs),
                         vis: item.vis,
                     },
                 );
@@ -1474,6 +1478,7 @@ impl Checker {
                 field_spans: base.field_spans.clone(),
                 tuple: base.tuple,
                 volatile: base.volatile,
+                packed: base.packed,
             },
         );
         let subst: HashMap<String, Ty> = base.generics.iter().cloned().zip(args.iter().cloned()).collect();
@@ -10661,6 +10666,7 @@ impl Checker {
                     })
                     .collect(),
                 volatile: def.volatile,
+                packed: def.packed,
                 unit: self.unit_for_path(&def.base),
             });
         }
@@ -12117,6 +12123,19 @@ fn pattern_bound_names(pat: &Pat, out: &mut Vec<String>) {
 
 fn has_attr(attrs: &[Attr], name: &str) -> bool {
     attrs.iter().any(|a| a.name.last().map(|s| s.name == name).unwrap_or(false))
+}
+
+fn has_repr_packed(attrs: &[Attr]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.name.last().map(|s| s.name.as_str()) != Some("repr") {
+            return false;
+        }
+        attr.args.iter().any(|arg| match arg {
+            AttrArg::Ident(name) => name == "packed",
+            AttrArg::Str(name) => name == "packed",
+            _ => false,
+        })
+    })
 }
 
 fn is_place_expr(e: &TExpr) -> bool {

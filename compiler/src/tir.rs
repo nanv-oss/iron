@@ -63,6 +63,9 @@ pub struct TStruct {
     /// Kept even when unreferenced (`@volatile`).
     #[serde(default)]
     pub volatile: bool,
+    /// Packed with byte alignment (`@repr(packed)`).
+    #[serde(default)]
+    pub packed: bool,
     /// Source unit (file) this definition originated from.
     #[serde(default)]
     pub unit: String,

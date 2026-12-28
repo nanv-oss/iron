@@ -697,6 +697,9 @@ impl<'a> Codegen<'a> {
             TypeNode::Agg(name) => {
                 if let Some(s) = self.struct_map.get(name).copied() {
                     let cname = c_adt_name(name);
+                    if s.packed {
+                        let _ = writeln!(out, "#pragma pack(push, 1)");
+                    }
                     let _ = writeln!(out, "struct {} {{", cname);
                     if s.fields.is_empty() {
                         let _ = writeln!(out, "    uint8_t _dummy;");
@@ -704,7 +707,12 @@ impl<'a> Codegen<'a> {
                     for f in &s.fields {
                         let _ = writeln!(out, "    {} {};", self.c_ty(&f.ty), f.name);
                     }
-                    let _ = writeln!(out, "}};\n");
+                    if s.packed {
+                        let _ = writeln!(out, "}};");
+                        let _ = writeln!(out, "#pragma pack(pop)\n");
+                    } else {
+                        let _ = writeln!(out, "}};\n");
+                    }
                 } else if let Some(e) = self.enum_map.get(name).copied() {
                     let cname = c_adt_name(name);
                     let tag = format!("{}_Tag", cname);
