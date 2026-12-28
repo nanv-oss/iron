@@ -1134,18 +1134,55 @@ pub fn write_response(stream: &TcpStream, response: &Response) -> Result<(), Str
     stream.write(data.as_str())
 }
 
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String > {
+    let target = location.trim();
+    if target.len() == 0 {
+        return Result::Err(String::from("redirect response has an empty Location header"));
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Result::Ok(target.to_string());
+    }
+    let base = Url::parse(base_url)?;
+    let origin = format!("http://{}", base.host_header().as_str());
+    if target.starts_with("//") {
+        return Result::Ok(format!("http:{}", target));
+    }
+    if target.starts_with("/") {
+        return Result::Ok(format!("{}{}", origin.as_str(), target));
+    }
+    if target.starts_with("?") {
+        return Result::Ok(format!("{}{}{}", origin.as_str(), base.path.as_str(), target));
+    }
+    if target.starts_with("#") {
+        return Result::Ok(format!("{}{}", origin.as_str(), base.request_target().as_str()));
+    }
+    let base_path = base.path.as_str();
+    let slash = base_path.rfind("/");
+    let dir = if slash >= 0 {
+        base_path.substring(0, slash as usize + 1)
+    } else {
+        String::from("/")
+    };
+    Result::Ok(format!("{}{}{}", origin.as_str(), dir.as_str(), target))
+}
+
 /// HTTP/1.1 client with default headers and a timeout.
 pub struct Client {
     timeout_ms: u64,
     default_headers: Headers,
+    follow_redirects: bool,
+    max_redirects: usize,
 }
 
 extend Client {
-    /// Create a client with a 30 second timeout and no default headers.
+    /// Create a client with a 30 second timeout, no default headers and
+    /// automatic redirect following up to 5 hops.
     pub fn new() -> Client {
         Client {
             timeout_ms: 30000,
             default_headers: Headers::new(),
+            follow_redirects: true,
+            max_redirects: 5,
         }
     }
 
@@ -1155,14 +1192,25 @@ extend Client {
         self
     }
 
+    /// Enable or disable automatic redirect following.
+    pub fn with_follow_redirects(mut self, enabled: bool) -> Client {
+        self.follow_redirects = enabled;
+        self
+    }
+
+    /// Set the maximum number of redirects followed for one request.
+    pub fn with_max_redirects(mut self, max_redirects: usize) -> Client {
+        self.max_redirects = max_redirects;
+        self
+    }
+
     /// Add a default header sent on every request unless overridden.
     pub fn with_header(mut self, name: &str, value: &str) -> Client {
         self.default_headers.add(name, value);
         self
     }
 
-    /// Send a request and return the parsed response.
-    pub fn request(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String > {
+    fn send_once(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String > {
         let parsed = Url::parse(url)?;
         let mut stream = TcpStream::connect_timeout(parsed.socket_addr().as_str(), self.timeout_ms)?;
         stream.set_timeout_ms(self.timeout_ms)?;
@@ -1187,6 +1235,45 @@ extend Client {
         let wire = req.serialize();
         stream.write(wire.as_str())?;
         read_response(&mut stream, method)
+    }
+
+    /// Send a request and return the parsed response, following redirects
+    /// when enabled.
+    pub fn request(&self, method: Method, url: &str, headers: &Headers, body: &str) -> Result<Response, String > {
+        let mut current_method = method;
+        let mut current_url = url.to_string();
+        let mut current_body = body.to_string();
+        let mut redirects: usize = 0;
+        loop {
+            let response = self.send_once(current_method, current_url.as_str(), headers, current_body.as_str())?;
+            let status = response.status;
+            let should_follow = self.follow_redirects && response.is_redirect()
+                && (status == 301 || status == 302 || status == 303
+                    || status == 307 || status == 308);
+            let location = response.headers.get("Location");
+            if! should_follow || location.is_none() {
+                return Result::Ok(response);
+            }
+            if redirects >= self.max_redirects {
+                return Result::Err(format!("too many redirects (limit {})", self.max_redirects));
+            }
+            let location_value = when location {
+                Option::Some(value) => value,
+                Option::None => String::new(),
+            };
+            let next_url = resolve_redirect_url(current_url.as_str(), location_value.as_str())?;
+            let switch_to_get = status == 303
+                || ((status == 301 || status == 302)
+                    && current_method.as_str() != "GET"
+                    && current_method.as_str() != "HEAD");
+            if switch_to_get {
+                current_method = Method::Get;
+                current_body = String::new();
+            }
+            current_url = next_url;
+            redirects += 1;
+        }
+        Result::Err(String::from("redirect loop ended unexpectedly"))
     }
 
     /// Send a `GET` request.

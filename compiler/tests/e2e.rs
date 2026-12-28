@@ -4733,6 +4733,101 @@ fn main() {
 }
 
 #[test]
+fn http_client_redirects() {
+    expect_run_leak_check(
+        "http_redirects",
+        &[(
+            "root.fe",
+            r#"use std::http::{Client, Response, Server};
+use std::async::block_on;
+
+async fn serve_chain(server: Server) -> Result<String, String> {
+    let base = server.local_addr()?;
+    let mut c1 = server.accept()?;
+    let r1 = c1.read_request()?;
+    let resp1 = Response::status(302).with_header("Location", "/middle");
+    c1.write_response(&resp1)?;
+    c1.close();
+    let mut c2 = server.accept()?;
+    let r2 = c2.read_request()?;
+    let location = format!("http://{}/final", base.as_str());
+    let resp2 = Response::status(301).with_header("Location", location.as_str());
+    c2.write_response(&resp2)?;
+    c2.close();
+    let mut c3 = server.accept()?;
+    let r3 = c3.read_request()?;
+    let resp3 = Response::text("arrived");
+    c3.write_response(&resp3)?;
+    c3.close();
+    Ok(format!("{}:{}:{}", r1.path.as_str(), r2.path.as_str(), r3.path.as_str()))
+}
+
+async fn serve_once(server: Server) -> Result<String, String> {
+    let mut c = server.accept()?;
+    let req = c.read_request()?;
+    let resp = Response::status(302).with_header("Location", "/other");
+    c.write_response(&resp)?;
+    c.close();
+    Ok(req.path.as_str().to_string())
+}
+
+async fn serve_loop(server: Server) -> Result<String, String> {
+    let mut count: i32 = 0;
+    while count < 3 {
+        let mut c = server.accept()?;
+        let _ = c.read_request()?;
+        let resp = Response::status(307).with_header("Location", "/loop");
+        c.write_response(&resp)?;
+        c.close();
+        count += 1;
+    }
+    Ok(String::from("looped"))
+}
+
+fn main() {
+    let server = Server::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let task = serve_chain(server);
+    let client = Client::new().with_timeout_ms(5000);
+    let url = format!("http://{}/start", addr.as_str());
+    let resp = client.get(url.as_str()).unwrap();
+    println!("chain={} {} {}", resp.status, resp.reason.as_str(), resp.body.as_str());
+    println!("chain_paths={}", block_on(task).unwrap());
+
+    let server2 = Server::bind("127.0.0.1:0").unwrap();
+    let addr2 = server2.local_addr().unwrap();
+    let task2 = serve_once(server2);
+    let no_follow = Client::new().with_timeout_ms(5000).with_follow_redirects(false);
+    let url2 = format!("http://{}/start", addr2.as_str());
+    let resp2 = no_follow.get(url2.as_str()).unwrap();
+    println!("no_follow={} {} {}", resp2.status, resp2.headers.get("Location").unwrap(), block_on(task2).unwrap());
+
+    let server3 = Server::bind("127.0.0.1:0").unwrap();
+    let addr3 = server3.local_addr().unwrap();
+    let task3 = serve_loop(server3);
+    let limited = Client::new().with_timeout_ms(5000).with_max_redirects(2);
+    let url3 = format!("http://{}/loop", addr3.as_str());
+    let result = limited.get(url3.as_str());
+    println!("limit_err={} {}", result.is_err(), block_on(task3).unwrap());
+    let message = when result {
+        Result::Err(value) => value,
+        Result::Ok(_) => String::new(),
+    };
+    println!("err_has_limit={}", message.contains("too many redirects"));
+}
+"#,
+        )],
+        &[
+            "chain=200 OK arrived",
+            "chain_paths=/start:/middle:/final",
+            "no_follow=302 /other /start",
+            "limit_err=true looped",
+            "err_has_limit=true",
+        ],
+    );
+}
+
+#[test]
 fn c_impl_attaches_and_compiles_c_files() {
     expect_run_leak_check(
         "c_impl_basic",
