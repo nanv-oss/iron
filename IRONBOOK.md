@@ -2219,6 +2219,12 @@ Source: `editors/vscode/` (dependency-free CommonJS extension + TextMate grammar
   - *Formatting*: `Format Document` runs the analyzer's `ironfmt` formatter and replaces the
     buffer with normalized indentation/spacing while preserving comments, strings and macro
     token trees.
+  - *Code actions*: lint quick fixes remove unnecessary `mut` bindings (`unused_mut`) and
+    prefix unused bindings with `_` (`unused_variable`).
+  - *Call hierarchy*: prepare/incoming/outgoing call hierarchy requests resolve function and
+    method calls within the analyzed module graph.
+  - *Incremental sync*: `textDocument/didChange` applies ranged UTF-16 edits sequentially to
+    the in-memory document buffer (full-text changes remain supported).
 - **Commands** (Command Palette → "Iron" or editor context menu): **Analyze File**,
   **Restart Analyzer Server**, **Check Program** (`ironc --check`), **Build (release)**
   (`ironc --release`), **Build and Run** (`ironc --run`). Compiler commands run in an "Iron"
@@ -2518,8 +2524,8 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 3. Incremental builds cache per-file IR and skip the checker when no inputs changed, but type
    checking is still whole-program whenever a source file changes. No package manager. The
    formatter is token-based rather than AST-based and does not reflow comments; LSP coverage
-   focuses on diagnostics, completion, hover, signature help, navigation, rename, semantic
-   tokens and full-document formatting.
+   includes diagnostics, completion, hover, signature help, navigation, rename, semantic
+   tokens, full-document formatting, incremental sync, lint code actions and call hierarchy.
 4. C interop lacks C macro invocation, direct header struct import, C++ interop, and generated
    C headers; variadic extern calls accept only Copy scalar/pointer extra arguments.
 5. `Vec::get/first/last` and `HashMap::get` require `Copy` element/value types; by-value `for`
@@ -2552,8 +2558,7 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 3. Richer C interop helpers (importing C headers, exported globals and additional type
    bridges).
 4. Richer macro pattern syntax (nested repetition, item-position expansion), user-defined
-   derive/procedural macros, formatter/AST reflow refinements and additional LSP features
-   (incremental sync, code actions, call hierarchy).
+   derive/procedural macros and formatter/AST reflow refinements.
 5. TLS/HTTPS support for `std::http`, non-blocking/event-driven networking conveniences and
    additional standard-library protocols.
 

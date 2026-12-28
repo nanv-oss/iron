@@ -1304,12 +1304,17 @@ fn build_model(analysis: &Analysis) -> String {
         }
         ci += 1;
         let (sl, sc, el, ec) = special_span_range(source, c.span);
+        let (nl, nc, nel, nec) = special_span_range(source, c.name_span);
         let (open_line, open_col) = open_paren_position(source, c);
         let mut cb = Builder::new();
         cb.begin_obj();
         let mut cf = true;
         cb.kv_u32(&mut cf, "line", sl);
         cb.kv_u32(&mut cf, "column", sc);
+        cb.kv_u32(&mut cf, "nameLine", nl);
+        cb.kv_u32(&mut cf, "nameColumn", nc);
+        cb.kv_u32(&mut cf, "nameEndLine", nel);
+        cb.kv_u32(&mut cf, "nameEndColumn", nec);
         cb.kv_u32(&mut cf, "endLine", el);
         cb.kv_u32(&mut cf, "endColumn", ec);
         cb.kv_u32(&mut cf, "openLine", open_line);

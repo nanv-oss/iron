@@ -3558,6 +3558,94 @@ fn lsp_incremental_sync_and_code_actions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn lsp_call_hierarchy() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = project(
+        "lsp_calls",
+        &[(
+            "root.fe",
+            "fn helper(x: i32) -> i32 { x + 1 }\nfn caller() -> i32 { helper(1) + helper(2) }\nfn main() { println!(\"{}\", caller()); }\n",
+        )],
+    );
+    let root = dir.join("root.fe");
+    let text = std::fs::read_to_string(&root).unwrap();
+    let uri = format!("file:///{}", root.display().to_string().replace('\\', "/"));
+    let root_uri = format!("file:///{}", dir.display().to_string().replace('\\', "/"));
+    let helper_item = format!(
+        "{{\"name\":\"helper\",\"kind\":12,\"uri\":{},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":33}}}},\"selectionRange\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":9}}}},\"detail\":\"\"}}",
+        serde_json_quote(&uri)
+    );
+    let caller_item = format!(
+        "{{\"name\":\"caller\",\"kind\":12,\"uri\":{},\"range\":{{\"start\":{{\"line\":1,\"character\":0}},\"end\":{{\"line\":1,\"character\":43}}}},\"selectionRange\":{{\"start\":{{\"line\":1,\"character\":3}},\"end\":{{\"line\":1,\"character\":9}}}},\"detail\":\"\"}}",
+        serde_json_quote(&uri)
+    );
+    let messages = [
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":{},\"capabilities\":{{}}}}}}",
+            serde_json_quote(&root_uri)
+        ),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}".to_string(),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"iron\",\"version\":1,\"text\":{}}}}}}}",
+            serde_json_quote(&uri),
+            serde_json_quote(&text)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/prepareCallHierarchy\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":0,\"character\":4}}}}}}",
+            serde_json_quote(&uri)
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"callHierarchy/incomingCalls\",\"params\":{{\"item\":{}}}}}",
+            helper_item
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{{\"item\":{}}}}}",
+            caller_item
+        ),
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}".to_string(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}".to_string(),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironlsp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ironlsp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for msg in &messages {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", msg.len(), msg).unwrap();
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stderr:\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        stdout.contains("\"callHierarchyProvider\":true"),
+        "missing call hierarchy capability:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"id\":2,\"result\":{\"name\":\"helper\""),
+        "prepareCallHierarchy failed:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"name\":\"caller\"") && stdout.contains("\"fromRanges\""),
+        "incomingCalls failed:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"id\":4,\"result\":[{\"to\":{\"name\":\"helper\""),
+        "outgoingCalls failed:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn serde_json_quote(s: &str) -> String {
     ironc::json::quote(s)
 }

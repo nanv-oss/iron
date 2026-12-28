@@ -228,6 +228,9 @@ impl Server {
             "textDocument/formatting" => self.formatting(params),
             "textDocument/codeAction" => self.code_action(params),
             "textDocument/documentSymbol" => self.document_symbols(params),
+            "textDocument/prepareCallHierarchy" => self.prepare_call_hierarchy(params),
+            "callHierarchy/incomingCalls" => self.incoming_calls(params),
+            "callHierarchy/outgoingCalls" => self.outgoing_calls(params),
             "workspace/symbol" => self.workspace_symbols(params),
             other => Err((-32601, format!("method not found: {}", other))),
         }
@@ -277,6 +280,7 @@ impl Server {
              \"documentSymbolProvider\":true,\
              \"workspaceSymbolProvider\":true,\
              \"codeActionProvider\":true,\
+             \"callHierarchyProvider\":true,\
              \"renameProvider\":{{\"prepareProvider\":true}},\
              \"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":{},\"tokenModifiers\":[]}},\"full\":true}},\
              \"documentFormattingProvider\":true\
@@ -900,6 +904,223 @@ impl Server {
         Ok(format!("[{}]", actions.join(",")))
     }
 
+    fn function_symbols(&self, path: &str) -> Result<Vec<FunctionSymbol>, (i32, String)> {
+        let uri = path_to_uri(path);
+        let params = Json::Obj(vec![(
+            "textDocument".to_string(),
+            Json::Obj(vec![("uri".to_string(), Json::Str(uri))]),
+        )]);
+        let raw = self.document_symbols(&params)?;
+        let parsed = Json::parse(&raw).map_err(|e| (-32603, format!("symbol parse: {}", e)))?;
+        let mut out = Vec::new();
+        if let Some(items) = parsed.as_array() {
+            collect_function_symbols(items, &mut out);
+        }
+        Ok(out)
+    }
+
+    fn prepare_call_hierarchy(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(path) = self.document_path(params) else {
+            return Ok("null".into());
+        };
+        let position = match params.get("position") {
+            Some(p) => p,
+            None => return Ok("null".into()),
+        };
+        let line = position.get("line").and_then(|v| v.as_u32()).unwrap_or(0);
+        let character = position
+            .get("character")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(0);
+        let symbols = self.function_symbols(&path)?;
+        match find_function_symbol(&symbols, line, character) {
+            Some(sym) => Ok(call_hierarchy_item_json(sym, &path_to_uri(&path))),
+            None => Ok("null".into()),
+        }
+    }
+
+    fn incoming_calls(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(item) = params.get("item") else {
+            return Ok("[]".into());
+        };
+        let Some(uri) = item.get("uri").and_then(|v| v.as_str()) else {
+            return Ok("[]".into());
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return Ok("[]".into());
+        };
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let target_range = item
+            .get("selectionRange")
+            .or_else(|| item.get("range"))
+            .and_then(LspRange::from_json);
+        let Some(target_range) = target_range else {
+            return Ok("[]".into());
+        };
+        let target_source = self.doc_text(&path);
+        let (_, target_col) =
+            lsp_to_analyzer(&target_source, target_range.sl, target_range.sc);
+        let target_line = target_range.sl + 1;
+        let resp = self.analyzer_request("analyze", &path, Vec::new())?;
+        let model = resp.get("model").cloned().unwrap_or(Json::Null);
+        let calls = model
+            .get("calls")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let defs = model
+            .get("defs")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let source = self.doc_text(&path);
+        let symbols = self.function_symbols(&path)?;
+        let mut groups: Vec<(String, FunctionSymbol, Vec<LspRange>)> = Vec::new();
+        for call in &calls {
+            let Some(def) = def_for_call(call, &defs) else {
+                continue;
+            };
+            let target_file = def.get("targetFile").and_then(|v| v.as_str()).unwrap_or("");
+            let def_name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let def_line = def.get("targetLine").and_then(|v| v.as_u32()).unwrap_or(0);
+            let def_col = def.get("targetColumn").and_then(|v| v.as_u32()).unwrap_or(0);
+            if norm_key(target_file) != norm_key(&path)
+                || def_line != target_line
+                || def_col != target_col
+                || def_name != name
+            {
+                continue;
+            }
+            let call_range = call_range_lsp(&source, call);
+            let caller = find_function_symbol(&symbols, call_range.sl, call_range.sc);
+            let Some(caller) = caller else {
+                continue;
+            };
+            let key = format!(
+                "{}:{}:{}:{}:{}",
+                caller.name,
+                caller.range.sl,
+                caller.range.sc,
+                caller.selection.sl,
+                caller.selection.sc
+            );
+            if let Some((_, _, ranges)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                ranges.push(call_range);
+            } else {
+                groups.push((key, caller.clone(), vec![call_range]));
+            }
+        }
+        let uri = path_to_uri(&path);
+        let items: Vec<String> = groups
+            .iter()
+            .map(|(_, caller, ranges)| {
+                let range_parts: Vec<String> = ranges.iter().map(|r| r.to_json()).collect();
+                format!(
+                    "{{\"from\":{},\"fromRanges\":[{}]}}",
+                    call_hierarchy_item_json(caller, &uri),
+                    range_parts.join(",")
+                )
+            })
+            .collect();
+        Ok(format!("[{}]", items.join(",")))
+    }
+
+    fn outgoing_calls(&self, params: &Json) -> Result<String, (i32, String)> {
+        let Some(item) = params.get("item") else {
+            return Ok("[]".into());
+        };
+        let Some(uri) = item.get("uri").and_then(|v| v.as_str()) else {
+            return Ok("[]".into());
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return Ok("[]".into());
+        };
+        let source_range = item
+            .get("range")
+            .or_else(|| item.get("selectionRange"))
+            .and_then(LspRange::from_json);
+        let Some(source_range) = source_range else {
+            return Ok("[]".into());
+        };
+        let resp = self.analyzer_request("analyze", &path, Vec::new())?;
+        let model = resp.get("model").cloned().unwrap_or(Json::Null);
+        let calls = model
+            .get("calls")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let defs = model
+            .get("defs")
+            .and_then(|v| v.as_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        let source = self.doc_text(&path);
+        let mut groups: Vec<(String, FunctionSymbol, String, Vec<LspRange>)> = Vec::new();
+        for call in &calls {
+            let call_range = call_range_lsp(&source, call);
+            if !source_range.contains_point(call_range.sl, call_range.sc) {
+                continue;
+            }
+            let Some(def) = def_for_call(call, &defs) else {
+                continue;
+            };
+            let target_file = def.get("targetFile").and_then(|v| v.as_str()).unwrap_or("");
+            let def_name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let target_line = def.get("targetLine").and_then(|v| v.as_u32()).unwrap_or(1);
+            let target_col = def.get("targetColumn").and_then(|v| v.as_u32()).unwrap_or(1);
+            let target_end_line = def
+                .get("targetEndLine")
+                .and_then(|v| v.as_u32())
+                .unwrap_or(target_line);
+            let target_end_col = def
+                .get("targetEndColumn")
+                .and_then(|v| v.as_u32())
+                .unwrap_or(target_col + def_name.chars().count() as u32);
+            let target_source = self.doc_text(target_file);
+            let start = analyzer_to_lsp_pos(&target_source, target_line, target_col);
+            let end = analyzer_to_lsp_pos(&target_source, target_end_line, target_end_col);
+            let selection = LspRange {
+                sl: start.0,
+                sc: start.1,
+                el: end.0,
+                ec: end.1,
+            };
+            let kind_text = def.get("kind").and_then(|v| v.as_str()).unwrap_or("function");
+            let kind = if kind_text == "method" { 6 } else { 12 };
+            let target = FunctionSymbol {
+                name: def_name.to_string(),
+                detail: String::new(),
+                kind,
+                range: selection,
+                selection,
+            };
+            let key = format!(
+                "{}:{}:{}:{}:{}",
+                target_file, target_line, target_col, def_name, kind
+            );
+            let target_uri = path_to_uri(target_file);
+            if let Some((_, _, _, ranges)) =
+                groups.iter_mut().find(|(k, _, _, _)| *k == key)
+            {
+                ranges.push(call_range);
+            } else {
+                groups.push((key, target, target_uri, vec![call_range]));
+            }
+        }
+        let items: Vec<String> = groups
+            .iter()
+            .map(|(_, target, target_uri, ranges)| {
+                let range_parts: Vec<String> = ranges.iter().map(|r| r.to_json()).collect();
+                format!(
+                    "{{\"to\":{},\"fromRanges\":[{}]}}",
+                    call_hierarchy_item_json(target, target_uri),
+                    range_parts.join(",")
+                )
+            })
+            .collect();
+        Ok(format!("[{}]", items.join(",")))
+    }
+
     fn document_symbols(&self, params: &Json) -> Result<String, (i32, String)> {
         let Some(path) = self.document_path(params) else {
             return Ok("[]".into());
@@ -1205,6 +1426,151 @@ fn find_preceding_mut(source: &str, name_offset: usize) -> Option<usize> {
         }
     }
     Some(start)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LspRange {
+    sl: u32,
+    sc: u32,
+    el: u32,
+    ec: u32,
+}
+
+impl LspRange {
+    fn from_json(value: &Json) -> Option<LspRange> {
+        let start = value.get("start")?;
+        let end = value.get("end")?;
+        Some(LspRange {
+            sl: start.get("line")?.as_u32()?,
+            sc: start.get("character")?.as_u32()?,
+            el: end.get("line")?.as_u32()?,
+            ec: end.get("character")?.as_u32()?,
+        })
+    }
+
+    fn contains_point(&self, line: u32, character: u32) -> bool {
+        let after_start = line > self.sl || (line == self.sl && character >= self.sc);
+        let before_end = line < self.el || (line == self.el && character <= self.ec);
+        after_start && before_end
+    }
+
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+            self.sl, self.sc, self.el, self.ec
+        )
+    }
+
+    fn area(&self) -> u64 {
+        let lines = self.el.saturating_sub(self.sl) as u64;
+        let chars = if self.el == self.sl {
+            self.ec.saturating_sub(self.sc) as u64
+        } else {
+            self.ec as u64
+        };
+        lines * 100000 + chars + 1
+    }
+}
+
+#[derive(Clone)]
+struct FunctionSymbol {
+    name: String,
+    detail: String,
+    kind: u32,
+    range: LspRange,
+    selection: LspRange,
+}
+
+fn collect_function_symbols(items: &[Json], out: &mut Vec<FunctionSymbol>) {
+    for item in items {
+        let kind = item.get("kind").and_then(|v| v.as_u32()).unwrap_or(0);
+        if kind == 12 || kind == 6 {
+            if let (Some(range), Some(selection)) = (
+                item.get("range").and_then(LspRange::from_json),
+                item.get("selectionRange").and_then(LspRange::from_json),
+            ) {
+                out.push(FunctionSymbol {
+                    name: item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    detail: item
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    kind,
+                    range,
+                    selection,
+                });
+            }
+        }
+        if let Some(children) = item.get("children").and_then(|v| v.as_array()) {
+            collect_function_symbols(children, out);
+        }
+    }
+}
+
+fn find_function_symbol(
+    symbols: &[FunctionSymbol],
+    line: u32,
+    character: u32,
+) -> Option<&FunctionSymbol> {
+    symbols
+        .iter()
+        .filter(|sym| sym.range.contains_point(line, character))
+        .min_by_key(|sym| sym.range.area())
+}
+
+fn call_hierarchy_item_json(sym: &FunctionSymbol, uri: &str) -> String {
+    format!(
+        "{{\"name\":{},\"kind\":{},\"uri\":{},\"range\":{},\"selectionRange\":{},\"detail\":{}}}",
+        json::quote(&sym.name),
+        sym.kind,
+        json::quote(uri),
+        sym.range.to_json(),
+        sym.selection.to_json(),
+        json::quote(&sym.detail)
+    )
+}
+
+fn analyzer_to_lsp_pos(source: &str, line1: u32, col1: u32) -> (u32, u32) {
+    let l = line1.max(1);
+    let c = col1.max(1);
+    (l - 1, char_col_to_utf16(source, l, c))
+}
+
+fn call_range_lsp(source: &str, call: &Json) -> LspRange {
+    let sl1 = call.get("line").and_then(|v| v.as_u32()).unwrap_or(1);
+    let sc1 = call.get("column").and_then(|v| v.as_u32()).unwrap_or(1);
+    let el1 = call.get("endLine").and_then(|v| v.as_u32()).unwrap_or(sl1);
+    let ec1 = call.get("endColumn").and_then(|v| v.as_u32()).unwrap_or(sc1);
+    let start = analyzer_to_lsp_pos(source, sl1, sc1);
+    let end = analyzer_to_lsp_pos(source, el1, ec1);
+    LspRange {
+        sl: start.0,
+        sc: start.1,
+        el: end.0,
+        ec: end.1,
+    }
+}
+
+fn def_for_call<'a>(call: &Json, defs: &'a [Json]) -> Option<&'a Json> {
+    let line = call
+        .get("nameLine")
+        .and_then(|v| v.as_u32())
+        .or_else(|| call.get("line").and_then(|v| v.as_u32()))?;
+    let column = call
+        .get("nameColumn")
+        .and_then(|v| v.as_u32())
+        .or_else(|| call.get("column").and_then(|v| v.as_u32()))?;
+    let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    defs.iter().find(|def| {
+        def.get("line").and_then(|v| v.as_u32()) == Some(line)
+            && def.get("column").and_then(|v| v.as_u32()) == Some(column)
+            && def.get("name").and_then(|v| v.as_str()).unwrap_or("") == name
+    })
 }
 
 fn source_lines(source: &str) -> Vec<&str> {
