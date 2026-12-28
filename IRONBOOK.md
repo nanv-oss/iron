@@ -2265,8 +2265,8 @@ analyzer server so there is one analysis path.)
 2. Load the extension:
    - **Development host**: open `editors/vscode` in VS Code, press `F5` ("Run Extension").
    - **VSIX**: `npx @vscode/vsce package` in `editors/vscode`, then
-     `code --install-extension iron-language-0.1.0.vsix`.
-   - **Copy**: copy `editors/vscode` to `~/.vscode/extensions/iron-language-0.1.0/`.
+     `code --install-extension iron-language-0.1.1.vsix`.
+   - **Copy**: copy `editors/vscode` to `~/.vscode/extensions/iron-language-0.1.1/`.
 
 3. Open any `.fe` file. Hover, completion, signature help, Go to Definition (`F12` /
    `Ctrl+click`), Find References, Rename, semantic highlighting and formatting work as you
@@ -2478,10 +2478,12 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
 - C interop: C type aliases, `c"..."`, extern declarations including variadic
   `...` functions, `extern "C" fn` exports (`@no_mangle` disables mangling only),
   `@impl("file.c")` attached C source compilation/linking (current-file then root-file
-  relative search, cache fingerprints, executables and libraries), `--emit-obj` verified
+  relative search, cache fingerprints, executables and libraries), `--emit-header` C API
+  header generation, `@repr(packed)` packed struct layouts, `--emit-obj` verified
   with a C caller, `--library static|shared` (with Windows import library), library linking.
 - Tooling: `ironc` CLI, test runner, `ironlint` with 8 rules + JSON, `ironfmt` source
-  formatter, `ironlsp`/`ironc --lsp` standard LSP adapter, benchmarks, analyzer server
+  formatter, `ironlsp`/`ironc --lsp` standard LSP adapter with incremental document sync,
+  lint quick-fix code actions, call hierarchy, benchmarks, analyzer server
   (hover/completion/signature/definition/references/rename/symbols/semanticTokens/format
   model), VS Code extension with live diagnostics, IntelliSense, outline/workspace symbols,
   Go to Definition (including `use`/`mod` module files), Find References, Rename, semantic
@@ -2490,9 +2492,9 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
   environments, owned/dropped capture storage, mutable closure-local state and `std::thread`
   support; named functions and closures share the `IronClosure` callable representation.
 - Macros and derives: named-parameter expression macros (`macro name(params) { body }`) and
-  token-tree `macro_rules!` rules with literal/group/metavariable matching and token
-  substitution; built-in `@derive(Debug, Clone, Default, PartialEq, Eq, Hash)` support with
-  generated clone/default/equality code and diagnostics for unsupported derives.
+  token-tree `macro_rules!` rules with literal/group/metavariable matching, nested repetition
+  and token substitution; built-in `@derive(Debug, Clone, Default, PartialEq, Eq, Hash)`
+  support with generated clone/default/equality code and diagnostics for unsupported derives.
 - User-defined expression macros: `[pub] macro name(params) { body }`, invoked as
   `name!(args)`/`module::name!(args)`, imported with `use`, checked and monomorphized per call
   site, hygienic with respect to caller locals, with recursion/nesting guards, module-scoped
@@ -2504,8 +2506,9 @@ builds an archive or shared library with the runtime compiled in (`cl /LD`/`lib`
   unawaited tasks and result-drop callbacks in the thread-backed runtime.
 - Standard library: `std::fs` (paths, metadata, directory walking, options, streams), JSON,
   marshaling, raw allocation, math, `std::net` TCP/UDP/resolve, plain HTTP/1.1 `std::http`
-  client/server, `std::crypto`, `std::regex`, `std::log`, `std::cli`, `std::async`, IO, env,
-  time, process, thread and string extensions, all covered by leak-checked e2e tests.
+  client/server with redirect following, `std::crypto`, `std::regex`, `std::log`, `std::cli`,
+  `std::async`, IO, env, time, process, thread and string extensions, all covered by
+  leak-checked e2e tests.
 - Incremental compilation and optimization: per-file TIR cache with source/config
   fingerprints, IR merge before codegen, dead-code elimination for unreferenced
   functions/types/globals/traits with `@volatile` / `@keep` roots, redundant-code
