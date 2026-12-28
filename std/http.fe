@@ -1350,6 +1350,31 @@ extend Connection {
         self.write_response(&response)
     }
 
+    /// Handle sequential requests on one connection until the peer closes it
+    /// or sends `Connection: close`. Responses carry `Connection: keep-alive`
+    /// or `Connection: close` accordingly.
+    pub fn serve(&mut self, handler: fn(&Request) -> Response) -> Result<(), String > {
+        loop {
+            let request = when self.read_request() {
+                Result::Ok(req) => req,
+                Result::Err(_) => return Result::Ok(()),
+            };
+            let close_requested = when request.headers.get("Connection") {
+                Option::Some(value) => eq_ignore_case(value.as_str(), "close"),
+                Option::None => false,
+            };
+            let mut response = handler(&request);
+            if close_requested {
+                response.set_header("Connection", "close");
+                self.write_response(&response)?;
+                return Result::Ok(());
+            }
+            response.set_header("Connection", "keep-alive");
+            self.write_response(&response)?;
+        }
+        Result::Ok(())
+    }
+
     /// Borrow the underlying TCP stream for custom protocol handling.
     pub fn stream(&mut self) -> &mut TcpStream {
         &mut self.stream
@@ -1410,11 +1435,12 @@ extend Server {
         result
     }
 
-    /// Accept and handle connections forever.
+    /// Accept and handle connections forever, supporting sequential
+    /// keep-alive requests on each connection.
     pub fn serve_forever(&self, handler: fn(&Request) -> Response) -> Result<(), String > {
         loop {
             let mut connection = self.accept()?;
-            when connection.handle(handler) {
+            when connection.serve(handler) {
                 Result::Ok(_) => {}
                 Result::Err(_) => {}
             }

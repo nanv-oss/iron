@@ -4833,6 +4833,49 @@ fn main() {
 }
 
 #[test]
+fn http_server_keep_alive_requests() {
+    expect_run_leak_check(
+        "http_keepalive",
+        &[(
+            "root.fe",
+            r#"use std::http::{Method, Request, Response, Server, read_response};
+use std::net::TcpStream;
+use std::async::block_on;
+
+fn handle_request(req: &Request) -> Response {
+    Response::text(req.path.as_str())
+}
+
+async fn serve_keepalive(server: Server) -> Result<String, String> {
+    let mut connection = server.accept()?;
+    connection.serve(handle_request)?;
+    connection.close();
+    Ok(String::from("served"))
+}
+
+fn main() {
+    let server = Server::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let task = serve_keepalive(server);
+    let mut stream = TcpStream::connect(addr.as_str()).unwrap();
+    stream.write("GET /one HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n").unwrap();
+    let r1 = read_response(&mut stream, Method::Get).unwrap();
+    stream.write("GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let r2 = read_response(&mut stream, Method::Get).unwrap();
+    println!("keepalive={}:{}:{}:{}", r1.body.as_str(), r1.headers.get("Connection").unwrap(), r2.body.as_str(), r2.headers.get("Connection").unwrap());
+    stream.close();
+    println!("keepalive_server={}", block_on(task).unwrap());
+}
+"#,
+        )],
+        &[
+            "keepalive=/one:keep-alive:/two:close",
+            "keepalive_server=served",
+        ],
+    );
+}
+
+#[test]
 fn repr_packed_structs_follow_packed_layout() {
     if !c_compiler_available() {
         eprintln!("skipping `repr_packed_structs_follow_packed_layout`: no C compiler available");
